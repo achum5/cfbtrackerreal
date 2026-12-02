@@ -131,6 +131,7 @@ import { importUniverse, mergePosts, ensureUniverseLoaded, DEFAULT_SOCIAL_SETTIN
 import { findMatchingPlayer, getPlayerLastHonorDescription, normalizePlayerName } from '../utils/playerMatching'
 import { syncDerivedFieldsFromV2, legacyMovementToCanonical, reconcileDevTraitMirror } from '../data/rosterModel'
 import { buildDefaultRosterPlayers, buildAllDefaultRosterPlayers, CFB27_LATEST_ROSTER_WEEK } from '../data/defaultRosterLoader'
+import { ownerNewJobData } from '../utils/newJobOwnership'
 import { bulkSeedPlayers } from '../utils/cfb27BulkSeed'
 import { syncPlayersToSubcollection } from '../utils/cfb27SyncPlayers'
 import { chunkUpdateObject } from '../utils/updateChunker'
@@ -16121,10 +16122,7 @@ export function DynastyProvider({ children }) {
       // Member answers live uid-keyed in newJobDataByUser and are applied to
       // their memberTeams slot below. A legacy answer with no uid stamp is
       // treated as the owner's (pre-shared-league behavior).
-      const rawNewJobData = dynasty.newJobData
-      const newJobData = (rawNewJobData && (rawNewJobData.uid == null || rawNewJobData.uid === dynasty.userId))
-        ? rawNewJobData
-        : null
+      const newJobData = ownerNewJobData(dynasty)
 
       // Member job moves: a uid-keyed accepted job switches that member's
       // team slot (memberTeams drives activeUserTid for members) — the
