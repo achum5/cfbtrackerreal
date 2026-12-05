@@ -1,5 +1,5 @@
 {
-  "latest": "cfb-ratings-week-11",
+  "latest": "cfb-ratings-week-13",
   "weeks": [
     {
       "id": "1-base",
@@ -48,6 +48,10 @@
     {
       "id": "cfb-ratings-week-11",
       "label": "Week 11 Ratings"
+    },
+    {
+      "id": "cfb-ratings-week-13",
+      "label": "Week 13 Ratings"
     }
   ]
 }
