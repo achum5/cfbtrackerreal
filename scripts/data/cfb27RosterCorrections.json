@@ -1,0 +1,39 @@
+{
+  "_about": "Fill-in players EA's ratings site gets wrong, checked by users against the game. Keyed by tid. remove: names of fill-ins the game doesn't have; add: players the game has that EA's site never lists. convertEaRatings.mjs applies these on every run.",
+  "95": {
+    "team": "Temple",
+    "note": "Reported Dec 2026 by a user on the official roster: the game has LG Clint Clements, not LT Mike Foster (2 LTs, 3 LGs).",
+    "remove": [
+      "Mike Foster"
+    ],
+    "add": [
+      {
+        "name": "Clint Clements",
+        "firstName": "Clint",
+        "lastName": "Clements",
+        "position": "LG",
+        "jerseyNumber": "60",
+        "height": "6'2\"",
+        "weight": 301,
+        "class": "Fr",
+        "archetype": "Agile",
+        "devTrait": "Normal",
+        "overall": 63,
+        "hometown": "",
+        "state": "",
+        "redshirt": "Redshirted",
+        "abilities": [],
+        "attributes": {
+          "Speed": 52,
+          "Strength": 88,
+          "Agility": 65,
+          "Acceleration": 65,
+          "Change of Direction": 54,
+          "Injury": 86,
+          "Stamina": 83,
+          "Awareness": 65
+        }
+      }
+    ]
+  }
+}

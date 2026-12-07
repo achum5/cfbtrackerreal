@@ -209,6 +209,11 @@ const iterationLabel = players.find((p) => p.iteration?.id === iterationId)?.ite
 
 const { byTid, labelToTid } = loadExisting()
 
+// Fill-in players EA's site gets wrong, checked by users against the game:
+// { [tid]: { remove: [name], add: [player] } }.
+const CORRECTIONS_PATH = 'scripts/data/cfb27RosterCorrections.json'
+const corrections = existsSync(CORRECTIONS_PATH) ? JSON.parse(readFileSync(CORRECTIONS_PATH, 'utf8')) : {}
+
 const unmatched = new Set()
 const grouped = new Map()
 for (const p of players) {
@@ -327,6 +332,17 @@ for (const [tid, { teamName, players: list }] of [...grouped].sort((a, b) => a[0
   }
   // EA's listed players are authoritative; carried-forward players only fill
   // the roster up to the cap, best first.
+  // User-checked fixes for fill-in spots EA's site gets wrong (see
+  // CORRECTIONS_PATH). Applied every run, so the weekly update keeps them.
+  const fix = corrections[tid]
+  if (fix) {
+    const gone = new Set((fix.remove || []).map(nameKey))
+    carried = carried.filter((p) => !gone.has(nameKey(p.name)))
+    for (const p of fix.add || []) {
+      const k = nameKey(p.name)
+      if (!fromEa.has(k) && !carried.some((c) => nameKey(c.name) === k)) carried.push({ ...p, eaUnlisted: true })
+    }
+  }
   const room = Math.max(0, ROSTER_CAP - shaped.length)
   const dropped = Math.max(0, carried.length - room)
   carried = [...carried].sort((a, b) => b.overall - a.overall).slice(0, room)
