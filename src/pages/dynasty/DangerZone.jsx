@@ -10,6 +10,7 @@ import { getTeamName } from '../../data/teamAbbreviations'
 import { TEAMS, getOriginalTeamAbbr, getTidFromAbbr, getAbbrFromTid, resolveTid, getUserTeamTid, addCareerEntry } from '../../data/teamRegistry'
 import { getTeamConference } from '../../data/conferenceTeams'
 import { storageService, STORAGE_TIER, indexedDBStorage } from '../../services/storage'
+import { GlassSlideToConfirm } from '../../components/liquid-glass/glass-slide-to-confirm'
 import { swapBoxScoreTeams, hasAnyPlayerStats, hasAnyTeamStats } from '../../utils/boxScoreHelpers'
 import TeambuilderEditModal from '../../components/TeambuilderEditModal'
 import { SEED_TO_SLOT, getCFPGameId, DEFAULT_BOWL_CONFIG, getBowlForSlot } from '../../data/cfpConstants'
@@ -1115,7 +1116,9 @@ export default function DangerZone() {
   // This removes every player on the user team's current roster (same filter as
   // the Roster page). Other teams' players and honor-only entries are untouched.
   // The Enter Roster task stays reachable via its Edit button to re-import.
-  const handleClearRoster = async () => {
+  // `confirmed` = the user already slid to confirm (no dialog). Failures throw
+  // then, so the slider springs back.
+  const handleClearRoster = async ({ confirmed = false } = {}) => {
     const players = currentDynasty?.players || []
     const currentYear = currentDynasty?.currentYear || new Date().getFullYear()
     const userTid = currentDynasty?.currentTid
@@ -1131,13 +1134,15 @@ export default function DangerZone() {
       return
     }
 
-    const ok = await confirm({
-      title: `Clear your team's roster?`,
-      message: `This permanently deletes the ${removePids.size} player(s) on your current roster (${currentYear}) so you can re-import a fresh one. Other teams' rosters are untouched. This cannot be undone.`,
-      confirmLabel: 'Clear Roster',
-      variant: 'danger',
-    })
-    if (!ok) return
+    if (!confirmed) {
+      const ok = await confirm({
+        title: `Clear your team's roster?`,
+        message: `This permanently deletes the ${removePids.size} player(s) on your current roster (${currentYear}) so you can re-import a fresh one. Other teams' rosters are untouched. This cannot be undone.`,
+        confirmLabel: 'Clear Roster',
+        variant: 'danger',
+      })
+      if (!ok) return
+    }
 
     setClearRosterStatus('running')
     try {
@@ -1146,6 +1151,7 @@ export default function DangerZone() {
       setClearRosterStatus({ success: true, message: `Cleared ${removePids.size} player(s). Re-import via the Enter Roster task (use its Edit button).` })
     } catch (error) {
       setClearRosterStatus({ success: false, message: 'Clear failed: ' + error.message })
+      if (confirmed) throw error
     }
   }
 
@@ -2599,7 +2605,10 @@ export default function DangerZone() {
   //   - a confirm dialog that requires the user to acknowledge they
   //     have a backup before the destructive handler runs
   // Safer handlers pass through unchanged.
-  const ActionCard = ({ title, description, buttonText, onClick, status, variant = 'primary', danger = false, pcOnly = false }) => {
+  // `slide` ({ label, pendingLabel, successLabel, onConfirm }) swaps the button
+  // and its "are you sure" dialogs for a Liquid Glass slide-to-confirm: the
+  // deliberate drag is the confirmation (pilot, see components/liquid-glass).
+  const ActionCard = ({ title, description, buttonText, onClick, status, variant = 'primary', danger = false, pcOnly = false, slide = null }) => {
     const isRunning = status === 'running'
 
     const guardedClick = async () => {
@@ -2646,6 +2655,21 @@ export default function DangerZone() {
           </p>
         </div>
         <div className="mt-auto">
+          {slide ? (
+            <GlassSlideToConfirm
+              size="sm"
+              className="w-full"
+              fillClassName="bg-red-600 text-white"
+              pendingLabel={slide.pendingLabel}
+              successLabel={slide.successLabel}
+              errorLabel="Didn't work, see below"
+              resetAfter={2500}
+              disabled={isRunning}
+              onConfirm={slide.onConfirm}
+            >
+              {slide.label}
+            </GlassSlideToConfirm>
+          ) : (
           <Button
             variant={danger ? 'danger' : variant}
             size="sm"
@@ -2655,6 +2679,7 @@ export default function DangerZone() {
           >
             {isRunning ? 'Running...' : buttonText}
           </Button>
+          )}
           <StatusLine status={status} />
         </div>
       </Card>
@@ -3560,6 +3585,12 @@ export default function DangerZone() {
             description="Permanently deletes every player on YOUR team's current roster so you can import a fresh one. Roster import always merges (it never removes players missing from the sheet), so re-importing leaves old names behind — clear first, then re-import. Other teams' rosters are untouched."
             buttonText="Clear Roster"
             onClick={handleClearRoster}
+            slide={{
+              label: 'Slide to clear your roster',
+              pendingLabel: 'Clearing',
+              successLabel: 'Cleared',
+              onConfirm: () => handleClearRoster({ confirmed: true }),
+            }}
             status={clearRosterStatus}
           />
           </>)}

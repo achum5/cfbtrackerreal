@@ -9,7 +9,6 @@ import { useAuth } from '../../context/AuthContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { useTeamColors } from '../../hooks/useTeamColors'
 import { getContrastTextColor, readableTextOn } from '../../utils/colorUtils'
-import { StatRings } from '../../components/CfbUI'
 import { getPlayerStatsForTid, getTeamStatsForTid, hasAnyPlayerStats, hasAnyTeamStats } from '../../utils/boxScoreHelpers'
 import { teamAbbreviations } from '../../data/teamAbbreviations'
 import { TEAMS, getFBSTeamTids, resolveTid, getTeamByAbbr, getTidFromAbbr, getTidFromTeamName, setTeamYearField, getCurrentTeamTid, getCurrentTeamAbbr, getOriginalTeamAbbr, getGameTeamInfo, getGameOpponentInfo, getAbbrFromTeamName, getNameByAbbr, setPendingUserTeam, clearPendingUserTeam, getPendingUserTeamTid, getUserTeamTid } from '../../data/teamRegistry'
@@ -59,6 +58,7 @@ import AllConferenceModal from '../../components/AllConferenceModal'
 import PlayerMatchConfirmModal from '../../components/PlayerMatchConfirmModal'
 import ReturningPlayerConfirmModal from '../../components/ReturningPlayerConfirmModal'
 import NewJobEditModal from '../../components/NewJobEditModal'
+import GlassStatRings from '../../components/GlassStatRings'
 import PlayersLeavingModal from '../../components/PlayersLeavingModal'
 import DraftResultsModal from '../../components/DraftResultsModal'
 import TransferDestinationsModal from '../../components/TransferDestinationsModal'
@@ -3089,10 +3089,10 @@ export default function Dashboard() {
                   {/* Compact rings on mobile so OVR/OFF/DEF fit inline beside
                       the identity instead of wrapping to their own row. */}
                   <div className="sm:hidden">
-                    <StatRings items={ratingItems} ringColor={heroText} textColor={heroText} size="xs" />
+                    <GlassStatRings items={ratingItems} size="xs" />
                   </div>
                   <div className="hidden sm:block">
-                    <StatRings items={ratingItems} ringColor={heroText} textColor={heroText} size="md" />
+                    <GlassStatRings items={ratingItems} size="md" />
                   </div>
                   {!isViewOnly && !isCfb27Auto && (
                     <button

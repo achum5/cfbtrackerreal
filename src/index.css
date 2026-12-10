@@ -1425,3 +1425,15 @@ table.data-table th[data-numeric] {
     margin: 0.2in;
   }
 }
+
+/* Liquid Glass card fallback: GlassCard's look before its WebGL glass draws,
+   and for good on devices without WebGL2. The kit writes it in Tailwind 4
+   syntax (bg-white/(--glass-card-tint), backdrop-blur-(--glass-card-blur)),
+   which Tailwind 3 skips. The site is dark, so this is the kit's dark glass.
+   See src/components/liquid-glass/README.md. */
+[data-glass-host][style*='--glass-card-tint'] {
+  background-color: color-mix(in srgb, #282828 var(--glass-card-tint-dark, 62%), transparent);
+  border-color: rgba(255, 255, 255, 0.45);
+  -webkit-backdrop-filter: blur(var(--glass-card-blur, 3px)) saturate(1.5);
+  backdrop-filter: blur(var(--glass-card-blur, 3px)) saturate(1.5);
+}
