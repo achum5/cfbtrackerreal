@@ -131,31 +131,29 @@ export function portraitUrlFor(p, portraits) {
   return mapPortraitUrl(asset, null) || ''
 }
 
-function shapeRosterPlayer(p, numTid, year, pid, portraits = null) {
-  // The sheet flow stores the player's class in `year`; mirror that.
-  const klass = p.class || p.year || 'Fr'
-  // readRosterFromRosterSheet defaults a blank dev trait to 'Normal'.
-  const devTrait = p.devTrait || 'Normal'
-  const overall = Number.isFinite(Number(p.overall)) ? Number(p.overall) : 0
-  const name = (p.name || `${p.firstName || ''} ${p.lastName || ''}`).trim()
+// One bundled player as a roster-sheet row (readRosterFromRosterSheet's
+// shape): the fields a roster import takes, plus `attributes` when the file
+// has them. shapeRosterPlayer builds on it, and loadDefaultRosterRows hands
+// it to saveRoster.
+function rosterRowFor(p, portraits = null) {
   // CFB 27 launch rosters ship a per-player attribute map. Seed it into the
   // starting season so the player page / editor Attributes tabs show ratings
   // from day one. Other editions have no attributes here (left empty).
   const attrs = p.attributes && typeof p.attributes === 'object' && Object.keys(p.attributes).length
     ? p.attributes
     : null
-
   return {
-    // --- editable fields (mirror readRosterFromRosterSheet row shape) ---
-    name,
+    name: (p.name || `${p.firstName || ''} ${p.lastName || ''}`).trim(),
     firstName: p.firstName || '',
     lastName: p.lastName || '',
     position: p.position || 'QB',
-    year: klass,
-    devTrait,
+    // The sheet flow stores the player's class in `year`; mirror that.
+    year: p.class || p.year || 'Fr',
+    // readRosterFromRosterSheet defaults a blank dev trait to 'Normal'.
+    devTrait: p.devTrait || 'Normal',
     jerseyNumber: p.jerseyNumber || '',
     archetype: p.archetype || '',
-    overall,
+    overall: Number.isFinite(Number(p.overall)) ? Number(p.overall) : 0,
     height: p.height || '',
     weight: p.weight != null ? p.weight : null,
     hometown: p.hometown || '',
@@ -163,6 +161,18 @@ function shapeRosterPlayer(p, numTid, year, pid, portraits = null) {
     pictureUrl: portraitUrlFor(p, portraits),
     // abilities are bonus data the sheet flow doesn't capture — keep them.
     ...(Array.isArray(p.abilities) && p.abilities.length ? { abilities: p.abilities } : {}),
+    ...(attrs ? { attributes: attrs } : {}),
+  }
+}
+
+function shapeRosterPlayer(p, numTid, year, pid, portraits = null) {
+  const { attributes: attrs, ...row } = rosterRowFor(p, portraits)
+  const klass = row.year
+  const { devTrait, overall } = row
+
+  return {
+    // --- editable fields (mirror readRosterFromRosterSheet row shape) ---
+    ...row,
 
     // --- identity + immutable history (mirror saveRoster new-player path) ---
     pid,
@@ -213,6 +223,30 @@ export async function buildDefaultRosterPlayers(tid, year, startPID = 1, edition
   let pid = startPID
   const portraits = await loadPortraitMap(numTid)
   return src.filter(isNamedPlayer).map((p) => shapeRosterPlayer(p, numTid, year, pid++, portraits))
+}
+
+/**
+ * One team's bundled roster as roster-sheet rows, for saveRoster (with
+ * `startingRoster: true`) to add to an existing dynasty, e.g. when a coach
+ * takes a team whose roster was never loaded. Same players, roster update
+ * and faces as buildDefaultRosterPlayers; [] when there's no bundled roster.
+ *
+ * @param {number|string} tid
+ * @param {string|null}   edition
+ * @param {Object}        [options]
+ * @param {string}        [options.rosterWeek] - cfb27 only: the EA roster update
+ * @returns {Promise<Array>}
+ */
+export async function loadDefaultRosterRows(tid, edition = null, { rosterWeek = null } = {}) {
+  const numTid = Number(tid)
+  if (!Number.isFinite(numTid)) return []
+  const data = await loadRosterData(numTid, edition)
+  if (!data) return []
+  const patches = edition === 'cfb27' && data.sourceIteration ? await loadWeekPatches(rosterWeek) : []
+  const portraits = await loadPortraitMap(numTid)
+  return playersAsOf(Array.isArray(data.players) ? data.players : [], numTid, patches)
+    .filter(isNamedPlayer)
+    .map((p) => rosterRowFor(p, portraits))
 }
 
 /**

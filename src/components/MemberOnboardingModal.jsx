@@ -34,7 +34,7 @@ const dismissKey = (dynastyId, uid) => `onboardingDismissed:${dynastyId}:${uid}`
 
 export default function MemberOnboardingModal() {
   const { user } = useAuth()
-  const { currentDynasty, updateDynasty } = useDynasty()
+  const { currentDynasty, updateDynasty, loadStartingRosterForTeam } = useDynasty()
   const { toast } = useToast()
   const [isOpen, setIsOpen] = useState(false)
   const [labelDraft, setLabelDraft] = useState('')
@@ -147,6 +147,13 @@ export default function MemberOnboardingModal() {
         memberTeams,
         _coachesControlMigrated: true,
       })
+      // Their team's starting roster, if nobody has entered one yet (first
+      // season only). Never blocks joining.
+      try {
+        await loadStartingRosterForTeam(currentDynasty.id, tNum)
+      } catch (err) {
+        console.error('[MemberOnboardingModal] load starting roster failed:', err)
+      }
       toast.success(`Welcome to ${currentDynasty.dynastyName || 'the dynasty'}!`)
       setIsOpen(false)
     } catch (err) {

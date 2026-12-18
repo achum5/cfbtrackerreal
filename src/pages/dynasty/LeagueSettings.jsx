@@ -113,7 +113,7 @@ const ROLE_BADGE_VARIANT = {
 
 export default function LeagueSettings() {
   const { user } = useAuth()
-  const { currentDynasty, updateDynasty } = useDynasty()
+  const { currentDynasty, updateDynasty, loadStartingRosterForTeam } = useDynasty()
   const pathPrefix = usePathPrefix()
   const { toast } = useToast()
   const { confirm } = useConfirm()
@@ -466,11 +466,25 @@ export default function LeagueSettings() {
       }
       const { coaches } = applyControlledCoachTeam({ ...currentDynasty, coaches: base }, cid, year, tid)
       await writeCoaches(coaches)
+      await loadTeamRoster(tid)
     } catch (err) {
       console.error('[Members] assign team failed:', err)
       toast.error('Failed to assign team.')
     } finally {
       setBusyUid(null)
+    }
+  }
+
+  // After a coach takes a team: load that team's starting roster if it has
+  // none yet (first season only, see loadStartingRosterForTeam). A failure
+  // here never undoes the assignment; the roster can still be entered by hand.
+  const loadTeamRoster = async (tid) => {
+    try {
+      const { loaded } = await loadStartingRosterForTeam(currentDynasty.id, tid)
+      if (loaded) toast.success(`Loaded ${currentDynasty.teams?.[tid]?.name || 'the team'}'s roster (${loaded} players).`)
+    } catch (err) {
+      console.error('[Members] load starting roster failed:', err)
+      toast.error("Team assigned, but its roster couldn't be loaded. Enter it from the roster page.")
     }
   }
 
@@ -528,6 +542,7 @@ export default function LeagueSettings() {
       } else {
         const { coaches } = applyControlledCoachTeam(currentDynasty, cid, year, tid)
         await writeCoaches(coaches)
+        await loadTeamRoster(tid)
       }
     } catch (err) {
       console.error('[Members] set coach team failed:', err)

@@ -130,7 +130,7 @@ import {
 import { importUniverse, mergePosts, ensureUniverseLoaded, DEFAULT_SOCIAL_SETTINGS, DEFAULT_SOCIAL_PLATFORM, SOCIAL_UNIVERSE_VERSION } from '../data/socialModel'
 import { findMatchingPlayer, getPlayerLastHonorDescription, normalizePlayerName } from '../utils/playerMatching'
 import { syncDerivedFieldsFromV2, legacyMovementToCanonical, reconcileDevTraitMirror } from '../data/rosterModel'
-import { buildDefaultRosterPlayers, buildAllDefaultRosterPlayers, CFB27_LATEST_ROSTER_WEEK } from '../data/defaultRosterLoader'
+import { buildDefaultRosterPlayers, buildAllDefaultRosterPlayers, loadDefaultRosterRows, CFB27_LATEST_ROSTER_WEEK } from '../data/defaultRosterLoader'
 import { ownerNewJobData } from '../utils/newJobOwnership'
 import { bulkSeedPlayers } from '../utils/cfb27BulkSeed'
 import { syncPlayersToSubcollection } from '../utils/cfb27SyncPlayers'
@@ -152,7 +152,7 @@ import { shapeTargetForDatabase } from '../utils/recruitAttributes'
 import { settleOrProceed } from '../utils/firestoreWriteGuard'
 import { describeInvalidFirestoreValues, findInvalidFirestoreValues } from '../utils/firestorePayloadAudit'
 import { withTimeout } from '../utils/withTimeout'
-import { normalizeEditionKey, DEFAULT_EDITION, isPcAutoDynasty } from '../editions'
+import { normalizeEditionKey, DEFAULT_EDITION, isPcAutoDynasty, getEditionKey } from '../editions'
 import { getSyncStamp, setSyncStamp } from '../utils/subcollectionSyncStamp'
 import { SYNC_PHASES, getPhaseDurations, recordPhaseDuration } from '../utils/syncPhaseTiming'
 
@@ -18519,7 +18519,10 @@ export function DynastyProvider({ children }) {
     // If options.teamAbbr is provided, convert it to tid; otherwise
     // use current user team's tid.
     let teamTid
-    if (options.teamAbbr) {
+    if (options.tid != null && Number.isFinite(Number(options.tid))) {
+      // A specific team by tid (preferred over teamAbbr).
+      teamTid = Number(options.tid)
+    } else if (options.teamAbbr) {
       // Convert provided abbr to tid (for editing other teams).
       // Pass dynasty so a TB takeover's CURRENT abbr resolves to the
       // correct slot tid, not whatever the static map says.
@@ -18832,9 +18835,15 @@ export function DynastyProvider({ children }) {
           ? { attributesByYear: { [year]: player.attributes } }
           : {}),
         // Canonical v2 movement record — was a legacy movements[] entry.
-        movementByYear: {
-          [year]: { type: 'arrival', arrival: 'transfer_in', fromTid: null },
-        },
+        // A team's STARTING roster (options.startingRoster: the bundled roster
+        // loaded for a coach's team) gets none, like the roster seeded at
+        // creation: a transfer_in arrival would badge every player "Portal
+        // Transfer".
+        ...(options.startingRoster ? {} : {
+          movementByYear: {
+            [year]: { type: 'arrival', arrival: 'transfer_in', fromTid: null },
+          },
+        }),
       }
     })
 
@@ -19004,6 +19013,34 @@ export function DynastyProvider({ children }) {
       : { skipPlayersSubcollection: true }
     console.log(`[saveRoster] ${changedPidList.length} player(s) changed -> ${changedPidList.length ? 'writing only those' : 'no player writes'}`)
     await updateDynasty(dynastyId, rosterUpdates, rosterSaveOpts)
+  }
+
+  // Load a team's bundled starting roster when a coach takes it, so a league's
+  // other coaches get their rosters the way the creator's team did at
+  // creation. Only in the dynasty's first season (the bundled rosters are
+  // start-of-game rosters; years in, they'd bring back graduated players),
+  // only into a team with nobody on its roster that season, never for a
+  // custom/teambuilder slot or a PC save-sync dynasty (its rosters come from
+  // the save). Uses the dynasty's starting roster update (cfb27RosterWeek).
+  // Returns { loaded } (players added) and, when nothing was, a `reason`.
+  const loadStartingRosterForTeam = async (dynastyId, tid) => {
+    const dynasty = await findDynastyById(dynastyId)
+    const numTid = Number(tid)
+    if (!dynasty || !Number.isFinite(numTid)) return { loaded: 0, reason: 'unknown' }
+    if (isPcAutoDynasty(dynasty)) return { loaded: 0, reason: 'save-sync' }
+    const team = dynasty.teams?.[numTid]
+    if (!team || team.isCustom) return { loaded: 0, reason: 'custom-team' }
+    const year = Number(dynasty.currentYear)
+    const startYear = Number(dynasty.startYear)
+    if (!Number.isFinite(year) || (Number.isFinite(startYear) && year !== startYear)) {
+      return { loaded: 0, reason: 'not-first-season' }
+    }
+    const hasRoster = (dynasty.players || []).some(p => !p.isHonorOnly && isPlayerOnRoster(p, numTid, year, dynasty))
+    if (hasRoster) return { loaded: 0, reason: 'has-roster' }
+    const rows = await loadDefaultRosterRows(numTid, getEditionKey(dynasty), { rosterWeek: dynasty.cfb27RosterWeek || null })
+    if (!rows.length) return { loaded: 0, reason: 'no-bundled-roster' }
+    await saveRoster(dynastyId, rows, { tid: numTid, year, startingRoster: true })
+    return { loaded: rows.length }
   }
 
   const saveTeamRatings = async (dynastyId, ratings) => {
@@ -22695,6 +22732,7 @@ export function DynastyProvider({ children }) {
     revertWeek,
     saveSchedule,
     saveRoster,
+    loadStartingRosterForTeam,
     saveTeamRatings,
     saveTeamYearInfo,
     saveAllTeamRatings,
