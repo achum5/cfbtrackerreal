@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { Card, EmptyState } from '../../components/ui'
 import { useDynasty } from '../../context/DynastyContext'
 import { proxyImageUrl } from '../../utils/imageProxy'
-import { getTargetStatus } from '../../utils/recruitingTargets'
+import { getTargetStatus, isMyTarget } from '../../utils/recruitingTargets'
 import { getScoutScoresFor, headlinePercentile, predictRecruitOverall, ordinal } from '../../utils/scoutScore'
 import { getEditionKey, isPcAutoDynasty } from '../../editions'
 import { POSITION_FILTER_OPTIONS, matchesPositionFilter } from '../../utils/recruitFilters'
@@ -486,6 +486,11 @@ export default function ScoutBoard({ dynasty, year, userTid, pathPrefix, positio
     const out = []
     for (const p of dynasty?.players || []) {
       if (!p.isTarget || Number(p.targetYear) !== yearN) continue
+      // This team's board only. One user can run several teams (and a shared
+      // league has several members), and every team's targets sit in the same
+      // players array: without this, team 2's board listed team 1's targets,
+      // and Clear All or Remove there deleted or hid them for team 1.
+      if (!isMyTarget(p, userTid)) continue
       // Hidden from THIS page only (see handleHideFromBoard) — isTarget is
       // untouched, so the Recruiting Database / Scout Staff grading pool
       // below still sees this recruit exactly as before.

@@ -33,6 +33,7 @@ import { recruitPrefillTsv, commitTeamNames } from '../utils/recruitPrefillRows'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { isMyTarget } from '../utils/recruitingTargets'
 
 const isMobileDevice = () => {
   if (typeof window === 'undefined') return false
@@ -121,6 +122,9 @@ export default function RecruitingCommitmentsModal({
     const byPid = new Map()
     for (const p of players) {
       if (!p?.isTarget || Number(p.targetYear) !== Number(currentYear)) continue
+      // Only the active team's targets (currentTid is the team the user has
+      // switched to): another team's would prefill this team's list.
+      if (!isMyTarget(p, userTid)) continue
       const commitment = p.commitmentTid == null
         ? 'Uncommitted'
         : (Number(p.commitmentTid) === userTid ? userAbbr : abbrOf(p.commitmentTid))

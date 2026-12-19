@@ -96,7 +96,7 @@ import { buildPositionChangesSave } from '../../api/positionChanges'
 import { buildTrainingResultsSave, buildTrainingResultsAttributesSave } from '../../api/trainingResults'
 import { buildRecruitOverallsSave, buildRecruitOverallsAttributesSave } from '../../api/recruitOveralls'
 import { nextFreePid } from '../../api/pids'
-import { partitionRecruitingRows, reconcileRecruitingRows } from '../../utils/recruitingTargets'
+import { partitionRecruitingRows, reconcileRecruitingRows, isMyTarget } from '../../utils/recruitingTargets'
 
 // Helper function to normalize player names for consistent lookup
 const normalizePlayerName = (name) => {
@@ -674,7 +674,9 @@ export default function Dashboard() {
   // with; "Targets could be Committed at this point too"), each carrying the
   // exact recent-number shown everywhere else in the app.
   const getSigningClassTargets = (year) => {
-    const allTargets = (currentDynasty?.players || []).filter(p => p?.isTarget && p.name)
+    // The active team's targets (one user can run several teams).
+    const myTid = getUserTeamTid(currentDynasty)
+    const allTargets = (currentDynasty?.players || []).filter(p => p?.isTarget && p.name && isMyTarget(p, myTid))
     return allTargets
       .filter(p => Number(p.targetYear) === Number(year))
       .map(p => ({
@@ -3309,7 +3311,7 @@ export default function Dashboard() {
               // class year, not only when the preseason commitment key exists.
               const recruitYearNum = Number(currentDynasty.currentYear)
               const targetCount = (currentDynasty.players || []).filter(
-                (p) => p?.isTarget && Number(p.targetYear) === recruitYearNum
+                (p) => p?.isTarget && Number(p.targetYear) === recruitYearNum && isMyTarget(p, userTid)
               ).length
               const recruitingDone = targetCount > 0 || preseasonCommitments !== undefined
               const cnt = targetCount || (preseasonCommitments?.length || 0)

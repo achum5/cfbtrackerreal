@@ -250,11 +250,14 @@ export function reconcileRecruitingRows({
   const next = players.map((p) => ({ ...p }))
   const byPid = new Map(next.map((p, i) => [p.pid, i]))
 
-  // Name fallback index: ONLY target records in THIS class year. Never global,
-  // never rostered players — this is the B1 guard against name-hijack merges.
+  // Name fallback index: ONLY target records in THIS class year on THIS team's
+  // board. Never global, never rostered players — this is the B1 guard against
+  // name-hijack merges. Another team's target (a shared league member's, or a
+  // second team the same user runs) is never matched: both teams can chase the
+  // same recruit, and merging would overwrite that team's record.
   const targetNameIndex = new Map()
   next.forEach((p, i) => {
-    if (p.isTarget && Number(p.targetYear) === yearN && p.name) {
+    if (p.isTarget && Number(p.targetYear) === yearN && p.name && isMyTarget(p, userTid)) {
       targetNameIndex.set(normalizePlayerName(p.name), i)
     }
   })
@@ -271,7 +274,12 @@ export function reconcileRecruitingRows({
     const { status, commitmentTid } = classifyCommitment(row.commitment, userTid, dynastyTeams)
 
     let idx = -1
-    if (row.pid != null && byPid.has(row.pid)) idx = byPid.get(row.pid)
+    // A pid match on another team's target is not this row's record (same
+    // reason as the name index above); it becomes this team's own target.
+    if (row.pid != null && byPid.has(row.pid)) {
+      const hit = next[byPid.get(row.pid)]
+      if (!(hit?.isTarget && !isMyTarget(hit, userTid))) idx = byPid.get(row.pid)
+    }
     if (idx === -1) {
       const key = normalizePlayerName(row.name)
       if (targetNameIndex.has(key)) idx = targetNameIndex.get(key)
@@ -356,7 +364,7 @@ export function partitionRecruitingRows(rows, { players = [], userTid, classYear
   const targetNames = new Set()
   const targetPids = new Set()
   for (const p of players) {
-    if (p.isTarget && Number(p.targetYear) === yearN) {
+    if (p.isTarget && Number(p.targetYear) === yearN && isMyTarget(p, userTid)) {
       if (p.name) targetNames.add(normalizePlayerName(p.name))
       if (p.pid != null) targetPids.add(p.pid)
     }
