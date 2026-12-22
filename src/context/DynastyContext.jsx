@@ -14315,10 +14315,6 @@ export function DynastyProvider({ children }) {
 
     // Use dynasty's storageType to determine where to read games from
     const isCloudDynasty = dynasty.storageType === 'cloud'
-    // Read from the server, not the device's cache: this list is written back
-    // below, and a stale one would undo newer games.
-    const existingGames = await getDynastyGames(dynasty)
-
     // Only treat an incoming row as "I have data for this bowl" if it
     // carries both teams AND both scores. Blank rows in the sheet still
     // come back from the reader (column A is protected so bowlName is
@@ -14335,8 +14331,24 @@ export function DynastyProvider({ children }) {
       if (b.team2Score === null || b.team2Score === undefined) return false
       return true
     })
-    // Nothing to write. Falling through would rewrite every game as it was.
+    // Nothing to write (e.g. only playoff games were entered). Falling through
+    // would read every game, and rewrite them all as they were.
     if (validIncoming.length === 0) return []
+
+    // Cache-first on cloud: only the bowls below are written, so this doesn't
+    // need a full read from the server. On a long dynasty (7,000+ games) that
+    // read is most of the wait after pressing Import.
+    let existingGames
+    if (isCloudDynasty && dynasty._subcollectionsMigrated) {
+      try {
+        existingGames = await getGamesSubcollection(dynastyId)
+      } catch (err) {
+        existingGames = dynasty?.games || []
+      }
+    } else {
+      existingGames = await getDynastyGames(dynasty)
+    }
+
     const incomingValidNames = new Set(validIncoming.map(b => b.bowlName))
 
     // A user's own bowl entered in the game editor can be saved without a
@@ -15581,13 +15593,11 @@ export function DynastyProvider({ children }) {
 
         // Update local React state with the full games list (cheap vs. the
         // O(all games) Firestore rewrite we just avoided).
-        const updatedDynasty = { ...dynasty, games: updatedGames, lastModified: Date.now() }
-        setDynasties(prev => prev.map(d =>
-          String(d.id) === String(dynastyId) ? updatedDynasty : d
-        ))
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        // Patched onto the latest state, as in saveCPUBowlGames: a bowl import
+        // saves its rankings first, and `dynasty` can predate them.
+        const patch = { games: updatedGames, lastModified: Date.now() }
+        setDynasties(prev => prev.map(d => (String(d.id) === String(dynastyId) ? { ...d, ...patch } : d)))
+        setCurrentDynasty(prev => (prev && String(prev.id) === String(dynastyId) ? { ...prev, ...patch } : prev))
 
         const t1 = (typeof performance !== 'undefined' ? performance.now() : Date.now())
         console.log(`[saveCFPGames] Targeted write: ${changedGames.length} changed of ${updatedGames.length} total game(s) in ${Math.round(t1 - t0)}ms (${roundType})`)

@@ -43,7 +43,7 @@ const RANK_WEEK_OPTIONS = [
 ]
 
 export default function BowlWeek1Modal({ isOpen, onClose, onSave, currentYear, teamColors }) {
-  const { currentDynasty, saveRankings } = useDynasty()
+  const { currentDynasty, saveRankings, loadingDynastyId } = useDynasty()
   const { user } = useAuth()
   const { toast } = useToast()
   const { confirm } = useConfirm()
@@ -768,6 +768,11 @@ FINAL CHECK before you send
 
   if (!isOpen) return null
 
+  // The grid is filled from saved games and playoff seeds, so wait for a cloud
+  // dynasty to finish loading: opened sooner, it showed blank matchups and a
+  // season with nothing entered yet.
+  const isLoadingGames = !!loadingDynastyId && loadingDynastyId === currentDynasty?.id
+
   const embedUrl = sheetId ? getSheetEmbedUrl(sheetId, 'Bowl Games') : null
   const isLoading = creatingSheet
 
@@ -817,7 +822,11 @@ FINAL CHECK before you send
         </div>
 
         <div className="flex-1 flex flex-col overflow-hidden">
-          {useLocal && !showDeletedNote ? (
+          {useLocal && isLoadingGames ? (
+            <p className="px-5 sm:px-7 py-12 text-center text-sm text-txt-secondary" role="status">
+              Loading your games…
+            </p>
+          ) : useLocal && !showDeletedNote ? (
             <div className="flex-1 overflow-y-auto px-5 sm:px-7 py-5">
               <LocalDataEntry
                 aiPrompt={localAiPrompt}
