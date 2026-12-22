@@ -19,13 +19,14 @@ import {
   isBowlInWeek1,
   getBowlGamesList,
 } from '../services/sheetsService'
-import { getCurrentTeamTid, getCurrentTeamAbbr, getGameTeamInfo, TEAMS, getTeamNameLabel } from '../data/teamRegistry'
+import { getCurrentTeamTid, getCurrentTeamAbbr, getGameTeamInfo, TEAMS, getTeamNameLabel, getTeamNameOptions, getTeamNameAliases } from '../data/teamRegistry'
 import { CFP_BRACKET_SLOTS } from '../data/cfpConstants'
 import { getModalColors } from '../utils/colorUtils'
 import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { BOWL_ENTRY_COLUMNS, normalizeBowlRows, readBowlEntry, describeBowlProblems } from '../utils/bowlEntry'
 
 const isMobileDevice = () => {
   if (typeof window === 'undefined') return false
@@ -97,6 +98,14 @@ export default function BowlWeek1Modal({ isOpen, onClose, onSave, currentYear, t
     return excluded
   }, [currentDynasty, currentYear])
 
+  // Team pickers and paste clean-up for the entry grid.
+  const teamColumns = useMemo(() => {
+    const names = getTeamNameOptions(currentDynasty?.teams, { includeFCS: false })
+    return { 'Team 1': names, 'Team 2': names }
+  }, [currentDynasty?.teams])
+  const bowlNames = useMemo(() => getBowlGamesList(currentDynasty), [currentDynasty, currentYear])
+  const normalizeRows = (rows) => normalizeBowlRows(rows, bowlNames)
+
   // Local-grid pre-fill: one self-describing row per Bowl Week 1 slot, in the
   // sheet's row order, filled from whatever is already saved so results can
   // be edited in place. Every other entry modal seeds its grid this way; the
@@ -108,7 +117,7 @@ export default function BowlWeek1Modal({ isOpen, onClose, onSave, currentYear, t
     if (!isOpen) return ''
     const yearNum = Number(currentYear)
     const teamsForResolve = currentDynasty?.teams || currentDynasty?.customTeams || TEAMS
-    const abbrFromTid = (tid) => (tid == null ? null : (getGameTeamInfo(teamsForResolve, tid)?.abbr || null))
+    const nameFromTid = (tid) => (tid == null ? null : (getTeamNameLabel(teamsForResolve, tid) || getGameTeamInfo(teamsForResolve, tid)?.abbr || null))
     const userTeamAbbr = getCurrentTeamAbbr(currentDynasty) || ''
     const cell = (v) => (v === null || v === undefined ? '' : String(v))
 
@@ -123,14 +132,14 @@ export default function BowlWeek1Modal({ isOpen, onClose, onSave, currentYear, t
       if (!isBowl || !isBowlInWeek1(g.bowlName, currentDynasty)) continue
       byBowl.set(g.bowlName, g.opponent
         ? { team1: g.userTeam || userTeamAbbr, team2: g.opponent, team1Rank: g.teamRank ?? g.team1Rank, team2Rank: g.opponentRank ?? g.team2Rank, team1Score: g.teamScore, team2Score: g.opponentScore }
-        : { team1: abbrFromTid(g.team1Tid) || g.team1, team2: abbrFromTid(g.team2Tid) || g.team2, team1Rank: g.team1Rank, team2Rank: g.team2Rank, team1Score: g.team1Score, team2Score: g.team2Score })
+        : { team1: nameFromTid(g.team1Tid) || g.team1, team2: nameFromTid(g.team2Tid) || g.team2, team1Rank: g.team1Rank, team2Rank: g.team2Rank, team1Score: g.team1Score, team2Score: g.team2Score })
     }
 
     // CFP First Round: teams come from the seeds even before a result exists.
     const cfpSeeds = currentDynasty?.cfpSeedsByYear?.[yearNum] || []
-    const seedToAbbr = (seed) => {
+    const seedToName = (seed) => {
       const e = cfpSeeds.find(s => s.seed === seed)
-      return e ? (abbrFromTid(e.tid) || e.team || '') : ''
+      return e ? (nameFromTid(e.tid) || e.team || '') : ''
     }
     const firstRound = (currentDynasty?.games || [])
       .filter(g => g && (g.gameType === 'cfp_first_round' || g.isCFPFirstRound) && Number(g.year) === yearNum)
@@ -146,8 +155,8 @@ export default function BowlWeek1Modal({ isOpen, onClose, onSave, currentYear, t
         if (m) {
           const hi = Number(m[1]); const lo = Number(m[2])
           const hit = firstRound.find(f => (f.seed1 === hi && f.seed2 === lo) || (f.seed1 === lo && f.seed2 === hi))?.g
-          const t1 = (hit && (abbrFromTid(hit.team1Tid) || hit.team1)) || seedToAbbr(hi)
-          const t2 = (hit && (abbrFromTid(hit.team2Tid) || hit.team2)) || seedToAbbr(lo)
+          const t1 = (hit && (nameFromTid(hit.team1Tid) || hit.team1)) || seedToName(hi)
+          const t2 = (hit && (nameFromTid(hit.team2Tid) || hit.team2)) || seedToName(lo)
           return [bowl, cell(t1), cell(hit?.team1Rank), cell(t2), cell(hit?.team2Rank), cell(hit?.team1Score), cell(hit?.team2Score)].join('\t')
         }
         const ex = byBowl.get(bowl)
@@ -472,14 +481,18 @@ FINAL CHECK before you send
   // name already in col A), and POLL rows are reshaped POLL/Rank/Team →
   // ['', Team, Rank] to recreate the empty-col-A poll layout the parser reads.
   const handleLocalImport = async (text) => {
-    const splitRows = splitTsv(text)
-    const rows = splitRows.map(row => {
-      if (row[0] === 'POLL') {
-        return ['', row[2] || '', row[1] || '']
-      }
-      return row
+    const entry = readBowlEntry(splitTsv(text), {
+      bowlNames,
+      weekLabel: 'Bowl Week 1',
+      teams: currentDynasty?.teams || currentDynasty?.customTeams,
     })
-    const bowlGames = await readBowlGamesFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows })
+    // Never close as if it worked when there was nothing to save.
+    if (entry.scored === 0 && entry.polls === 0) {
+      throw new Error(entry.problems.length
+        ? `Nothing saved. ${describeBowlProblems(entry.problems)}.`
+        : 'No scores found. Each game needs both teams and both scores.')
+    }
+    const bowlGames = await readBowlGamesFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows: entry.rows })
 
     // Save post-bowl poll rankings if the AI included them (mirrors handleSave).
     const pollEntries = bowlGames.pollEntries || []
@@ -492,6 +505,15 @@ FINAL CHECK before you send
     }
 
     await onSave(bowlGames)
+    const saved = entry.scored > 0
+      ? `Saved ${entry.scored} game${entry.scored === 1 ? '' : 's'}.`
+      : 'Saved the rankings. No scores were entered.'
+    if (entry.problems.length > 0) {
+      // Stay open on the rows that still need fixing.
+      toast.warning(`${saved} Not saved: ${describeBowlProblems(entry.problems)}.`, { duration: 12000 })
+      return
+    }
+    toast.success(saved)
     onClose()
   }
 
@@ -660,6 +682,9 @@ FINAL CHECK before you send
     if (alsoDelete) setDeletingSheet(true); else setSyncing(true)
     try {
       const bowlGames = await readBowlGamesFromSheet(sheetId, currentDynasty?.teams || currentDynasty?.customTeams)
+      if (!(bowlGames.pollEntries || []).length && !bowlGames.some((g) => g.team1Score != null && g.team2Score != null)) {
+        throw new Error('no scores found in the sheet. Each game needs both teams and both scores.')
+      }
 
       // Save post-bowl poll rankings if the AI included them
       const pollEntries = bowlGames.pollEntries || []
@@ -768,7 +793,7 @@ FINAL CHECK before you send
     >
       <div
         className={`card-elevated relative w-full max-h-[calc(100dvh-4rem)] flex flex-col overflow-hidden ${
-          useEmbedded ? 'sm:w-[95vw] sm:h-[95dvh]' : 'sm:max-w-[680px] sm:h-auto'
+          useEmbedded ? 'sm:w-[95vw] sm:h-[95dvh]' : useLocal ? 'sm:max-w-[960px] sm:h-auto' : 'sm:max-w-[680px] sm:h-auto'
         }`}
         onMouseDown={(e) => e.stopPropagation()}
       >
@@ -801,6 +826,10 @@ FINAL CHECK before you send
                 onCancel={onClose}
                 importLabel="Import Bowl Week 1"
                 initialText={initialBowlText}
+                columns={BOWL_ENTRY_COLUMNS}
+                comboboxColumns={teamColumns}
+                comboboxAliases={getTeamNameAliases(currentDynasty?.teams)}
+                normalizeRows={normalizeRows}
               >
                 <section className="text-center">
                   <label htmlFor="bw1-rank-week" className="label-xs text-txt-tertiary block mb-2">

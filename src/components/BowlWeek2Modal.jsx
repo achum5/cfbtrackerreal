@@ -19,11 +19,12 @@ import {
   isBowlInWeek2,
   getBowlGamesWeek2,
 } from '../services/sheetsService'
-import { getCurrentTeamAbbr, getCurrentTeamTid, TEAMS, getGameTeamInfo, getTeamNameLabel } from '../data/teamRegistry'
+import { getCurrentTeamAbbr, getCurrentTeamTid, TEAMS, getGameTeamInfo, getTeamNameLabel, getTeamNameOptions, getTeamNameAliases } from '../data/teamRegistry'
 import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { BOWL_ENTRY_COLUMNS, normalizeBowlRows, readBowlEntry, describeBowlProblems } from '../utils/bowlEntry'
 import { DEFAULT_BOWL_CONFIG, CFP_NY6_BOWLS, CFP_BRACKET_SLOTS } from '../data/cfpConstants'
 
 const isMobileDevice = () => {
@@ -171,13 +172,9 @@ export default function BowlWeek2Modal({ isOpen, onClose, onSave, currentYear, t
     return lines.join('\n')
   }, [currentDynasty, currentYear, effectiveRankWeek])
 
-  // EXACT row-by-row table the sheet uses for column A — already
-  // sorted by getBowlGamesWeek2 to interleave the user's QF bowls
-  // alphabetically with the regular Week 2 bowls. Inline per-row CFP
-  // QF matchup hints (Team 1 = first-round winner, Team 2 = bye seed)
-  // mean the AI doesn't have to infer alphabetical position or invent
-  // playoff matchups — the row table IS the answer.
-  const bw2RowTable = useMemo(() => {
+  // Each quarterfinal row's matchup, keyed by its row name: the bye seed that
+  // hosts it, the first-round pair that feeds it, and the teams known so far.
+  const qfByBowl = useMemo(() => {
     const cfpSeeds = currentDynasty?.cfpSeedsByYear?.[currentYear] || []
     const teams = currentDynasty?.teams || TEAMS
     const cfg = currentDynasty?.cfpBowlConfigByYear?.[currentYear] || DEFAULT_BOWL_CONFIG
@@ -221,11 +218,25 @@ export default function BowlWeek2Modal({ isOpen, onClose, onSave, currentYear, t
       [`${cfg.seed4 || DEFAULT_BOWL_CONFIG.seed4} (CFP QF)`]: { byeSeed: 4, frHigh: 5, frLow: 12 },
     }
 
+    for (const m of Object.values(qfMap)) {
+      m.bye = seedToAbbr(m.byeSeed)
+      m.winner = winnerForSeedPair(m.frHigh, m.frLow)
+    }
+    return qfMap
+  }, [currentDynasty, currentYear])
+
+  // EXACT row-by-row table the sheet uses for column A — already
+  // sorted by getBowlGamesWeek2 to interleave the user's QF bowls
+  // alphabetically with the regular Week 2 bowls. Inline per-row CFP
+  // QF matchup hints (Team 1 = first-round winner, Team 2 = bye seed)
+  // mean the AI doesn't have to infer alphabetical position or invent
+  // playoff matchups — the row table IS the answer.
+  const bw2RowTable = useMemo(() => {
+    const cfg = currentDynasty?.cfpBowlConfigByYear?.[currentYear] || DEFAULT_BOWL_CONFIG
     const cfpHintFor = (bowl) => {
-      const m = qfMap[bowl]
+      const m = qfByBowl[bowl]
       if (!m) return ''
-      const byeAbbr = seedToAbbr(m.byeSeed)
-      const winner = winnerForSeedPair(m.frHigh, m.frLow)
+      const { bye: byeAbbr, winner } = m
       if (byeAbbr && winner) {
         return `Team 1 = ${winner} (won #${m.frHigh} vs #${m.frLow}) Team 2 = ${byeAbbr} (#${m.byeSeed} seed, bye)`
       }
@@ -247,7 +258,57 @@ export default function BowlWeek2Modal({ isOpen, onClose, onSave, currentYear, t
         ? `  ${rowNum} (sheet row ${sheetRow}) | ${namePadded} | ${hint}`
         : `  ${rowNum} (sheet row ${sheetRow}) | ${namePadded} |`
     }).join('\n')
-  }, [currentDynasty, currentYear, excludedBowlGames])
+  }, [currentDynasty, currentYear, excludedBowlGames, qfByBowl])
+
+  // Team pickers and paste clean-up for the entry grid.
+  const teamColumns = useMemo(() => {
+    const names = getTeamNameOptions(currentDynasty?.teams, { includeFCS: false })
+    return { 'Team 1': names, 'Team 2': names }
+  }, [currentDynasty?.teams])
+  const bowlNames = useMemo(
+    () => getBowlGamesWeek2(currentDynasty?.cfpBowlConfigByYear?.[currentYear] || null, currentDynasty),
+    [currentDynasty, currentYear],
+  )
+  const normalizeRows = (rows) => normalizeBowlRows(rows, bowlNames)
+
+  // Grid pre-fill: one row per Bowl Week 2 game with whatever is already saved,
+  // the same as Bowl Week 1. Without it the grid opened as a single blank row
+  // and typing scores in meant knowing every bowl's exact name. Rows left blank
+  // don't touch a saved result.
+  const initialBowlText = useMemo(() => {
+    if (!isOpen) return ''
+    const yearNum = Number(currentYear)
+    const teams = currentDynasty?.teams || currentDynasty?.customTeams || TEAMS
+    const nameFromTid = (tid) => (tid == null ? null : (getTeamNameLabel(teams, tid) || getGameTeamInfo(teams, tid)?.abbr || null))
+    const scored = (g) => g?.team1Score != null && g?.team2Score != null
+    const qfRowName = (name) => (/\(CFP\s*QF\)\s*$/i.test(name || '') ? name : `${name} (CFP QF)`)
+
+    const byBowl = new Map()
+    for (const b of (currentDynasty?.bowlGamesByYear?.[yearNum]?.week2 || [])) {
+      if (b?.bowlName) byBowl.set(b.bowlName, b)
+    }
+    for (const g of (currentDynasty?.games || [])) {
+      if (!g || Number(g.year) !== yearNum || !g.bowlName) continue
+      const row = {
+        team1: nameFromTid(g.team1Tid) || g.team1, team2: nameFromTid(g.team2Tid) || g.team2,
+        team1Rank: g.team1Rank, team2Rank: g.team2Rank, team1Score: g.team1Score, team2Score: g.team2Score,
+      }
+      if (g.gameType === 'cfp_quarterfinal' || g.isCFPQuarterfinal) {
+        // An unplayed bracket slot has no result to show; the matchup below
+        // fills in its teams.
+        if (scored(g)) byBowl.set(qfRowName(g.bowlName), row)
+      } else if (g.isBowlGame && (g.bowlWeek ? g.bowlWeek === 'week2' : isBowlInWeek2(g.bowlName, currentDynasty))) {
+        byBowl.set(g.bowlName, row)
+      }
+    }
+    return bowlNames
+      .filter((bowl) => !excludedBowlGames.includes(bowl))
+      .map((bowl) => {
+        const g = byBowl.get(bowl) || { team1: qfByBowl[bowl]?.winner, team2: qfByBowl[bowl]?.bye }
+        return [bowl, g.team1, g.team1Rank, g.team2, g.team2Rank, g.team1Score, g.team2Score].map((v) => v ?? '').join('\t')
+      })
+      .join('\n')
+  }, [isOpen, currentDynasty, currentYear, bowlNames, excludedBowlGames, qfByBowl])
 
   const persistSfBowlConfig = async () => {
     if (!currentDynasty?.id) return
@@ -509,14 +570,18 @@ FINAL CHECK before you send
   // config is persisted first, mirroring handleSave.
   const handleLocalImport = async (text) => {
     await persistSfBowlConfig()
-    const splitRows = splitTsv(text)
-    const rows = splitRows.map(row => {
-      if (row[0] === 'POLL') {
-        return ['', row[2] || '', row[1] || '']
-      }
-      return row
+    const entry = readBowlEntry(splitTsv(text), {
+      bowlNames,
+      weekLabel: 'Bowl Week 2',
+      teams: currentDynasty?.teams || currentDynasty?.customTeams,
     })
-    const bowlGames = await readBowlWeek2GamesFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows })
+    // Never close as if it worked when there was nothing to save.
+    if (entry.scored === 0 && entry.polls === 0) {
+      throw new Error(entry.problems.length
+        ? `Nothing saved. ${describeBowlProblems(entry.problems)}.`
+        : 'Semifinal bowls saved. No scores found: each game needs both teams and both scores.')
+    }
+    const bowlGames = await readBowlWeek2GamesFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows: entry.rows })
 
     const pollEntries = bowlGames.pollEntries || []
     if (pollEntries.length > 0 && currentDynasty?.id) {
@@ -528,6 +593,15 @@ FINAL CHECK before you send
     }
 
     await onSave(bowlGames)
+    const saved = entry.scored > 0
+      ? `Saved ${entry.scored} game${entry.scored === 1 ? '' : 's'}.`
+      : 'Saved the rankings. No scores were entered.'
+    if (entry.problems.length > 0) {
+      // Stay open on the rows that still need fixing.
+      toast.warning(`${saved} Not saved: ${describeBowlProblems(entry.problems)}.`, { duration: 12000 })
+      return
+    }
+    toast.success(saved)
     onClose()
   }
 
@@ -703,6 +777,9 @@ FINAL CHECK before you send
     try {
       await persistSfBowlConfig()
       const bowlGames = await readBowlWeek2GamesFromSheet(sheetId, currentDynasty?.teams || currentDynasty?.customTeams)
+      if (!(bowlGames.pollEntries || []).length && !bowlGames.some((g) => g.team1Score != null && g.team2Score != null)) {
+        throw new Error('no scores found in the sheet. Each game needs both teams and both scores. (Your semifinal bowls were saved.)')
+      }
 
       const pollEntries = bowlGames.pollEntries || []
       if (pollEntries.length > 0 && currentDynasty?.id) {
@@ -815,7 +892,7 @@ FINAL CHECK before you send
     >
       <div
         className={`card-elevated w-full max-h-[calc(100dvh-4rem)] flex flex-col overflow-hidden ${
-          useEmbedded ? 'sm:w-[95vw] sm:h-[95dvh]' : 'sm:max-w-[680px] sm:h-auto'
+          useEmbedded ? 'sm:w-[95vw] sm:h-[95dvh]' : useLocal ? 'sm:max-w-[960px] sm:h-auto' : 'sm:max-w-[680px] sm:h-auto'
         }`}
         onMouseDown={(e) => e.stopPropagation()}
       >
@@ -847,6 +924,11 @@ FINAL CHECK before you send
                 onUseGoogle={() => setUseLocal(false)}
                 onCancel={onClose}
                 importLabel="Import Bowl Week 2"
+                initialText={initialBowlText}
+                columns={BOWL_ENTRY_COLUMNS}
+                comboboxColumns={teamColumns}
+                comboboxAliases={getTeamNameAliases(currentDynasty?.teams)}
+                normalizeRows={normalizeRows}
               >
                 {sfHostBowlsBlock}
                 <section className="text-center">

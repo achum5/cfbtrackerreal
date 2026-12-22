@@ -22,6 +22,7 @@ import WeekOnePreviewModal from '../../components/WeekOnePreviewModal'
 import SocialFeed from '../../components/SocialFeed'
 import { DEFAULT_SOCIAL_PLATFORM, getEffectiveCharacters } from '../../data/socialModel'
 import buildRecapLinks from '../../utils/buildRecapLinks'
+import { splitBowlWeek1Games, splitBowlWeek2Games } from '../../utils/bowlEntry'
 import { getRivalryTrophyForTeams } from '../../utils/trophyEngine'
 import { regularSeasonWeekOptions, weeksInUse } from '../../utils/seasonCalendar'
 import { useTeamColors } from '../../hooks/useTeamColors'
@@ -604,26 +605,15 @@ export default function WeeklyScores() {
       // user picked in its rankings-week dropdown. Saving them again here at
       // a slot computed from the current week wrote the same poll into a
       // second slot whenever the two disagreed.
-      const gamesWithScores = bowlGames.filter(g =>
-        g.team1Score !== null && g.team1Score !== undefined &&
-        g.team2Score !== null && g.team2Score !== undefined
-      )
-      const sanitize = (g) => ({
-        bowlName: g.bowlName || '', team1: g.team1 || '', team2: g.team2 || '',
-        team1Score: typeof g.team1Score === 'number' ? g.team1Score : null,
-        team2Score: typeof g.team2Score === 'number' ? g.team2Score : null,
-        winner: g.winner || null,
-      })
-      const cfpFR = gamesWithScores.filter(g => g.bowlName?.startsWith('CFP First Round')).map(g => {
-        const m = g.bowlName?.match(/#(\d+) vs #(\d+)/)
-        return { seed1: m ? parseInt(m[1]) : null, seed2: m ? parseInt(m[2]) : null, ...sanitize(g) }
-      })
-      const regularBowls = gamesWithScores.filter(g => !g.bowlName?.startsWith('CFP First Round')).map(sanitize)
-      await saveCPUBowlGames(currentDynasty.id, regularBowls, year, 'week1')
-      if (cfpFR.length > 0) await saveCFPGames(currentDynasty.id, cfpFR, year, GAME_TYPES.CFP_FIRST_ROUND)
-      setBowlWeek1Open(false)
+      const { bowls, firstRound } = splitBowlWeek1Games(bowlGames)
+      const saved = await saveCPUBowlGames(currentDynasty.id, bowls, year, 'week1')
+      if (!saved) throw new Error("The scores weren't saved.")
+      if (firstRound.length > 0) await saveCFPGames(currentDynasty.id, firstRound, year, GAME_TYPES.CFP_FIRST_ROUND)
     } catch (err) {
+      // Rethrow: the modal reports the error and stays open. Swallowed here, it
+      // closed as if the scores had been saved.
       console.error('[WeeklyScores] Bowl Week 1 save error:', err)
+      throw err
     }
   }
 
@@ -632,26 +622,15 @@ export default function WeeklyScores() {
       const year = displayYear
       // Poll rows already saved by BowlWeek2Modal at the user's chosen slot
       // (see handleBowlWeek1Save).
-      const gamesWithScores = bowlGames.filter(g =>
-        g.team1Score !== null && g.team1Score !== undefined &&
-        g.team2Score !== null && g.team2Score !== undefined
-      )
-      const sanitize = (g) => ({
-        bowlName: g.bowlName || '', team1: g.team1 || '', team2: g.team2 || '',
-        team1Score: typeof g.team1Score === 'number' ? g.team1Score : null,
-        team2Score: typeof g.team2Score === 'number' ? g.team2Score : null,
-        winner: g.winner || null,
-      })
-      const cfpQF = gamesWithScores.filter(g => g.bowlName?.includes('(CFP QF)')).map(g => {
-        const m = g.bowlName?.match(/#(\d+) vs #(\d+)/)
-        return { seed1: m ? parseInt(m[1]) : null, seed2: m ? parseInt(m[2]) : null, ...sanitize(g) }
-      })
-      const regularBowls = gamesWithScores.filter(g => !g.bowlName?.includes('(CFP QF)')).map(sanitize)
-      await saveCPUBowlGames(currentDynasty.id, regularBowls, year, 'week2')
-      if (cfpQF.length > 0) await saveCFPGames(currentDynasty.id, cfpQF, year, GAME_TYPES.CFP_QUARTERFINAL)
-      setBowlWeek2Open(false)
+      const { bowls, quarterfinals } = splitBowlWeek2Games(bowlGames, currentDynasty, year)
+      const saved = await saveCPUBowlGames(currentDynasty.id, bowls, year, 'week2')
+      if (!saved) throw new Error("The scores weren't saved.")
+      if (quarterfinals.length > 0) await saveCFPGames(currentDynasty.id, quarterfinals, year, GAME_TYPES.CFP_QUARTERFINAL)
     } catch (err) {
+      // Rethrow: the modal reports the error and stays open. Swallowed here, it
+      // closed as if the scores had been saved.
       console.error('[WeeklyScores] Bowl Week 2 save error:', err)
+      throw err
     }
   }
 

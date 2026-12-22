@@ -3466,12 +3466,14 @@ const CFP_QF_MATCHUPS_BY_SEED = {
 // sorted row order the sheet uses (which depends on the user's QF bowl
 // assignments — Cotton vs. Sugar vs. Rose vs. Orange swap positions).
 export const getBowlGamesWeek2 = (cfpBowlConfig = null, dynasty = null) => {
-  // Default bowl config if not provided
-  const config = cfpBowlConfig || {
-    seed1: 'Sugar Bowl',
-    seed2: 'Cotton Bowl',
-    seed3: 'Rose Bowl',
-    seed4: 'Orange Bowl'
+  // Defaults for any quarterfinal bowl that isn't set. A config can exist with
+  // only the semifinal bowls in it (saved from the Bowl Week 2 modal), which
+  // listed the quarterfinals as "undefined (CFP QF)".
+  const config = {
+    seed1: cfpBowlConfig?.seed1 || 'Sugar Bowl',
+    seed2: cfpBowlConfig?.seed2 || 'Cotton Bowl',
+    seed3: cfpBowlConfig?.seed3 || 'Rose Bowl',
+    seed4: cfpBowlConfig?.seed4 || 'Orange Bowl'
   }
 
   // Get the 4 CFP QF bowl names from config (seed1-4 are QF games)

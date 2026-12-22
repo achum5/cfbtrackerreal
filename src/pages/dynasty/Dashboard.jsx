@@ -87,6 +87,7 @@ import { isSameYear } from '../../utils/compareUtils'
 import { calculateRecruitingClassScore, formatRecruitingClassScore, flattenClassCommitments } from '../../utils/recruitingScore'
 import { normalizeLeavingReason } from '../../utils/leavingReason'
 import { findRosterPlayerByName } from '../../utils/playerMatching'
+import { splitBowlWeek1Games, splitBowlWeek2Games } from '../../utils/bowlEntry'
 import { buildPlayersLeavingSave } from '../../api/playersLeaving'
 import { buildTransferDestinationsSave } from '../../api/transferDestinations'
 import { buildPortalTransferClassSave, buildFringeCaseClassSave, getFringeCasePlayers } from '../../api/classAssignments'
@@ -8657,83 +8658,18 @@ export default function Dashboard() {
         onSave={async (bowlGames) => {
           try {
             const year = currentDynasty.currentYear
-            const userTeamAbbr = getCurrentTeamAbbr(currentDynasty)
-
-            console.log('[BowlWeek1 onSave] Received', bowlGames.length, 'bowl games from sheet')
-            console.log('[BowlWeek1 onSave] Sample games:', bowlGames.slice(0, 5).map(g => ({
-              bowl: g.bowlName,
-              team1: g.team1,
-              team2: g.team2,
-              score1: g.team1Score,
-              score2: g.team2Score,
-              score1Type: typeof g.team1Score,
-              score2Type: typeof g.team2Score
-            })))
-
-            // Helper to sanitize game data for Firestore (replace null/undefined with valid defaults)
-            const sanitizeGame = (game) => ({
-              bowlName: game.bowlName || '',
-              team1: game.team1 || '',
-              team2: game.team2 || '',
-              team1Score: typeof game.team1Score === 'number' ? game.team1Score : null,
-              team2Score: typeof game.team2Score === 'number' ? game.team2Score : null,
-              winner: game.winner || null
-            })
-
-            // Filter games that have at least one score entered (games that were played)
-            const gamesWithScores = bowlGames.filter(g =>
-              g.team1Score !== null && g.team1Score !== undefined &&
-              g.team2Score !== null && g.team2Score !== undefined
-            )
-
-            console.log('[BowlWeek1 onSave] Games with scores:', gamesWithScores.length)
-            if (gamesWithScores.length < bowlGames.length) {
-              const gamesWithoutScores = bowlGames.filter(g =>
-                g.team1Score === null || g.team1Score === undefined ||
-                g.team2Score === null || g.team2Score === undefined
-              )
-              console.log('[BowlWeek1 onSave] Games WITHOUT scores (excluded):', gamesWithoutScores.length, gamesWithoutScores.slice(0, 3).map(g => ({ bowl: g.bowlName, score1: g.team1Score, score2: g.team2Score })))
-            }
-
-            // Separate CFP First Round games from regular bowl games
-            const cfpFirstRoundGames = gamesWithScores.filter(g => g.bowlName?.startsWith('CFP First Round'))
-            const regularBowlGames = gamesWithScores.filter(g => !g.bowlName?.startsWith('CFP First Round'))
-
-            // Transform CFP First Round games to unified format
-            const cfpFirstRound = cfpFirstRoundGames.map(game => {
-              const sanitized = sanitizeGame(game)
-              // Extract seed numbers from bowl name like "CFP First Round (#5 vs #12)"
-              const seedMatch = game.bowlName?.match(/#(\d+) vs #(\d+)/)
-              const seed1 = seedMatch ? parseInt(seedMatch[1]) : null
-              const seed2 = seedMatch ? parseInt(seedMatch[2]) : null
-              return {
-                seed1,
-                seed2,
-                team1: sanitized.team1,
-                team2: sanitized.team2,
-                team1Score: sanitized.team1Score,
-                team2Score: sanitized.team2Score,
-                winner: sanitized.winner
-              }
-            })
-
-            // Sanitize regular bowl games
-            const sanitizedBowlGames = regularBowlGames.map(sanitizeGame)
-
-            console.log('[BowlWeek1 onSave] Regular bowl games to save:', sanitizedBowlGames.length)
-            console.log('[BowlWeek1 onSave] CFP First Round games to save:', cfpFirstRound.length)
+            const { bowls, firstRound } = splitBowlWeek1Games(bowlGames)
 
             // UNIFIED STORAGE: Save bowl games to games[] array only
             // saveCPUBowlGames handles user game preservation internally
-            await saveCPUBowlGames(currentDynasty.id, sanitizedBowlGames, year, 'week1')
+            const saved = await saveCPUBowlGames(currentDynasty.id, bowls, year, 'week1')
+            if (!saved) throw new Error("The scores weren't saved.")
 
             // UNIFIED STORAGE: Save CFP First Round games to games[] array only
             // saveCFPGames handles user game preservation internally
-            if (cfpFirstRound.length > 0) {
-              await saveCFPGames(currentDynasty.id, cfpFirstRound, year, GAME_TYPES.CFP_FIRST_ROUND)
+            if (firstRound.length > 0) {
+              await saveCFPGames(currentDynasty.id, firstRound, year, GAME_TYPES.CFP_FIRST_ROUND)
             }
-
-            console.log('[BowlWeek1 onSave] Save complete')
           } catch (error) {
             console.error('Bowl Week 1 - Save failed:', error)
             throw error
@@ -8752,86 +8688,7 @@ export default function Dashboard() {
             const year = currentDynasty.currentYear
             const userTeamAbbr = getCurrentTeamAbbr(currentDynasty)
 
-            // Helper to sanitize game data for Firestore (replace null/undefined with valid defaults)
-            const sanitizeGame = (game) => ({
-              bowlName: game.bowlName || '',
-              team1: game.team1 || '',
-              team2: game.team2 || '',
-              team1Score: typeof game.team1Score === 'number' ? game.team1Score : null,
-              team2Score: typeof game.team2Score === 'number' ? game.team2Score : null,
-              winner: game.winner || null
-            })
-
-            // Filter games that have scores entered (games that were played)
-            const gamesWithScores = bowlGames.filter(g =>
-              g.team1Score !== null && g.team1Score !== undefined &&
-              g.team2Score !== null && g.team2Score !== undefined
-            )
-
-
-            // Separate CFP Quarterfinal games from regular bowl games
-            const cfpQuarterfinalGames = gamesWithScores.filter(game =>
-              game.bowlName?.includes('CFP QF') || game.bowlName?.includes('CFP Quarterfinal')
-            )
-            const regularBowlGames = gamesWithScores.filter(game =>
-              !game.bowlName?.includes('CFP QF') && !game.bowlName?.includes('CFP Quarterfinal')
-            )
-
-            // Map CFP Quarterfinal games to structured format with bowl info.
-            //
-            // Slot identification used to derive the bye seed by looking up
-            // whatever team the AI put in column D against cfpSeedsByYear —
-            // which silently broke whenever the AI hallucinated a wrong team
-            // (the saved score then created a stray QF game with a fake slot
-            // ID instead of updating the right shell). The bowl name in
-            // column A is PROTECTED and is the only field we can trust to
-            // identify the QF slot, so we use the dynasty's cfpBowlConfig
-            // (which maps each bye seed 1..4 to a bowl) as the authoritative
-            // bowl→bye-seed map. team1/team2 are still passed through, but
-            // the bye-seed-derived slot is what saveCFPGames uses to find
-            // the existing shell.
-            const cfpSeeds = currentDynasty.cfpSeedsByYear?.[year] || []
-            const cfpBowlCfg = currentDynasty.cfpBowlConfigByYear?.[year] || {}
-            const bowlNameToByeSeed = {}
-            for (const seed of [1, 2, 3, 4]) {
-              const bowlForSeed = cfpBowlCfg[`seed${seed}`]
-              if (bowlForSeed) bowlNameToByeSeed[bowlForSeed.toLowerCase()] = seed
-            }
-
-            const cfpQuarterfinals = cfpQuarterfinalGames.map(game => {
-              const sanitized = sanitizeGame(game)
-              // Extract bowl name (e.g., "Cotton Bowl" from "Cotton Bowl (CFP QF)")
-              const bowlMatch = game.bowlName?.match(/^(.+?)\s*\(CFP/)
-              const bowlName = bowlMatch ? bowlMatch[1].trim() : sanitized.bowlName
-
-              // PRIMARY: bowl name → bye seed via dynasty's cfpBowlConfig.
-              // Works regardless of what teams the AI wrote into B/D.
-              let byeSeed = bowlName ? bowlNameToByeSeed[bowlName.toLowerCase()] : undefined
-
-              // FALLBACK: if bowl config doesn't have this bowl, fall back to
-              // the old team2 lookup. Handles dynasties where cfpBowlConfig
-              // wasn't set before the QF round.
-              if (!byeSeed) {
-                const team2Tid = getTidFromAbbr(sanitized.team2, currentDynasty)
-                const team2SeedEntry = cfpSeeds.find(s =>
-                  s.tid === team2Tid || s.team === sanitized.team2
-                )
-                byeSeed = team2SeedEntry?.seed
-              }
-
-              return {
-                bowlName,
-                team1: sanitized.team1,
-                team2: sanitized.team2,
-                team1Score: sanitized.team1Score,
-                team2Score: sanitized.team2Score,
-                winner: sanitized.winner,
-                seed1: byeSeed  // The bye seed (1-4) for slot identification
-              }
-            })
-
-            // Sanitize regular bowl games
-            const sanitizedBowlGames = regularBowlGames.map(sanitizeGame)
+            const { bowls: sanitizedBowlGames, quarterfinals: cfpQuarterfinals } = splitBowlWeek2Games(bowlGames, currentDynasty, year)
 
             // UNIFIED STORAGE: Read user's existing games from games[] array
             const existingGames = currentDynasty.games || []
@@ -8872,7 +8729,8 @@ export default function Dashboard() {
               : cfpQuarterfinals
 
             // UNIFIED STORAGE: Save bowl games to games[] array only
-            await saveCPUBowlGames(currentDynasty.id, mergedBowlGames, year, 'week2')
+            const saved = await saveCPUBowlGames(currentDynasty.id, mergedBowlGames, year, 'week2')
+            if (!saved) throw new Error("The scores weren't saved.")
 
             // UNIFIED STORAGE: Save CFP Quarterfinal games to games[] array only
             if (mergedCFPQuarterfinals.length > 0) {

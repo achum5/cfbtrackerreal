@@ -93,7 +93,7 @@ import { hasExhaustedEligibility } from '../utils/graduatingSeniors'
 import { indexedDBStorage, storageService } from '../services/storage'
 import { doc, updateDoc } from 'firebase/firestore'
 import { db } from '../config/firebase'
-import { createDynastySheet, deleteGoogleSheet, writeExistingDataToSheet, createConferencesSheet, readConferencesFromSheet } from '../services/sheetsService'
+import { createDynastySheet, deleteGoogleSheet, writeExistingDataToSheet, createConferencesSheet, readConferencesFromSheet, isBowlInWeek1, isBowlInWeek2 } from '../services/sheetsService'
 import { getTeamName } from '../data/teamAbbreviations'
 import { getTeamConference, getConferencesWithCustomTeams, conferenceTeams as DEFAULT_CONFERENCE_TEAMS } from '../data/conferenceTeams'
 import {
@@ -14315,23 +14315,9 @@ export function DynastyProvider({ children }) {
 
     // Use dynasty's storageType to determine where to read games from
     const isCloudDynasty = dynasty.storageType === 'cloud'
-    let existingGames
-
-    if (isCloudDynasty && dynasty._subcollectionsMigrated) {
-      // CLOUD STORAGE: Read from Firestore subcollection to get latest data
-      try {
-        existingGames = await getGamesSubcollection(dynastyId)
-      } catch (err) {
-        existingGames = dynasty?.games || []
-      }
-    } else if (!isCloudDynasty) {
-      // LOCAL STORAGE: Read from IndexedDB to get latest data
-      const localDynasties = await indexedDBStorage.getDynasties() || []
-      const localDynasty = localDynasties.find(d => String(d.id) === String(dynastyId))
-      existingGames = localDynasty?.games || dynasty?.games || []
-    } else {
-      existingGames = dynasty?.games || []
-    }
+    // Read from the server, not the device's cache: this list is written back
+    // below, and a stale one would undo newer games.
+    const existingGames = await getDynastyGames(dynasty)
 
     // Only treat an incoming row as "I have data for this bowl" if it
     // carries both teams AND both scores. Blank rows in the sheet still
@@ -14349,7 +14335,16 @@ export function DynastyProvider({ children }) {
       if (b.team2Score === null || b.team2Score === undefined) return false
       return true
     })
+    // Nothing to write. Falling through would rewrite every game as it was.
+    if (validIncoming.length === 0) return []
     const incomingValidNames = new Set(validIncoming.map(b => b.bowlName))
+
+    // A user's own bowl entered in the game editor can be saved without a
+    // bowlWeek; its name says which week it is. Skipping those saved the same
+    // bowl a second time, next to the one the user had entered.
+    const isThisWeek = (g) => (g.bowlWeek
+      ? g.bowlWeek === week
+      : (week === 'week2' ? isBowlInWeek2 : isBowlInWeek1)(g.bowlName || '', dynasty))
 
     // Index existing bowl games for this year + week so we can preserve
     // rich fields (quarters, box score, etc.) on a round-trip save.
@@ -14357,14 +14352,14 @@ export function DynastyProvider({ children }) {
     for (const g of existingGames) {
       if (!g?.isBowlGame) continue
       if (Number(g.year) !== Number(year)) continue
-      if (g.bowlWeek !== week) continue
+      if (!isThisWeek(g)) continue
       if (g.bowlName) existingByBowlName.set(g.bowlName, g)
     }
 
     const filteredGames = existingGames.filter(g => {
       if (Number(g.year) !== Number(year)) return true
       if (!g.isBowlGame) return true
-      if (g.bowlWeek !== week) return true
+      if (!isThisWeek(g)) return true
       // Only drop an existing bowl game if the sheet has fresh, valid
       // data for it. Bowl rows the user left blank fall through here
       // and stay intact.
@@ -14464,14 +14459,12 @@ export function DynastyProvider({ children }) {
         await settleOrProceed(saveWeeklyGamesChanges(dynastyId, newGames, []), 10000, `saveCPUBowlGames(${dynastyId})`)
         lastGamesUpdateTimestampRef.current = Date.now()
 
-        // Update local React state with the full updated games list
-        const updatedDynasty = { ...dynasty, games: updatedGames, lastModified: Date.now() }
-        setDynasties(prev => prev.map(d =>
-          String(d.id) === String(dynastyId) ? updatedDynasty : d
-        ))
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        // Update local React state with the full updated games list, patched
+        // onto the LATEST state: `dynasty` was read before the rankings from
+        // the same import were saved, and writing it back would drop them.
+        const patch = { games: updatedGames, lastModified: Date.now() }
+        setDynasties(prev => prev.map(d => (String(d.id) === String(dynastyId) ? { ...d, ...patch } : d)))
+        setCurrentDynasty(prev => (prev && String(prev.id) === String(dynastyId) ? { ...prev, ...patch } : prev))
 
         console.log(`[saveCPUBowlGames] Saved ${newGames.length} bowl game(s) for ${year} ${week} in 1 batch`)
         return newGames
