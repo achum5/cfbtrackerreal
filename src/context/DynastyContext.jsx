@@ -25,6 +25,7 @@ import {
   saveChangedPlayersAndGame,
   saveChangedPlayers,
   saveWeeklyGamesChanges,
+  getSeasonGamesFromServer,
   deleteGameFromSubcollection,
   // Week recap subcollection (extracted out of the main doc to keep
   // long-running dynasties under Firestore's 1 MB document cap).
@@ -750,6 +751,22 @@ export function createOrUpdateBowlGameShell(existingGames, { bowlName, year, use
   }
 
   return games
+}
+
+/**
+ * `games` with each game in `changed` replacing the one with the same id, or
+ * added when there is none. Every other game is kept as it is.
+ */
+export function upsertGames(games, changed) {
+  const byId = new Map((changed || []).map(g => [String(g.id), g]))
+  const out = (games || []).map(g => {
+    const id = String(g?.id)
+    if (!byId.has(id)) return g
+    const next = byId.get(id)
+    byId.delete(id)
+    return next
+  })
+  return [...out, ...byId.values()]
 }
 
 /**
@@ -8115,6 +8132,29 @@ export function DynastyProvider({ children }) {
     return dynasty?.games || []
   }
 
+  // The games a save for ONE season needs: just that season's on cloud (see
+  // getSeasonGamesFromServer), everything otherwise. Save the result with a
+  // targeted write and put it in state with upsertGames, never as the full list.
+  const getGamesForSeasonSave = async (dynasty, year) => {
+    if (dynasty?.storageType === 'cloud' && dynasty._subcollectionsMigrated) {
+      try {
+        return await getSeasonGamesFromServer(dynasty.id, year)
+      } catch (err) {
+        return dynasty.games || []
+      }
+    }
+    return getDynastyGames(dynasty)
+  }
+
+  // After a targeted cloud write: put the written games into the latest state.
+  const patchSavedGames = (dynastyId, savedGames) => {
+    const patch = (d) => (d && String(d.id) === String(dynastyId)
+      ? { ...d, games: upsertGames(d.games, savedGames), lastModified: Date.now() }
+      : d)
+    setDynasties(prev => prev.map(patch))
+    setCurrentDynasty(patch)
+  }
+
   // Helper to get players for a dynasty with proper storage routing
   // Same reasoning as getDynastyGames above — every caller here reads
   // players, merges in changes, and writes the result back, and
@@ -14335,19 +14375,7 @@ export function DynastyProvider({ children }) {
     // would read every game, and rewrite them all as they were.
     if (validIncoming.length === 0) return []
 
-    // Cache-first on cloud: only the bowls below are written, so this doesn't
-    // need a full read from the server. On a long dynasty (7,000+ games) that
-    // read is most of the wait after pressing Import.
-    let existingGames
-    if (isCloudDynasty && dynasty._subcollectionsMigrated) {
-      try {
-        existingGames = await getGamesSubcollection(dynastyId)
-      } catch (err) {
-        existingGames = dynasty?.games || []
-      }
-    } else {
-      existingGames = await getDynastyGames(dynasty)
-    }
+    const existingGames = await getGamesForSeasonSave(dynasty, year)
 
     const incomingValidNames = new Set(validIncoming.map(b => b.bowlName))
 
@@ -14471,12 +14499,9 @@ export function DynastyProvider({ children }) {
         await settleOrProceed(saveWeeklyGamesChanges(dynastyId, newGames, []), 10000, `saveCPUBowlGames(${dynastyId})`)
         lastGamesUpdateTimestampRef.current = Date.now()
 
-        // Update local React state with the full updated games list, patched
-        // onto the LATEST state: `dynasty` was read before the rankings from
+        // Onto the LATEST state: `dynasty` was read before the rankings from
         // the same import were saved, and writing it back would drop them.
-        const patch = { games: updatedGames, lastModified: Date.now() }
-        setDynasties(prev => prev.map(d => (String(d.id) === String(dynastyId) ? { ...d, ...patch } : d)))
-        setCurrentDynasty(prev => (prev && String(prev.id) === String(dynastyId) ? { ...prev, ...patch } : prev))
+        patchSavedGames(dynastyId, newGames)
 
         console.log(`[saveCPUBowlGames] Saved ${newGames.length} bowl game(s) for ${year} ${week} in 1 batch`)
         return newGames
@@ -14490,9 +14515,10 @@ export function DynastyProvider({ children }) {
     // games-array rewrite. Timed so bowl-save cost is visible for free-tier
     // dynasties too (they have no targeted subcollection path).
     const tBowl0 = (typeof performance !== 'undefined' ? performance.now() : Date.now())
-    await updateDynasty(dynastyId, { games: updatedGames })
+    const allGames = isCloudDynasty ? upsertGames(await getDynastyGames(dynasty), newGames) : updatedGames
+    await updateDynasty(dynastyId, { games: allGames })
     const tBowl1 = (typeof performance !== 'undefined' ? performance.now() : Date.now())
-    console.log(`[saveCPUBowlGames] Full-array rewrite of ${updatedGames.length} game(s) in ${Math.round(tBowl1 - tBowl0)}ms (${isCloudDynasty ? 'cloud-fallback' : 'local'}, ${week})`)
+    console.log(`[saveCPUBowlGames] Full-array rewrite of ${allGames.length} game(s) in ${Math.round(tBowl1 - tBowl0)}ms (${isCloudDynasty ? 'cloud-fallback' : 'local'}, ${week})`)
 
     return newGames
   }
@@ -15341,7 +15367,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Get games using proper storage routing
-    const latestGames = await getDynastyGames(dynasty)
+    const latestGames = await getGamesForSeasonSave(dynasty, year)
 
     // Start with latest games from storage - we'll update shells in place
     let updatedGames = [...latestGames]
@@ -15580,7 +15606,10 @@ export function DynastyProvider({ children }) {
     const beforeById = new Map(latestGames.map(g => [String(g.id), g]))
     const changedGames = updatedGames.filter(g => g?.id && beforeById.get(String(g.id)) !== g)
 
-    if (isCloudDynasty && dynasty._subcollectionsMigrated && changedGames.length > 0) {
+    // No game had both teams and both scores: there is nothing to write.
+    if (changedGames.length === 0) return gamesData
+
+    if (isCloudDynasty && dynasty._subcollectionsMigrated) {
       try {
         const t0 = (typeof performance !== 'undefined' ? performance.now() : Date.now())
         bumpSkipCount(3)
@@ -15591,16 +15620,12 @@ export function DynastyProvider({ children }) {
         await settleOrProceed(saveWeeklyGamesChanges(dynastyId, changedGames, []), 10000, `saveCFPGames(${dynastyId})`)
         lastGamesUpdateTimestampRef.current = Date.now()
 
-        // Update local React state with the full games list (cheap vs. the
-        // O(all games) Firestore rewrite we just avoided).
-        // Patched onto the latest state, as in saveCPUBowlGames: a bowl import
-        // saves its rankings first, and `dynasty` can predate them.
-        const patch = { games: updatedGames, lastModified: Date.now() }
-        setDynasties(prev => prev.map(d => (String(d.id) === String(dynastyId) ? { ...d, ...patch } : d)))
-        setCurrentDynasty(prev => (prev && String(prev.id) === String(dynastyId) ? { ...prev, ...patch } : prev))
+        // Onto the latest state, as in saveCPUBowlGames: a bowl import saves
+        // its rankings and regular bowls first, and `dynasty` can predate them.
+        patchSavedGames(dynastyId, changedGames)
 
         const t1 = (typeof performance !== 'undefined' ? performance.now() : Date.now())
-        console.log(`[saveCFPGames] Targeted write: ${changedGames.length} changed of ${updatedGames.length} total game(s) in ${Math.round(t1 - t0)}ms (${roundType})`)
+        console.log(`[saveCFPGames] Targeted write: ${changedGames.length} changed of ${updatedGames.length} game(s) in ${year} in ${Math.round(t1 - t0)}ms (${roundType})`)
         return gamesData
       } catch (error) {
         console.error('[saveCFPGames] Targeted batch failed, falling back to full-array rewrite:', error)
@@ -15609,9 +15634,10 @@ export function DynastyProvider({ children }) {
     }
 
     const tFull0 = (typeof performance !== 'undefined' ? performance.now() : Date.now())
-    await updateDynasty(dynastyId, { games: updatedGames })
+    const allGames = isCloudDynasty ? upsertGames(await getDynastyGames(dynasty), changedGames) : updatedGames
+    await updateDynasty(dynastyId, { games: allGames })
     const tFull1 = (typeof performance !== 'undefined' ? performance.now() : Date.now())
-    console.log(`[saveCFPGames] Full-array rewrite of ${updatedGames.length} game(s) in ${Math.round(tFull1 - tFull0)}ms (${roundType}, ${isCloudDynasty ? 'cloud-fallback' : 'local'})`)
+    console.log(`[saveCFPGames] Full-array rewrite of ${allGames.length} game(s) in ${Math.round(tFull1 - tFull0)}ms (${roundType}, ${isCloudDynasty ? 'cloud-fallback' : 'local'})`)
 
     return gamesData
   }

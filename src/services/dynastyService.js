@@ -1014,6 +1014,23 @@ export async function getGamesSubcollection(dynastyId, options = {}) {
 }
 
 /**
+ * One season's games, straight from the server. For saves that only look at
+ * and write games of a single year: on a long dynasty the whole collection is
+ * thousands of documents, and reading all of it made saving one playoff score
+ * take over 10 seconds.
+ *
+ * The result is NOT the full games list. Never hand it to anything that
+ * replaces the collection (updateDynasty({ games })): that deletes every game
+ * it doesn't contain.
+ */
+export async function getSeasonGamesFromServer(dynastyId, year) {
+  const gamesRef = collection(db, DYNASTIES_COLLECTION, dynastyId, GAMES_SUBCOLLECTION)
+  // Some older games store their year as text.
+  const snap = await getDocsFromServer(query(gamesRef, where('year', 'in', [Number(year), String(year)])))
+  return snap.docs.map(d => ({ ...d.data(), _firestoreId: d.id }))
+}
+
+/**
  * Bump the dynasty main doc's `lastModified` field in the same writeBatch
  * as a subcollection write. This is the cross-device-sync trigger:
  * subscribeToDynasties listens to the MAIN doc; subcollection writes
