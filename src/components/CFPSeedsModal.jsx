@@ -21,9 +21,13 @@ import { DEFAULT_BOWL_CONFIG, CFP_NY6_BOWLS, SEED_DESCRIPTIONS } from '../data/c
 import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
-import { splitTsv } from '../utils/tsvParse'
-import { getAbbrFromTid, getTeamNameLabel } from '../data/teamRegistry'
+import { serializeGrid } from '../utils/pasteGrid'
+import { requireImportRows } from '../utils/importRows'
+import { getTeamNameLabel, getTidFromAbbr } from '../data/teamRegistry'
 import { getTeamNameOptions, getTeamNameAliases } from '../data/teamRegistry'
+
+const SEEDS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+const SEED_LABELS = SEEDS.map((n) => `#${n}`)
 
 // Simple mobile detection
 const isMobileDevice = () => {
@@ -129,37 +133,40 @@ FINAL CHECK before you send the answer
     dynastyTeams: currentDynasty?.teams,
   }), [currentYear, currentDynasty?.teams])
 
-  // Pre-fill the local grid with the year's existing seeds so the user opens
-  // ready to edit. Mirrors prefillCFPSeedsData: 12 fixed rows in seed order
-  // (row i = seed i+1), each a single team-abbr cell. The local parser maps a
-  // 1-cell line to [seedFromPosition, abbr], so round-tripping this unchanged
-  // reproduces the same {seed, tid}. Saved format is tid-only ({seed, tid}), so
-  // resolve tid → abbr via the dynasty teams map.
+  // The year's saved seeds, one grid row per seed.
+  const savedSeeds = useMemo(() => (
+    (currentDynasty?.cfpSeedsByYear?.[currentYear] || currentDynasty?.cfpSeedsByYear?.[String(currentYear)] || [])
+      .map((s) => ({ seed: Number(s?.seed), tid: s?.tid ?? getTidFromAbbr(s?.team, currentDynasty) }))
+      .filter((s) => s.tid != null)
+  ), [currentDynasty, currentYear])
   const initialText = useMemo(() => {
-    const existingSeeds = currentDynasty?.cfpSeedsByYear?.[currentYear]
-      || currentDynasty?.cfpSeedsByYear?.[String(currentYear)]
-      || []
-    if (!existingSeeds.length) return ''
-    const teams = currentDynasty?.teams || currentDynasty?.customTeams
-    const bySeed = new Array(12).fill('')
-    for (const entry of existingSeeds) {
-      const seedNum = Number(entry?.seed)
-      if (!(seedNum >= 1 && seedNum <= 12)) continue
-      const abbr = entry?.tid != null ? (getTeamNameLabel(teams, entry.tid) || '') : (entry?.team || '')
-      bySeed[seedNum - 1] = abbr || ''
-    }
-    // splitTsv drops blank lines, and the local import derives each seed from
-    // ROW POSITION after that split — so an interior gap would shift every
-    // later seed up by one. Only pre-fill when the filled seeds are contiguous
-    // from #1 (the normal case: a saved bracket has all 12). Bail to a blank
-    // grid on any interior gap so we never seed a misaligning round-trip.
-    const lastFilled = bySeed.reduce((last, abbr, i) => (abbr ? i : last), -1)
-    if (lastFilled < 0) return ''
-    for (let i = 0; i <= lastFilled; i++) {
-      if (!bySeed[i]) return ''
-    }
-    return bySeed.slice(0, lastFilled + 1).join('\n')
-  }, [currentDynasty?.cfpSeedsByYear, currentDynasty?.teams, currentYear])
+    const label = (seed) => getTeamNameLabel(currentDynasty?.teams, savedSeeds.find((s) => s.seed === seed)?.tid)
+    return serializeGrid(SEEDS.map((seed) => [label(seed) || '']), { labeled: true, firstRowNumber: 1 })
+  }, [savedSeeds, currentDynasty?.teams])
+
+  // LOCAL-PASTE prompt: each line leads with its seed, so an unknown one can be
+  // left out without moving the seeds below it.
+  const localAiPrompt = useMemo(() => buildAIPrompt({
+    title: `${currentYear} CFP Seeds (1-12)`,
+    structure: `Output ONE line per College Football Playoff seed you can see, 1 through 12. Each line LEADS with the seed number.
+
+CRITICAL RULES
+1. Each line has EXACTLY 2 tab-separated fields: Seed<TAB>Team.
+2. Seed is the number 1-12 shown next to the team in the bracket or seeding list.
+3. Team is a team name from the TEAM NAMES list at the bottom. NEVER an abbreviation, nickname, mascot, or city.
+4. OMIT a seed you cannot see. Never guess, never write "TBD" or "N/A".
+5. NO header row, NO blank lines, NO commentary INSIDE the data.
+
+REQUIRED OUTPUT FORMAT
+=== CFP SEEDS ===
+1\\t<#1 seed team name>
+2\\t<#2 seed team name>
+…one line per seed
+
+(Each \\t above represents a LITERAL TAB character — use actual tab characters, not the text "\\t".)`,
+    includeTeamMap: true,
+    dynastyTeams: currentDynasty?.teams,
+  }), [currentYear, currentDynasty?.teams])
 
   // Ref to prevent concurrent sheet creation (state updates are async, refs are immediate)
   const creatingSheetRef = useRef(false)
@@ -257,15 +264,19 @@ FINAL CHECK before you send the answer
     }
   }, [isOpen, currentYear, currentDynasty?.cfpBowlConfigByYear])
 
-  // Local paste import: feed the parser the SAME [seed, abbr] rows the sheet
-  // produces. The AI reply lists teams in seed order (the seed column is
-  // normally pre-filled on the sheet), so a 1-cell line gets its seed from
-  // position. Mirrors FinalPolls' rank-prepend normalization.
-  const handleLocalImport = async (text) => {
-    const lines = splitTsv(text)
-    const rows = lines.map((cells, i) => (cells.length >= 2 ? cells : [String(i + 1), (cells[0] ?? '')]))
+  // One grid row per seed. A seed the reply leaves out keeps its saved team; one
+  // the user emptied by hand goes.
+  const handleLocalImport = async (_text, meta) => {
+    const teamIn = (cells) => String(cells?.[0] ?? '').trim()
+    const rows = SEEDS.map((seed, i) => [String(seed), teamIn(meta.rows[i]?.cells)]).filter(([, team]) => team)
+    const emptied = SEEDS.filter((_, i) => teamIn(meta.rows[i]?.seed) && !teamIn(meta.rows[i].cells))
+    if (!emptied.length) requireImportRows(rows)
     const seeds = await readCFPSeedsFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows })
-    await onSave(seeds, bowlConfig)
+    const unknown = rows.filter(([seed]) => !seeds.some((s) => s.seed === Number(seed))).map(([, team]) => team)
+    if (unknown.length) throw new Error(`Could not match ${unknown.join(', ')} to a team. Fix the name and import again.`)
+    const kept = savedSeeds.filter((old) => !emptied.includes(old.seed) &&
+      !seeds.some((s) => s.seed === old.seed || Number(s.tid) === Number(old.tid)))
+    await onSave([...kept, ...seeds].sort((x, y) => x.seed - y.seed), bowlConfig)
     onClose()
   }
 
@@ -446,8 +457,11 @@ FINAL CHECK before you send the answer
           <div className="flex-1 flex flex-col overflow-hidden min-h-0 gap-3">
             {bowlConfigSection}
             <LocalDataEntry
-              aiPrompt={aiPrompt}
+              aiPrompt={localAiPrompt}
               columns={['Team']}
+              rowLabels={SEED_LABELS}
+              rowLabelHeader="Seed"
+              firstRowNumber={1}
               comboboxColumns={{ 'Team': teamAbbrs }}
               comboboxAliases={getTeamNameAliases(currentDynasty?.teams)}
               initialText={initialText}

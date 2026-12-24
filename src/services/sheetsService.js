@@ -4,6 +4,7 @@ import { normalizeLeavingReason, LEAVING_REASONS as CANONICAL_LEAVING_REASONS } 
 import { teamAbbreviations, getTeamAbbreviationsList, getSelectableTeamsList, getSchedulableTeamsList } from '../data/teamAbbreviations'
 import { getAbbrFromTeamName, getTidFromAbbr, getAbbrFromTid, TEAMS as DEFAULT_TEAMS, getTeamNameOptions } from '../data/teamRegistry'
 import { getTidFromTeamText } from '../data/teams'
+import { awardKey } from '../utils/awardRows'
 import { getSortableLastName } from '../utils/playerNames'
 import { getFringeCaseClassOptions } from '../utils/fringeCaseRows'
 import { ALL_ARCHETYPES, HEIGHTS } from '../data/rosterOptions'
@@ -9397,18 +9398,14 @@ export async function readAwardsFromSheet(spreadsheetId, year, dynastyTeams = nu
       const award = row[0]
       const player = row[1] || ''
       const isCoachAward = COACH_AWARDS.includes(award)
-      // For coach awards, team is in the merged cell (column C), not column D
+      // For coach awards the sheet's team is in the merged cell (column C); the
+      // local grid has it in the Team column.
       const position = isCoachAward ? '' : (row[2] || '')
-      const team = isCoachAward ? (row[2] || '').toUpperCase() : (row[3] || '').toUpperCase()
+      const team = (isCoachAward ? (row[3] || row[2] || '') : (row[3] || '')).toUpperCase()
       const playerClass = isCoachAward ? '' : (row[4] || '')
 
       if (award && player) {
-        // Convert award name to camelCase key
-        const key = award
-          .toLowerCase()
-          .replace(/['']/g, '')
-          .replace(/[^a-z0-9]+(.)/g, (_, chr) => chr.toUpperCase())
-          .replace(/^./, str => str.toLowerCase())
+        const key = awardKey(award)
 
         // Resolve the team text → tid so downstream consumers (Awards card
         // display, CoachCareer stint attribution, player lookup) survive
