@@ -8,6 +8,7 @@ import { getTeamLogo, stripMascotFromName } from '../../data/teams'
 import { teamAbbreviations } from '../../data/teamAbbreviations'
 import { TEAMS, resolveTid, getCurrentTeamAbbr, getGameTeamInfo } from '../../data/teamRegistry'
 import { getBowlLogo } from '../../data/bowlGames'
+import { findSlotGameIndex, resolveSlotSides } from '../../utils/cfpBracketEdit'
 import { getCFPGameId, DEFAULT_BOWL_CONFIG, getBowlForSlot, getBowlForSeed, CFP_NY6_BOWLS } from '../../data/cfpConstants'
 import { InlineYearSelect } from '../../components/ui'
 import GameEntryModal from '../../components/GameEntryModal'
@@ -886,6 +887,7 @@ function CFPBracket() {
   //   1. draft override — the user's explicit pick in this edit session
   //   2. the slot's OWN stored game team (stored order: team1 = top slot)
   //   3. auto-advance winner / seed default — ONLY for genuinely empty sides
+  // See resolveSlotSides.
   //
   // Preferring the stored game over auto-advance is critical: users log
   // playoff games directly and out of order, so a Semifinal/Championship can
@@ -902,44 +904,38 @@ function CFPBracket() {
       const s = existingScoreForTid(slotExistingGame(slot), tid)
       return (s === undefined || s === null) ? '' : s
     }
-    const winnerTidOf = (slot) => {
+    // What a scored slot sends to the next round: its winner (`team`) and the
+    // team it knocked out (`out`).
+    const feedFrom = (slot) => {
       const r = R[slot]
       if (!r || r.top.tid == null || r.bottom.tid == null) return null
       if (r.top.score === '' || r.bottom.score === '') return null
       const n1 = Number(r.top.score), n2 = Number(r.bottom.score)
       if (!Number.isFinite(n1) || !Number.isFinite(n2) || n1 === n2) return null
-      return n1 > n2 ? r.top.tid : r.bottom.tid
+      return n1 > n2 ? { team: r.top.tid, out: r.bottom.tid } : { team: r.bottom.tid, out: r.top.tid }
     }
-    // field is 'team1Tid' (top) or 'team2Tid' (bottom). Stored team wins over
-    // the fallback so recorded participants are never dropped.
-    const resolveSide = (slot, field, fallbackTid) => {
-      const d = dget(slot, field)
-      if (d !== undefined) return d
-      const g = slotExistingGame(slot)
-      const stored = g && g[field] != null ? Number(g[field]) : null
-      if (stored != null) return stored
-      return fallbackTid ?? null
-    }
-    const build = (slot, topFallback, botFallback) => {
-      const topTid = resolveSide(slot, 'team1Tid', topFallback)
-      const botTid = resolveSide(slot, 'team2Tid', botFallback)
+    const seedFeed = (seed) => ({ team: getTidBySeed(seed) })
+    const build = (slot, topFeed, bottomFeed) => {
+      const [topTid, botTid] = resolveSlotSides(
+        slotExistingGame(slot), [topFeed, bottomFeed], [dget(slot, 'team1Tid'), dget(slot, 'team2Tid')],
+      )
       R[slot] = {
-        top: { tid: topTid ?? null, score: sideScore(slot, topTid, 'team1Score') },
-        bottom: { tid: botTid ?? null, score: sideScore(slot, botTid, 'team2Score') },
+        top: { tid: topTid, score: sideScore(slot, topTid, 'team1Score') },
+        bottom: { tid: botTid, score: sideScore(slot, botTid, 'team2Score') },
       }
     }
     for (const slot of ['cfpfr1', 'cfpfr2', 'cfpfr3', 'cfpfr4']) {
       const p = FR_SEED_SIDES[slot]
-      build(slot, getTidBySeed(p.top), getTidBySeed(p.bottom))
+      build(slot, seedFeed(p.top), seedFeed(p.bottom))
     }
     for (const slot of ['cfpqf1', 'cfpqf2', 'cfpqf3', 'cfpqf4']) {
-      build(slot, winnerTidOf(QF_FEED_FR[slot]), getTidBySeed(QF_BYE_SEED[slot]))
+      build(slot, feedFrom(QF_FEED_FR[slot]), seedFeed(QF_BYE_SEED[slot]))
     }
     for (const slot of ['cfpsf1', 'cfpsf2']) {
       const f = SF_FEED_QF[slot]
-      build(slot, winnerTidOf(f.top), winnerTidOf(f.bottom))
+      build(slot, feedFrom(f.top), feedFrom(f.bottom))
     }
-    build('cfpnc', winnerTidOf('cfpsf1'), winnerTidOf('cfpsf2'))
+    build('cfpnc', feedFrom('cfpsf1'), feedFrom('cfpsf2'))
     return R
   }
   const resolvedBracket = resolveBracket()
@@ -1020,7 +1016,7 @@ function CFPBracket() {
 
         const cls = slotClass(slot)
         const gameId = getCFPGameId(slot, displayYear)
-        const idx = existingGames.findIndex(g => g && (g.cfpSlot === slot || g.id === gameId))
+        const idx = findSlotGameIndex(existingGames, slot, displayYear)
         const base = idx >= 0 ? existingGames[idx] : {}
         const seed1 = getSeedByTid(t1)
         const seed2 = getSeedByTid(t2)
