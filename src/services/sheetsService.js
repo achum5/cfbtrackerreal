@@ -15089,7 +15089,6 @@ async function initializeTeamStatsSheet(spreadsheetId, accessToken, sheetId, hom
           {
             userEnteredValue: { stringValue: 'Stat' },
             userEnteredFormat: {
-              textFormat: { bold: true, fontFamily: 'Barlow', fontSize: 11 },
               horizontalAlignment: 'CENTER',
               verticalAlignment: 'MIDDLE',
               backgroundColor: { red: 0.2, green: 0.2, blue: 0.2 },
