@@ -2500,8 +2500,14 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
     list.push({ playerName: d.playerName, pid: d.pid, position: d.position, overall: d.overall, draftRound: d.draftRound })
     draftResultsByTid.set(d.tid, list)
   }
+  // Players leave over several syncs, and each one only knows who left since the
+  // last, so add to the picks already on file.
   const draftResultsUpdate = Object.fromEntries(
-    [...draftResultsByTid.entries()].map(([tid, results]) => [tid, results])
+    [...draftResultsByTid.entries()].map(([tid, results]) => {
+      const pids = new Set(results.map((r) => r.pid))
+      const onFile = dynasty.draftResultsByTeamYear?.[tid]?.[year] || []
+      return [tid, [...onFile.filter((r) => !pids.has(r.pid)), ...results]]
+    })
   )
 
   // Bowl + full CFP bracket results — EVERY team including the user's own
@@ -2683,16 +2689,24 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // CURRENT year (not year+1) exactly like handlePlayersLeavingSave does.
   // Deliberately NOT gated on the player actually being absent from this
   // sync's roster — a save's LeavingPlayer projections show up well before
-  // the roster itself is ever updated to remove them (that can lag by
-  // several syncs, sometimes not until the year actually rolls over), so
-  // waiting for reconcilePlayers' departures loop (which only fires once a
-  // player is truly gone) left this list empty through the entire "Players
-  // Leaving" week for a real user — the exact bug this fixes. Restricted to
-  // the user's OWN current-year roster, same scope PlayersLeavingModal.jsx's
-  // own userRoster uses.
+  // the roster itself is ever updated to remove them, so waiting for
+  // reconcilePlayers' departures loop left this list empty through the entire
+  // "Players Leaving" week for a real user.
+  //
+  // Offseason only: that's when these lists are about the class that just
+  // left, and the rest of the coming season shares their year. A player drops
+  // out of the save's lists once he's gone, so entries already on file stay
+  // unless the save still has the player on a team and no longer leaving.
+  const teamByAssetName = new Map()
+  for (const row of parsed.players || []) {
+    const tid = rawTeamIdMap.get(row.team_id)
+    if (row.asset_name && tid != null) teamByAssetName.set(row.asset_name, tid)
+  }
+  const refreshLeavers = phase === 'offseason' && Array.isArray(parsed.leavingPlayers)
   const leavingByAssetNameForRoster = new Map((parsed.leavingPlayers || []).map((lp) => [lp.assetName, lp]))
-  const playersLeavingUpdate = existingPlayers
-    .filter((p) => p.cfb27AssetName && Number(p.teamsByYear?.[year]) === userTid)
+  const rosterNow = [...existingPlayers, ...toCreatePlayers]
+    .filter((p) => p.cfb27AssetName && teamByAssetName.get(p.cfb27AssetName) === userTid)
+  const leavingNow = rosterNow
     .map((p) => {
       const leaving = leavingByAssetNameForRoster.get(p.cfb27AssetName)
       if (!leaving) return null
@@ -2703,15 +2717,19 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
       return { playerName: p.name, pid: p.pid, reason }
     })
     .filter(Boolean)
+  const stillHere = new Set(rosterNow.map((p) => p.pid))
+  const playersLeavingUpdate = refreshLeavers
+    ? [...(dynasty.playersLeavingByYear?.[year] || []).filter((e) => !stillHere.has(e.pid)), ...leavingNow]
+    : null
 
   // Whole-league "who got drafted, in what round" — every team, not just
   // the user's own tracked roster, so the Draft Results page can look up
   // any team and build a full round-by-round board. Built directly from
   // this sync's own whole-league parsed.players + parsed.leavingPlayers, so
   // it needs no dynasty.players tracking at all — works even for a team
-  // this dynasty has never otherwise touched. Written fresh every sync
-  // (full replace) — a player's projected round can still shift sync to
-  // sync until it's actually resolved. See buildLeavingPlayers' comment
+  // this dynasty has never otherwise touched. Refreshed every offseason sync
+  // (a player's projected round can still shift until it's actually
+  // resolved), keeping picks who have since left. See buildLeavingPlayers' comment
   // (extractPlayers.cjs) for how ProjectRound was verified against a real
   // save's Draft Results screen.
   // The fictional NFL team/pick-number overlay is generated once per year
@@ -2727,11 +2745,13 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   const priorGeneratedYearCount = Object.entries(dynasty.leagueDraftResultsByYear || {}).filter(
     ([y, arr]) => Number(y) !== year && (arr || []).some((r) => r.team)
   ).length
-  const leagueDraftResultsUpdate = mergeSimulatedDraftPicks(
-    rawLeagueDraftResults,
-    dynasty.leagueDraftResultsByYear?.[year],
-    { generationIndex: priorGeneratedYearCount }
-  )
+  const draftOnFile = dynasty.leagueDraftResultsByYear?.[year] || []
+  const leagueDraftResultsUpdate = refreshLeavers
+    ? [
+        ...draftOnFile.filter((r) => !teamByAssetName.has(r.assetName)),
+        ...mergeSimulatedDraftPicks(rawLeagueDraftResults, draftOnFile, { generationIndex: priorGeneratedYearCount }),
+      ]
+    : null
 
   return {
     toCreatePlayers,

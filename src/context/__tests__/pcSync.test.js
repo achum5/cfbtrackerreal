@@ -80,4 +80,23 @@ describe.each(OFFSEASON_YEAR)('the season just played, with the offseason save o
     expect(d.games[0].boxScore.byTid[USER].passing).toHaveLength(2)
     expect(d.players.find(x => x.name === 'Old Senior').statsByYear[2026].passing.yds).toBe(300)
   })
+
+  it('keeps draft picks and leavers through the offseason and the next season', async () => {
+    const [star, other] = [player(0, 'Top', 'Pick'), player(7, 'Second', 'Rounder')]
+    const homesick = player(0, 'Home', 'Sick')
+    const leaving = (p, over) => ({ assetName: p.asset_name, category: 'draft', reason: null, projectRound: 1, ...over })
+    const lists = [leaving(star), leaving(other, { projectRound: 2 }), leaving(homesick, { category: 'transfer', reason: 'Playing Time' })]
+    const { sync } = open({ currentPhase: 'postseason', currentWeek: 4, games: [{ id: 'g', year: 2026, week: 1, gameType: 'regular', isPlayed: true, team1Tid: USER, team2Tid: TID[1], team1Score: 1, team2Score: 0 }] })
+    let d = await sync(saveAt([year, 'offseason', 1], { players: [...oneEach(), star, other, homesick], leavingPlayers: lists }))
+    expect(d.playersLeavingByYear[year].map(e => [e.playerName, e.reason])).toEqual([['Top Pick', 'Pro Draft'], ['Home Sick', 'Playing Time']])
+    const nflTeam = d.leagueDraftResultsByYear[year][0].team
+
+    // The picks are gone from the save, and the transfer was talked out of it.
+    d = await sync(saveAt([year, 'offseason', 3], { players: [...oneEach(), homesick], leavingPlayers: lists.slice(0, 2) }))
+    d = await sync(saveAt([2027, 'preseason']))
+    d = await sync(saveAt([2027, 'regular', 1]))
+    expect(d.playersLeavingByYear[year].map(e => e.playerName)).toEqual(['Top Pick'])
+    expect(d.leagueDraftResultsByYear[year].map(r => r.playerName)).toEqual(['Top Pick', 'Second Rounder'])
+    expect(d.leagueDraftResultsByYear[year][0].team).toBe(nflTeam)
+  })
 })

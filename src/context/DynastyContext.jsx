@@ -11561,12 +11561,9 @@ export function DynastyProvider({ children }) {
     // both keyed to the CURRENT year) so a PC-synced entry lands in the SAME
     // store the console-entry flow uses, and is indistinguishable to every
     // downstream reader (Draft Results, Transfer Destinations, etc.). A full
-    // replace for THIS year only — plan.playersLeavingUpdate already reflects
-    // every currently-leaving player on the roster this sync, so a player who
-    // was projected to leave in an earlier sync but is no longer in the
-    // save's LeavingPlayer table (persuaded to stay, or the projection
-    // simply changed) correctly drops out here too, same as the console
-    // flow re-saving with someone unchecked.
+    // replace for THIS year only — plan.playersLeavingUpdate is the whole list
+    // (null outside the offseason), so a player persuaded to stay drops out
+    // here too, same as the console flow re-saving with someone unchecked.
     let playersLeavingUpdate = {}
     if (plan.playersLeavingUpdate) {
       const teamAbbr = getAbbrFromTid(plan.mergedTeams || dynasty.teams, dynasty.currentTid) || dynasty.teamName
@@ -11620,11 +11617,8 @@ export function DynastyProvider({ children }) {
     }
 
     // Whole-league Draft Results (every team, every round) — powers the
-    // Draft Results page's team dropdown and "Full Draft" view. Always a
-    // full replace for THIS year (never merged in), same reasoning as
-    // playersLeavingUpdate above — a player's projected round can keep
-    // shifting sync to sync right up until it's actually resolved, and a
-    // stale entry from an earlier sync would otherwise sit there forever.
+    // Draft Results page's team dropdown and "Full Draft" view. The whole list
+    // for THIS year, null outside the offseason, same as playersLeavingUpdate.
     const leagueDraftResultsUpdate = plan.leagueDraftResultsUpdate
       ? { leagueDraftResultsByYear: { ...(dynasty.leagueDraftResultsByYear || {}), [syncYear]: plan.leagueDraftResultsUpdate } }
       : {}
