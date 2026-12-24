@@ -29,6 +29,18 @@ const openSlowly = async (act) => {
 }
 
 describe('while a cloud dynasty is loading', () => {
+  it('a roster or a whole list of players is refused, so nobody is added twice', async () => {
+    seed()
+    await openSlowly(async ({ v }) => {
+      const row = { firstName: 'Player', lastName: '1', name: 'Player 1', position: 'WR', year: 'So', overall: 80 }
+      await expect(v.saveRoster(CLOUD_ID, [row])).rejects.toThrow('still loading')
+      await expect(v.updateDynasty(CLOUD_ID, { players: [player(7)] })).rejects.toThrow('still loading')
+      await expect(v.updateDynasty(CLOUD_ID, { games: [game('g7', 2)] })).rejects.toThrow('still loading')
+    })
+    const stored = [...cloud.docs.keys()].filter(path => /\/(players|games)\//.test(path)).map(path => path.split('/').pop())
+    expect(stored.sort()).toEqual(['1', '2', 'g1'])
+  })
+
   it('the week does not move; afterwards a season change takes the roster along', async () => {
     seed({ currentPhase: 'offseason', currentWeek: 5 })
     const app = await openSlowly(async ({ v }) => {

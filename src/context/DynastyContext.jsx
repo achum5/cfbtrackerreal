@@ -10598,6 +10598,13 @@ export function DynastyProvider({ children }) {
     return true
   }
 
+  // The same for a save: the error reaches the window it was made in, which
+  // stays open so the user can save again.
+  const requireLoaded = (dynasty) => {
+    if (isDynastyLoaded(dynasty)) return
+    throw new Error('This dynasty is still loading. Wait a moment and try again.')
+  }
+
   // Gate league-wide calendar actions (advance/revert week, advance season) to
   // the commissioner + co-commissioners in a genuinely shared dynasty. The
   // owner is always the commish, so single-player and the owner's own play are
@@ -12262,9 +12269,11 @@ export function DynastyProvider({ children }) {
     // ids are exempt. A dynasty that hasn't fully loaded can't name them all.
     const confirmedPids = new Set((confirmedRemovals?.pids || []).map(String))
     const confirmedGameIds = new Set((confirmedRemovals?.gameIds || []).map(String))
-    if (confirmedRemovals && !loadedDynastyIdsRef.current.has(dynastyId)) {
-      throw new Error('This dynasty is still loading. Wait a moment and try again.')
-    }
+    // Nor does a whole roster or game list built from one: the players it knows
+    // nothing about would all be added a second time.
+    const isWholeList = (updates.players && !changedPlayerPids && !skipPlayersSubcollection)
+      || (updates.games && !changedGameIds && !skipGamesSubcollection)
+    if (confirmedRemovals || isWholeList) requireLoaded(dynasty)
 
     // Cloud storage: update Firestore
     try {
@@ -18312,6 +18321,8 @@ export function DynastyProvider({ children }) {
       console.error('Dynasty not found:', dynastyId)
       return
     }
+
+    requireLoaded(dynasty)
 
     // Derive storage type from dynasty's storageType field
     const useLocalStorage = dynasty.storageType !== 'cloud'

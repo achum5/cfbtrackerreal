@@ -1279,7 +1279,14 @@ export default function Layout({ children }) {
             ) : needsInitialSync ? (
               <InitialSyncRequired onSync={isViewOnly ? null : () => setShowCfb27SyncModal(true)} />
             ) : (
-              children
+              <>
+                {!dynastyLoaded && loadingDynastyId === currentDynasty?.id && (
+                  <p role="status" className="mb-4 text-sm text-txt-secondary">
+                    Loading your dynasty. Some of it may look empty until this finishes.
+                  </p>
+                )}
+                {children}
+              </>
             )}
           </div>
         ) : (
