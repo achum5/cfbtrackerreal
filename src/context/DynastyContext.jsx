@@ -11633,7 +11633,8 @@ export function DynastyProvider({ children }) {
     let cfpSeedsUpdate = {}
     if (plan.cfpSeedsUpdate) {
       const { seeds, bowlConfig } = plan.cfpSeedsUpdate
-      const year = syncYear
+      // The bracket stays in the save after the year moves on, like the games.
+      const year = plan.postseasonYear
       const seedsWithTid = {}
       for (const s of seeds) seedsWithTid[s.seed] = s.tid
       cfpSeedsUpdate = {

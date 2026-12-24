@@ -1575,8 +1575,13 @@ export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existin
     // only be a projection of a bracket that isn't set yet.
     const hasResult = existing?.isPlayed || (existing?.team1Score != null && existing?.team2Score != null)
     if (!isPlayed && (seasonOver || hasResult)) continue
-    const team1Score = isPlayed ? (existing && existing.team1Tid === team2Tid ? g.awayScore : g.homeScore) : null
-    const team2Score = isPlayed ? (existing && existing.team1Tid === team2Tid ? g.homeScore : g.awayScore) : null
+    // Keep the slot each team already sits in, but only when it's the same two
+    // teams: a bracket slot can hold a different pair from before it was set.
+    const swapped = Number(existing?.team1Tid) === team2Tid && Number(existing?.team2Tid) === team1Tid
+    const [firstTid, secondTid] = swapped ? [team2Tid, team1Tid] : [team1Tid, team2Tid]
+    const [firstScore, secondScore] = swapped ? [g.awayScore, g.homeScore] : [g.homeScore, g.awayScore]
+    const team1Score = isPlayed ? firstScore : null
+    const team2Score = isPlayed ? secondScore : null
 
     // Box score (team stats + every category's player stat lines), same
     // shape/derivation buildWholeLeagueGames uses for regular-season games —
@@ -1627,8 +1632,8 @@ export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existin
         ? { cfpSlot, cfpRound: cfpConfig?.round, [CFP_SLOT_LEGACY_FLAG[gameType]]: true }
         : { isBowlGame: true, bowlWeek: g.weekType === 'BowlSeason2' ? 'week2' : 'week1' }),
       bowlName: g.bowlName,
-      team1Tid: existing?.team1Tid ?? team1Tid,
-      team2Tid: existing?.team2Tid ?? team2Tid,
+      team1Tid: firstTid,
+      team2Tid: secondTid,
       team1Score,
       team2Score,
       // Neutral-site convention — matches both manual shell-creation flows
@@ -1636,13 +1641,15 @@ export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existin
       // never distinguish a real home team for any postseason game.
       homeTeamTid: null,
       isPlayed,
-      winnerTid: isPlayed ? (team1Score > team2Score ? team1Tid : team2Tid) : null,
+      winnerTid: isPlayed ? (team1Score > team2Score ? firstTid : secondTid) : null,
       ...(box ? { boxScore: box } : {}),
       ...gameDateTimeFields(g),
     }
 
     if (existing) {
-      const unchanged = existing.team1Score === record.team1Score
+      const unchanged = Number(existing.team1Tid) === firstTid
+        && Number(existing.team2Tid) === secondTid
+        && existing.team1Score === record.team1Score
         && existing.team2Score === record.team2Score
         && Boolean(existing.isPlayed) === isPlayed
         && existing.dateLabel === record.dateLabel

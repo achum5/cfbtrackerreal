@@ -4,7 +4,7 @@ vi.mock('../../services/storage', async () => (await import('./pcSyncHarness')).
 vi.mock('../AuthContext', () => ({ useAuth: () => ({ user: null, isPremium: false, subscription: null }) }))
 vi.mock('../../components/ui/Toast', () => ({ useToast: () => ({ toast: { error() {}, success() {}, info() {}, warning() {} } }) }))
 
-import { DynastyProvider } from '../DynastyContext'
+import { DynastyProvider, createOrUpdateCFPGameShells } from '../DynastyContext'
 import { openDynasty, pcDynasty, saveAt, played, game, bowl, bracket, oneEach, player, passing, statsFor, TID, USER, ARMY, NAVY } from './pcSyncHarness'
 
 const open = (over) => openDynasty(DynastyProvider, pcDynasty(over))
@@ -67,6 +67,30 @@ describe('the playoff bracket', () => {
     d = await sync(saveAt([2027, 'regular', 12], { games: bracket(FIELD_2027, { finished: false }) }))
     expect(d.games).toEqual(before)
     expect(d.cfpSeedsByYear[2027]).toBeUndefined()
+  })
+
+  it('files the seeds under the season they were for', async () => {
+    const { sync } = open({ currentPhase: 'postseason', currentWeek: 4 })
+    const d = await sync(saveAt([2027, 'preseason'], { games: bracket(FIELD_2026) }))
+    expect(Object.keys(d.cfpSeedsByYear)).toEqual(['2026'])
+    expect(d.cfpSeedsByYear[2026][0]).toEqual({ seed: 1, tid: TID[1] })
+    expect(d.games.every(g => g.year === 2026)).toBe(true)
+  })
+
+  it("puts this year's teams in a bracket set up with last year's", async () => {
+    const lastYear = createOrUpdateCFPGameShells([], Object.fromEntries(FIELD_2026.map((raw, s) => [s, TID[raw]]).slice(1)), 2027)
+    const { sync } = open({ currentYear: 2027, currentPhase: 'conference_championship', currentWeek: 1, games: lastYear })
+    const d = await sync(saveAt([2027, 'bowl', 3], { games: bracket(FIELD_2027) }))
+    const byId = Object.fromEntries(d.games.map(g => [g.id, g]))
+    expect(byId['cfpfr1-2027']).toMatchObject({ team1Tid: TID[17], team2Tid: TID[24], team1Score: 30, winnerTid: TID[17] })
+    expect(byId['cfpqf1-2027']).toMatchObject({ team1Tid: TID[13], team2Tid: TID[20], team1Score: 30 })
+  })
+
+  it("keeps a playoff game's team order, with the score and winner on the right team", async () => {
+    const mirrored = { id: 'cfpfr1-2026', year: 2026, cfpSlot: 'cfpfr1', gameType: 'cfp_first_round', team1Tid: TID[12], team2Tid: TID[5], team1Score: null, team2Score: null }
+    const { sync } = open({ currentPhase: 'postseason', currentWeek: 1, games: [mirrored] })
+    const d = await sync(saveAt([2026, 'bowl', 3], { games: bracket(FIELD_2026) }))
+    expect(d.games.find(g => g.id === 'cfpfr1-2026')).toMatchObject({ team1Tid: TID[12], team1Score: 10, team2Score: 30, winnerTid: TID[5] })
   })
 
   it('never replaces a result with an unplayed game', async () => {
