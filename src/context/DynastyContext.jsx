@@ -21465,13 +21465,12 @@ export function DynastyProvider({ children }) {
 
       const updatedPlayer = { ...p }
 
-      // Initialize arrays if needed
-      if (!updatedPlayer.accolades) updatedPlayer.accolades = []
-      if (!updatedPlayer.allAmericans) updatedPlayer.allAmericans = []
-      if (!updatedPlayer.allConference) updatedPlayer.allConference = []
-      if (!updatedPlayer.teams) updatedPlayer.teams = []
-
-      // Clone nested maps so we don't mutate the original player object
+      // Clone everything appended to below: pushing into the original player's
+      // lists would make the cloud save's before/after comparison see no change.
+      updatedPlayer.accolades = [...(updatedPlayer.accolades || [])]
+      updatedPlayer.allAmericans = [...(updatedPlayer.allAmericans || [])]
+      updatedPlayer.allConference = [...(updatedPlayer.allConference || [])]
+      updatedPlayer.teams = [...(updatedPlayer.teams || [])]
       updatedPlayer.teamsByYear = { ...(updatedPlayer.teamsByYear || {}) }
       updatedPlayer.classByYear = { ...(updatedPlayer.classByYear || {}) }
 
@@ -21577,18 +21576,22 @@ export function DynastyProvider({ children }) {
 
       // Check if we already created this player in this batch (same name + team)
       // This prevents duplicates when re-syncing or when same player has multiple honors
-      const existingInBatch = updatedPlayers.find(p => {
+      const matchIndex = updatedPlayers.findIndex(p => {
         const pName = normalizePlayerName(p.name)
         const pTeamMatches = p.team === teamTid || p.team === newPlayer.team ||
           (p.teamsByYear && Object.values(p.teamsByYear).some(t => t === teamTid || t === newPlayer.team))
         return pName === normalizedName && pTeamMatches
       })
 
-      if (existingInBatch) {
+      if (matchIndex !== -1) {
         // Player already exists - add the honor to them instead of creating duplicate
-        if (!existingInBatch.accolades) existingInBatch.accolades = []
-        if (!existingInBatch.allAmericans) existingInBatch.allAmericans = []
-        if (!existingInBatch.allConference) existingInBatch.allConference = []
+        const match = updatedPlayers[matchIndex]
+        const existingInBatch = updatedPlayers[matchIndex] = {
+          ...match,
+          accolades: [...(match.accolades || [])],
+          allAmericans: [...(match.allAmericans || [])],
+          allConference: [...(match.allConference || [])],
+        }
 
         if (newPlayer.honorType === 'awards') {
           // Same normalization rationale as the updates path above —

@@ -14,6 +14,14 @@ export const storageMock = {
   storageService: {},
 }
 
+// Cloud tests must mock both of these: nothing may ever reach the live project.
+export const firebaseConfigMock = { db: {}, auth: {}, googleProvider: {}, storage: {} }
+export const firestoreMock = (real) => Object.fromEntries(Object.entries(real).map(([name, value]) => {
+  if (typeof value !== 'function') return [name, value]
+  if (name === 'writeBatch') return [name, () => ({ set() {}, update() {}, delete() {}, commit: async () => {} })]
+  return [name, () => Object.assign(Promise.resolve({ exists: () => false, data: () => ({}), docs: [] }), { id: 'mock' })]
+}))
+
 export const toastMock = { useToast: () => ({ toast: { error() {}, success() {}, info() {}, warning() {} } }) }
 
 export function stubBrowser() {
