@@ -130,6 +130,14 @@ describe.each([['device', deviceDynasty], ['cloud', cloudDynasty]])('%s dynasty'
       expect(stored(app).map((g) => g.team1Score).sort()).toEqual([20, 7])
     })
 
+    it('does not lose a finished game to an unplayed copy of it', async () => {
+      const app = openDynasty(DynastyProvider, make({ teams: teams(), games: [
+        game('done', 3, 1, 2, 31, 10, { boxScore: { home: {} } }), game('copy', 3, 2, 1, 0, 0, { isPlayed: false }),
+      ] }))
+      await app.call('saveWeeklyScores', [row(2, 1, 10, 31), row(12, 13, 7, 0)], YEAR, 3)
+      expect(app.dynasty.games.find((g) => g.id === 'done')).toMatchObject({ team1Score: 31, boxScore: { home: {} } })
+    })
+
     it('fills in your own scheduled game once, and leaves a finished one alone', async () => {
       const app = openDynasty(DynastyProvider, make({ teams: teams(), games: [
         game('g3', 3, 1, 2, 0, 0, { isPlayed: false, homeTeamTid: null }),

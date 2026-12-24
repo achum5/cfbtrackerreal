@@ -14905,7 +14905,9 @@ export function DynastyProvider({ children }) {
       if (!g.team1Tid || !g.team2Tid) continue
       const lo = Math.min(Number(g.team1Tid), Number(g.team2Tid))
       const hi = Math.max(Number(g.team1Tid), Number(g.team2Tid))
-      existingByPair.set(`${lo}-${hi}`, g)
+      // Saved twice: the finished one is the one to keep.
+      const other = existingByPair.get(`${lo}-${hi}`)
+      if (!isGamePlayed(other) || isGamePlayed(g)) existingByPair.set(`${lo}-${hi}`, g)
     }
 
     const isUserGameWithScores = (g) => {
