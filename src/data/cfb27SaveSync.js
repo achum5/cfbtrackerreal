@@ -2443,7 +2443,10 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
     ? mapLeagueRivalries(parsed.leagueRivalries?.[rawUserTid], rawTeamIdMap)
     : []
   const existingRivalries = dynasty.rivalries || []
-  const existingRivalryByTid = new Map(existingRivalries.map((r) => [Number(r.rivalTid), r]))
+  // Only this team's own entries: another team's list can hold the same rival.
+  const existingRivalryByTid = new Map(existingRivalries
+    .filter((r) => r.rivalTid != null && Number(r.tid ?? userTid) === Number(userTid))
+    .map((r) => [Number(r.rivalTid), r]))
   const rivalriesToAdd = []
   const rivalriesToPatch = []
   for (const mr of mappedRivalries) {

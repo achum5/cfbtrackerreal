@@ -15,6 +15,7 @@ import { buildCFPProjection } from '../utils/cfpProjection'
 import { canonicalBoxScore, getPlayerStatsForTid, getTeamStatsForTid } from '../utils/boxScoreHelpers'
 import { collapsePatRowsIntoTDs, resolveScoringTeamTids, buildScorerTidResolver } from '../utils/scoringPlayOrder'
 import { computeDeficits, describeDeficit } from '../utils/deficitFlow'
+import { getRivalryGameName } from '../utils/trophyEngine'
 import { resolveOutcome, describeResult, describeHistoryRow } from '../utils/gameOutcome'
 
 // ============================================
@@ -1686,8 +1687,10 @@ export function getQualityWinsAndBadLosses(allGames, teamAbbr, year, dynasty) {
 // Alabama-Auburn game."
 //
 // Custom team builders won't have entries here — we silently return
-// null for any pair we don't recognize. Worth growing this list over
-// time, but the canonical FBS rivalries cover the high-leverage cases.
+// null for any pair we don't recognize. Callers then fall back to
+// getRivalryGameName (utils/trophyEngine.js), which covers every built-in
+// rivalry and the dynasty's own. Add new rivalries to data/rivalries.js, not
+// here.
 // ──────────────────────────────────────────────────────────────────────
 const RIVALRY_GAMES = (() => {
   const reg = {}
@@ -3231,7 +3234,7 @@ export function buildGameRecapContext(dynasty, game) {
   // Bowl") when the matchup is one we recognize, else null. The AI can
   // refer to the game by its proper trophy name without us having to
   // teach it the entire FBS rivalry map every prompt.
-  const rivalryName = getRivalryName(team1, team2)
+  const rivalryName = getRivalryName(team1, team2) || getRivalryGameName(dynasty, team1Tid, team2Tid)
 
   // Season-long POW trail across the whole dynasty year. Used to flag
   // "Player X has now won three conference POW awards this season" if

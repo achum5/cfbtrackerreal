@@ -6738,6 +6738,7 @@ export default function TeamYear() {
           selectedYear={selectedYear}
           dynastyId={currentDynasty.id}
           saveRivalries={saveRivalries}
+          isViewOnly={isViewOnly}
         />
       )}
 

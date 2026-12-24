@@ -40,6 +40,7 @@ import {
   getSeasonPOWTrail,
 } from '../services/geminiService'
 import { buildCFPProjection } from './cfpProjection'
+import { getRivalryGameName } from './trophyEngine'
 import { buildSocialSection } from './socialPrompt'
 
 const TWO_DIGIT = (y) => String(y).slice(-2)
@@ -877,7 +878,7 @@ export function buildWeekRecapPrompt(dynasty, year, week, opts = {}) {
     const t1Name = teamDisplay(g.team1Tid, g.team1, dynasty)
     const t2Name = teamDisplay(g.team2Tid, g.team2, dynasty)
 
-    const rivalry = getRivalryName(team1Abbr, team2Abbr)
+    const rivalry = getRivalryName(team1Abbr, team2Abbr) || getRivalryGameName(dynasty, g.team1Tid, g.team2Tid)
     if (rivalry) rivalryLines.push(`${t1Name} vs ${t2Name} — ${rivalry}.`)
 
     const history = getHeadToHeadHistory(allDynastyGames, team1Abbr, team2Abbr, yearNum, 1, dynasty)

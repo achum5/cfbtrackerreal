@@ -4,14 +4,17 @@ import { getContrastTextColor } from '../utils/colorUtils'
 import { getTeamLogoByTid } from '../data/teams'
 import { getTeamBrandProfile } from '../data/teamBrandProfiles'
 import { getNameFromTid } from '../data/teamRegistry'
-import { getTidFromAbbr, getAbbrFromTid } from '../data/teamRegistry'
+import { getAbbrFromTid } from '../data/teamRegistry'
 import ImageUpload from './ImageUpload'
 import {
   computeRivalryScores,
   computeSeriesRecord,
   groupRivalryEvents,
   rivalryEventLabel,
-  getKnownRivalsForAbbr,
+  syncTeamRivalries,
+  isListedRivalry,
+  removeRivalry,
+  addRivalry,
   TEAM_STATE,
   RIVALRY_FORM_THRESHOLD,
   RIVALRY_DORMANT_YEARS,
@@ -1457,7 +1460,7 @@ function RivalryCard({ rivalry, dynasty, myTid, currentYear, series, score, rank
 
 // ─── Main Component ─────────────────────────────────────────────────────────
 
-export default function RivalriesTab({ dynasty, tid, selectedYear, dynastyId, saveRivalries }) {
+export default function RivalriesTab({ dynasty, tid, selectedYear, dynastyId, saveRivalries, isViewOnly = false }) {
   const myTid       = Number(tid)
   const currentYear = dynasty.currentYear || selectedYear || 2025
   const myAbbr      = dynasty.teams?.[myTid]?.abbr || getAbbrFromTid(dynasty.teams, myTid)
@@ -1492,11 +1495,10 @@ export default function RivalriesTab({ dynasty, tid, selectedYear, dynastyId, sa
   // no `tid` at all is legacy data written back when "my team" could only
   // ever mean the dynasty's own current team, so it's attributed there for
   // backward compatibility instead of showing on every team indiscriminately.
-  const isMineAndValid = useMemo(() => (r) => {
-    if (!Number.isFinite(Number(r.rivalTid))) return false
-    const ownerTid = r.tid != null ? Number(r.tid) : Number(dynasty.currentTid)
-    return ownerTid === myTid
-  }, [myTid, dynasty.currentTid])
+  const isMineAndValid = useMemo(
+    () => (r) => isListedRivalry({ currentTid: dynasty.currentTid }, r, myTid),
+    [myTid, dynasty.currentTid]
+  )
 
   const rivalries = useMemo(
     () => rawRivalries.filter(isMineAndValid),
@@ -1522,86 +1524,17 @@ export default function RivalriesTab({ dynasty, tid, selectedYear, dynastyId, sa
     saveRivalries(dynastyId, [...otherRivalries, ...nextMine])
   }
 
-  // ── One-time migration off ManageRivalries.jsx's old dynasty-wide shape ────
-  // A legacy entry has `teamTids` but no `rivalTid`. Only the simple, common
-  // case — exactly 2 teams, one of them this team — converts cleanly to a
-  // single rivalTid-based entry; anything else (3+ team groups, or a pairing
-  // that doesn't involve this team at all) is left exactly as it was, since
-  // this component has no "not my team" concept to place it under. Removes
-  // the migrated legacy entry so this doesn't re-run every load.
+  // ── Bring the list up to date when the tab opens ───────────────────────────
+  // Adds built-in rivals that aren't listed yet and takes in this team's
+  // entries from Manage Rivalries. One save for both: as two effects, the
+  // second started from the same old list and undid the first.
   useEffect(() => {
-    if (!dynasty.id || !Number.isFinite(myTid)) return
-    const currentRivalries = dynasty.rivalries || []
-    const legacy = currentRivalries.filter(r => Array.isArray(r.teamTids) && r.rivalTid == null)
-    if (legacy.length === 0) return
-
-    const migratable = legacy.filter(r => r.teamTids.length === 2 && r.teamTids.map(Number).includes(myTid))
-    if (migratable.length === 0) return
-
-    const migratedIds = new Set(migratable.map(r => r.id))
-    const converted = migratable.map(r => ({
-      id: r.id || genId(),
-      tid: myTid,
-      rivalTid: Number(r.teamTids.find(t => Number(t) !== myTid)),
-      formedYear: null,
-      active: true,
-      name: r.name || null,
-      trophyName: null,
-      trophyImageUrl: r.imageUrl || null,
-      manuallyAdded: true,
-      dismissed: false,
-    }))
-
-    saveRivalries(dynastyId, [
-      ...currentRivalries.filter(r => !migratedIds.has(r.id)),
-      ...converted,
-    ])
+    if (isViewOnly || !myAbbr || !dynasty.id || !Number.isFinite(myTid)) return
+    const next = syncTeamRivalries(dynasty, myTid, genId)
+    if (next) saveRivalries(dynastyId, next)
   // Only run when the dynasty loads or the team changes — not on every rivalries change
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dynasty.id, dynastyId, myTid])
-
-  // ── Auto-seed known real-world rivalries on first load ─────────────────────
-  useEffect(() => {
-    if (!myAbbr || !dynasty.id) return
-    const knownRivals = getKnownRivalsForAbbr(myAbbr)
-    if (knownRivals.length === 0) return
-
-    const currentRivalries = dynasty.rivalries || []
-    // Scoped to entries already owned by THIS team (same fallback as the
-    // main `rivalries` filter above) so a coincidental rivalTid collision
-    // with some other team's own entries can't wrongly suppress a real seed.
-    const currentTids = new Set(
-      currentRivalries
-        .filter(r => (r.tid != null ? Number(r.tid) : Number(dynasty.currentTid)) === myTid)
-        .map(r => Number(r.rivalTid))
-    )
-
-    const toAdd = knownRivals
-      .map(({ rivalAbbr, name, trophyName }) => {
-        const rivalTid = getTidFromAbbr(rivalAbbr, dynasty)
-        return rivalTid ? { rivalTid: Number(rivalTid), name, trophyName } : null
-      })
-      .filter(Boolean)
-      .filter(({ rivalTid }) => !currentTids.has(rivalTid))
-
-    if (toAdd.length === 0) return
-
-    const seeded = toAdd.map(({ rivalTid, name, trophyName }) => ({
-      id: genId(),
-      tid: myTid,
-      rivalTid,
-      formedYear: null,
-      active: true,
-      name,
-      trophyName,
-      manuallyAdded: false,
-      dismissed: false,
-    }))
-
-    saveRivalries(dynastyId, [...currentRivalries, ...seeded])
-  // Only run when the dynasty loads or the team changes — not on every rivalries change
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [myAbbr, dynasty.id, dynastyId])
+  }, [myAbbr, dynasty.id, dynastyId, myTid, isViewOnly])
 
   // Dynamic point scores for detecting potential NEW rivalries
   const rivalryScores = useMemo(
@@ -1632,7 +1565,7 @@ export default function RivalriesTab({ dynasty, tid, selectedYear, dynastyId, sa
   }
 
   function handleDelete(rivalId) {
-    saveMine(rivalries.filter(r => r.id !== rivalId))
+    saveRivalries(dynastyId, removeRivalry(dynasty, rivalId))
     setEditingId(null)
   }
 
@@ -1647,20 +1580,7 @@ export default function RivalriesTab({ dynasty, tid, selectedYear, dynastyId, sa
   }
 
   function handleAddManual(rivalTid) {
-    saveMine([
-      ...rivalries,
-      {
-        id: genId(),
-        tid: myTid,
-        rivalTid: Number(rivalTid),
-        formedYear: currentYear,
-        active: true,
-        name: null,
-        trophyName: null,
-        manuallyAdded: true,
-        dismissed: false,
-      },
-    ])
+    saveRivalries(dynastyId, addRivalry(dynasty, myTid, rivalTid, { id: genId(), year: currentYear }))
     setShowAddModal(false)
   }
 

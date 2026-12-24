@@ -18,6 +18,7 @@
  */
 
 import { getAllMovements, getPlayerTid } from '../data/rosterModel'
+import { getBuiltInRivalsForTeam } from './trophyEngine'
 
 // Abbreviation → US state name for all FBS teams in the registry.
 // Exported so prompt builders and UI can do state lookups without
@@ -113,64 +114,114 @@ export const TEAM_STATE = {
   WYO: 'Wyoming',
 }
 
-// Known real-world FBS rivalry pairs.
-// [team1Abbr, team2Abbr, rivalryName, trophyName | null]
-export const KNOWN_RIVAL_PAIRS = [
-  ['BAMA', 'AUB',  'Iron Bowl',                              null],
-  ['MISS', 'MSST', 'Egg Bowl',                               'Golden Egg Trophy'],
-  ['GT',   'UGA',  'Clean, Old-Fashioned Hate',              null],
-  ['CLEM', 'SCAR', 'Palmetto Bowl',                          null],
-  ['FLA',  'UGA',  "World's Largest Outdoor Cocktail Party", null],
-  ['FLA',  'FSU',  'Florida–Florida State Rivalry',          null],
-  ['FSU',  'MIA',  'Florida State–Miami Rivalry',            null],
-  ['FLA',  'MIA',  'Florida–Miami Rivalry',                  null],
-  ['TEX',  'OU',   'Red River Rivalry',                      'Golden Hat Trophy'],
-  ['TEX',  'TAMU', 'Lone Star Showdown',                     null],
-  ['OU',   'OKST', 'Bedlam',                                 null],
-  ['UT',   'VAN',  'Tennessee–Vanderbilt Rivalry',           null],
-  ['UT',   'BAMA', 'Third Saturday in October',              null],
-  ['LSU',  'ARK',  'Battle for the Golden Boot',             'Golden Boot Trophy'],
-  ['LSU',  'BAMA', 'LSU–Alabama Rivalry',                    null],
-  ['UK',   'LOU',  "Governor's Cup",                         "Governor's Cup"],
-  ['UK',   'UT',   'Kentucky–Tennessee Rivalry',             null],
-  ['MIZ',  'ARK',  'Battle Line Rivalry',                    null],
-  ['OSU',  'MICH', 'The Game',                               null],
-  ['MICH', 'MSU',  'Paul Bunyan Trophy Game',                'Paul Bunyan Trophy'],
-  ['OSU',  'PSU',  'Ohio State–Penn State Rivalry',          null],
-  ['NU',   'ILL',  'Land of Lincoln Trophy Game',            'Land of Lincoln Trophy'],
-  ['IOWA', 'NEB',  'Heroes Trophy Game',                     'Heroes Trophy'],
-  ['IOWA', 'WIS',  'Heartland Trophy Game',                  'Heartland Trophy'],
-  ['IOWA', 'MINN', 'Floyd of Rosedale',                      'Floyd of Rosedale'],
-  ['MINN', 'WIS',  "Paul Bunyan's Axe",                      "Paul Bunyan's Axe"],
-  ['IOWA', 'ISU',  'Cy-Hawk Rivalry',                        'Cy-Hawk Trophy'],
-  ['IU',   'PUR',  'Old Oaken Bucket Game',                  'Old Oaken Bucket'],
-  ['PSU',  'MSU',  'Land Grant Trophy Game',                 'Land Grant Trophy'],
-  ['UNC',  'NCST', 'Tobacco Road Rivalry',                   null],
-  ['UNC',  'DUKE', 'UNC–Duke Rivalry',                       null],
-  ['NCST', 'WAKE', 'NC State–Wake Forest Rivalry',           null],
-  ['UVA',  'VT',   'Commonwealth Cup',                       'Commonwealth Cup'],
-  ['STAN', 'CAL',  'Big Game',                               null],
-  ['USC',  'UCLA', 'Victory Bell Game',                      'Victory Bell'],
-  ['USC',  'ND',   'USC–Notre Dame Rivalry',                  null],
-  ['ND',   'NAVY', 'Notre Dame–Navy Rivalry',                null],
-  ['ARMY', 'NAVY', 'Army–Navy Game',                         null],
-  ['UTAH', 'BYU',  'Holy War',                               null],
-  ['ORE',  'ORST', 'Civil War',                              'Platypus Trophy'],
-  ['WASH', 'WSU',  'Apple Cup',                              'Apple Cup'],
-  ['AFA',  'ARMY', "Commander-in-Chief's Trophy",            "Commander-in-Chief's Trophy"],
-  ['AFA',  'NAVY', "Commander-in-Chief's Trophy",            "Commander-in-Chief's Trophy"],
-]
+// ── The list on a team's Rivalries tab ─────────────────────────────────────
+// `dynasty.rivalries` is one flat array for the whole dynasty. An entry belongs
+// to the team in `tid`; entries from before that field existed belong to the
+// dynasty's current team.
+const ownerTidOf = (dynasty, r) => Number(r.tid ?? dynasty.currentTid)
+
+/** Is this one of `myTid`'s own entries, whether or not it's been removed? */
+function isOwnedBy(dynasty, r, myTid) {
+  return r.rivalTid != null && Number.isFinite(Number(r.rivalTid)) && ownerTidOf(dynasty, r) === Number(myTid)
+}
+
+/** Does this entry show on `myTid`'s Rivalries tab? */
+export function isListedRivalry(dynasty, r, myTid) {
+  return isOwnedBy(dynasty, r, myTid) && !r.dismissed
+}
 
 /**
- * Returns all known real-world rivals for a given team abbreviation.
- * Each entry is { rivalAbbr, name, trophyName }.
+ * Bring a team's list up to date when its Rivalries tab opens. Returns the full
+ * new `dynasty.rivalries`, or null when nothing changes.
+ *   - Two-team entries made on Manage Rivalries that involve this team become
+ *     entries of this list.
+ *   - Built-in rivals that aren't listed yet are added, except ones the user
+ *     removed (kept as `dismissed` so they stay gone).
  */
-export function getKnownRivalsForAbbr(abbr) {
-  if (!abbr) return []
-  const upper = abbr.toUpperCase()
-  return KNOWN_RIVAL_PAIRS
-    .filter(([a, b]) => a === upper || b === upper)
-    .map(([a, b, name, trophyName]) => ({ rivalAbbr: a === upper ? b : a, name, trophyName: trophyName || null }))
+export function syncTeamRivalries(dynasty, myTid, newId) {
+  const mine = Number(myTid)
+  const current = dynasty.rivalries || []
+  const listed = new Set(current.filter((r) => isOwnedBy(dynasty, r, mine)).map((r) => Number(r.rivalTid)))
+  let changed = false
+  const next = current.map((r) => {
+    const pair = r.rivalTid == null && Array.isArray(r.teamTids) ? r.teamTids.map(Number) : []
+    const rivalTid = pair.length === 2 && pair.includes(mine) ? pair.find((t) => t !== mine) : null
+    if (rivalTid == null || listed.has(rivalTid)) return r
+    changed = true
+    listed.add(rivalTid)
+    return {
+      id: r.id || newId(),
+      tid: mine,
+      rivalTid,
+      formedYear: null,
+      active: true,
+      name: r.name || null,
+      trophyName: null,
+      trophyImageUrl: r.imageUrl || null,
+      manuallyAdded: true,
+      dismissed: false,
+    }
+  })
+  for (const { rivalTid, name, trophyName } of getBuiltInRivalsForTeam(dynasty, mine)) {
+    if (listed.has(rivalTid)) continue
+    changed = true
+    next.push({
+      id: newId(), tid: mine, rivalTid, formedYear: null, active: true,
+      name, trophyName, manuallyAdded: false, dismissed: false,
+    })
+  }
+  return changed ? next : null
+}
+
+/**
+ * Remove one entry by id. A rival the app adds by itself (built in, or synced
+ * from a save) is kept as `dismissed`: deleted outright, it came straight back
+ * the next time the tab opened or the save synced.
+ */
+export function removeRivalry(dynasty, id) {
+  return (dynasty.rivalries || []).flatMap((r) => {
+    if (r.id !== id) return [r]
+    const comesBack = r.rivalTid != null && (!r.manuallyAdded
+      || getBuiltInRivalsForTeam(dynasty, ownerTidOf(dynasty, r)).some((b) => b.rivalTid === Number(r.rivalTid)))
+    return comesBack ? [{ ...r, dismissed: true }] : []
+  })
+}
+
+/** Add a rival by hand, or bring back one that was removed. */
+export function addRivalry(dynasty, myTid, rivalTid, { id, year }) {
+  const current = dynasty.rivalries || []
+  const removed = current.find((r) => r.dismissed && isOwnedBy(dynasty, r, myTid) && Number(r.rivalTid) === Number(rivalTid))
+  if (removed) return current.map((r) => (r === removed ? { ...r, dismissed: false } : r))
+  return [...current, {
+    id, tid: Number(myTid), rivalTid: Number(rivalTid), formedYear: year, active: true,
+    name: null, trophyName: null, manuallyAdded: true, dismissed: false,
+  }]
+}
+
+/**
+ * The dynasty's own rivalries for the Manage Rivalries page, as
+ * { id, name, teamTids, imageUrl } whichever way each one is stored. Rivals a
+ * team's tab added by itself are left out: they're in the built-in list.
+ */
+export function listManagedRivalries(dynasty) {
+  return (dynasty?.rivalries || []).flatMap((r) => {
+    if (Array.isArray(r.teamTids)) return [{ id: r.id, name: r.name || '', teamTids: r.teamTids.map(Number), imageUrl: r.imageUrl || '' }]
+    if (r.rivalTid == null || r.dismissed || !r.manuallyAdded) return []
+    return [{ id: r.id, name: r.name || '', teamTids: [ownerTidOf(dynasty, r), Number(r.rivalTid)], imageUrl: r.trophyImageUrl || '' }]
+  })
+}
+
+/** Save an edit from the Manage Rivalries page back into the way it's stored. */
+export function updateManagedRivalry(dynasty, id, { name, teamTids, imageUrl }) {
+  return (dynasty.rivalries || []).map((r) => {
+    if (r.id !== id) return r
+    if (Array.isArray(r.teamTids)) return { ...r, name, teamTids, imageUrl }
+    const owner = ownerTidOf(dynasty, r)
+    if (teamTids.length === 2 && teamTids.includes(owner)) {
+      return { ...r, tid: owner, rivalTid: teamTids.find((t) => t !== owner), name, trophyImageUrl: imageUrl || null }
+    }
+    return { id: r.id, name, teamTids, imageUrl }
+  })
 }
 
 // Points accumulate across the entire dynasty — no rolling cutoff for games.

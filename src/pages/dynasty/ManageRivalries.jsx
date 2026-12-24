@@ -10,9 +10,8 @@
  *
  * Every other dynasty (console/manual): unchanged, original standalone
  * dynasty-wide CRUD — add/edit/remove an arbitrary multi-team rivalry, plus
- * the built-in rivalry trophies listed for reference. Persists to
- * `dynasty.rivalries` as `{ id, name, teamTids: [tid, ...], imageUrl }`,
- * which feeds the same rivalry lookup (getRivalryTrophyForTeams) that
+ * the built-in rivalries. Persists to `dynasty.rivalries` as
+ * `{ id, name, teamTids: [tid, ...], imageUrl }`, which feeds the same rivalry lookup (getRivalryTrophyForTeams) that
  * powers the "rivalries" game filter, the schedule badge, and the game-page
  * title.
  */
@@ -20,6 +19,7 @@
 import { useMemo, useState } from 'react'
 import { useDynasty } from '../../context/DynastyContext'
 import { getBuiltInRivalries } from '../../utils/trophyEngine'
+import { listManagedRivalries, updateManagedRivalry, removeRivalry } from '../../utils/rivalryEngine'
 import { isFCSPlaceholderAbbr } from '../../data/teamRegistry'
 import { PageHero, Card, EmptyState } from '../../components/ui'
 import RivalriesTab from '../../components/RivalriesTab'
@@ -50,6 +50,7 @@ export default function ManageRivalries() {
           selectedYear={currentDynasty.currentYear}
           dynastyId={currentDynasty.id}
           saveRivalries={saveRivalries}
+          isViewOnly={isViewOnly}
         />
         <BuiltInRivalries currentDynasty={currentDynasty} updateDynasty={updateDynasty} canEdit={!isViewOnly} />
       </div>
@@ -77,7 +78,7 @@ function ManualManageRivalries({ currentDynasty, updateDynasty, isViewOnly }) {
     return t?.name || t?.abbr || `Team ${tid}`
   }
 
-  const customRivalries = currentDynasty?.rivalries || []
+  const customRivalries = listManagedRivalries(currentDynasty)
 
   const persist = async (nextList) => {
     if (!currentDynasty) return
@@ -85,13 +86,13 @@ function ManualManageRivalries({ currentDynasty, updateDynasty, isViewOnly }) {
   }
 
   const handleAdd = async (data) => {
-    await persist([...customRivalries, { id: makeId(), ...data }])
+    await persist([...(currentDynasty?.rivalries || []), { id: makeId(), ...data }])
   }
   const handleSave = async (id, data) => {
-    await persist(customRivalries.map(r => (r.id === id ? { ...r, ...data } : r)))
+    await persist(updateManagedRivalry(currentDynasty, id, data))
   }
   const handleRemove = async (id) => {
-    await persist(customRivalries.filter(r => r.id !== id))
+    await persist(removeRivalry(currentDynasty, id))
   }
 
   return (
@@ -256,7 +257,7 @@ function RivalryEditor({ teamOptions, initial = null, onSubmit, onRemove = null,
   )
 }
 
-// Built-in rivalry trophies, resolved to tids with this dynasty's overrides
+// Built-in rivalries (with and without a trophy), resolved to tids with this dynasty's overrides
 // applied, with inline editing (rename, retrophy, re-team, hide). Shared by
 // BOTH branches above: PC dynasties get RivalriesTab for their own team's
 // rivalries, but the built-in catalog is dynasty-wide and edited the same way

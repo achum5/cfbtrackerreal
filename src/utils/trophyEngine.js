@@ -14,6 +14,7 @@
 // Returns { [trophyId]: [{ year, ...detail }, ...] } — only EARNED trophies.
 
 import { TROPHIES, TROPHY_BY_ID } from '../data/trophies'
+import { NAMED_RIVALRIES } from '../data/rivalries'
 import { TEAMS, getTidFromTeamName, getTidFromAbbr } from '../data/teamRegistry'
 import { stripMascotFromName } from '../data/teams'
 import { normalizeAwardName } from './playerHeal'
@@ -118,70 +119,137 @@ export function getRivalryOverride(dynasty, trophyId) {
   return (o && typeof o === 'object') ? o : null
 }
 
+// Is this slot still the real school? A teambuilder team that took the slot
+// over isn't, and shouldn't inherit the old school's rivals.
+function isOriginalSchool(dynasty, tid) {
+  const teams = dynasty?.teams
+  if (!teams || !Object.keys(teams).length) return !!TEAMS[tid]
+  const team = teams[tid]
+  return !!team && !team.isCustom
+}
+
 /**
- * The built-in rivalry catalog with this dynasty's overrides applied and every
- * team resolved to a tid. One place that knows how a built-in rivalry becomes
- * a concrete, editable, tid-based thing — used by both the Manage Rivalries UI
- * and the matching engine below, so what the user sees and what the schedule
- * badges match on can never drift apart.
+ * Every built-in rivalry with this dynasty's overrides applied and every team
+ * resolved to a tid: the trophy catalog, then the ones without a trophy
+ * (data/rivalries.js). One place that knows how a built-in rivalry becomes a
+ * concrete, editable, tid-based thing — used by the Manage Rivalries UI, a
+ * team's Rivalries tab and the matching engine below, so what the user sees
+ * and what the schedule badges match on can never drift apart.
  *
  * `hidden` entries are still RETURNED (the UI needs to show them as hidden and
  * offer to restore) — it's the matcher's job to skip them.
  */
 export function getBuiltInRivalries(dynasty) {
   const schoolIdx = buildSchoolIndex(dynasty)
-  return TROPHIES
-    .filter(t => t.category === 'rivalry' && Array.isArray(t.teams))
-    .map(t => {
-      const ov = getRivalryOverride(dynasty, t.id)
-      // Default teams come from the catalog's NAME list resolved against this
-      // dynasty's teams (so a renamed/teambuilder school still matches). An
-      // override supplies tids directly and wins outright.
-      const defaultTids = []
-      for (const nm of t.teams) {
-        const tid = resolveTeamNameToTid(nm, schoolIdx, dynasty)
-        if (tid != null && !defaultTids.includes(tid)) defaultTids.push(tid)
-      }
-      const teamTids = Array.isArray(ov?.teamTids)
-        ? ov.teamTids.map(Number).filter(Number.isFinite)
-        : defaultTids
-      return {
-        id: t.id,
-        name: ov?.name || t.gameName || t.name,
-        image: ov?.imageUrl !== undefined ? (ov.imageUrl || null) : (t.image || null),
-        teamTids,
-        hidden: ov?.hidden === true,
-        // What stock looks like, so the UI can offer "reset to default" and
-        // show the user what they'd be reverting to.
-        defaults: { name: t.gameName || t.name, image: t.image || null, teamTids: defaultTids },
-        isOverridden: !!ov,
-      }
-    })
-}
-
-function resolveRivalryTidSets(dynasty) {
-  const out = []
-  for (const r of getBuiltInRivalries(dynasty)) {
-    // A hidden built-in must stop matching games entirely — that's the whole
-    // point of hiding it (e.g. a dynasty where those schools aren't rivals).
-    if (r.hidden) continue
-    const tids = new Set(r.teamTids)
-    if (tids.size >= 2) out.push({ id: r.id, tids, name: r.name, imageUrl: r.image })
-  }
-
-  // User-defined rivalries from the Manage Rivalries page:
-  // dynasty.rivalries = [{ id, name, teamTids: [...], imageUrl }]. Each is one
-  // named rivalry whose teams all rival each other (like the static trophy
-  // entries), so a single tid Set per rivalry is correct. Carries the name +
-  // image so getRivalryTrophyForTeams can badge the game without a re-lookup.
-  for (const r of (dynasty?.rivalries || [])) {
-    if (!r || !Array.isArray(r.teamTids)) continue
-    const tids = new Set(r.teamTids.map(Number).filter(Number.isFinite))
-    if (tids.size >= 2) {
-      out.push({ id: r.id ?? null, custom: true, name: r.name || '', imageUrl: r.imageUrl || null, tids })
+  const build = (id, defaults, trophyName) => {
+    const ov = getRivalryOverride(dynasty, id)
+    // An override supplies tids directly and wins outright.
+    const teamTids = Array.isArray(ov?.teamTids)
+      ? ov.teamTids.map(Number).filter(Number.isFinite)
+      : defaults.teamTids
+    return {
+      id,
+      name: ov?.name || defaults.name,
+      image: ov?.imageUrl !== undefined ? (ov.imageUrl || null) : defaults.image,
+      trophyName,
+      teamTids,
+      hidden: ov?.hidden === true,
+      // What stock looks like, so the UI can offer "reset to default" and
+      // show the user what they'd be reverting to.
+      defaults,
+      isOverridden: !!ov,
     }
   }
-  return out
+  const trophies = TROPHIES
+    .filter(t => t.category === 'rivalry' && Array.isArray(t.teams))
+    .map(t => {
+      // Default teams come from the catalog's NAME list resolved against this
+      // dynasty's teams (so a renamed/teambuilder school still matches).
+      const teamTids = []
+      for (const nm of t.teams) {
+        const tid = resolveTeamNameToTid(nm, schoolIdx, dynasty)
+        if (tid != null && !teamTids.includes(tid)) teamTids.push(tid)
+      }
+      // Same-named trophies carry their schools: "The Bell (Marshall–Ohio)".
+      const trophyName = t.name.replace(/\s*\([^)]*\)$/, '')
+      return build(t.id, { name: t.gameName || t.name, image: t.image || null, teamTids }, trophyName)
+    })
+  const named = NAMED_RIVALRIES
+    .map(r => build(r.id, {
+      name: r.name,
+      image: null,
+      teamTids: r.teamTids.filter(tid => isOriginalSchool(dynasty, tid)),
+    }, r.trophyName || null))
+    // Not in this dynasty: a school the edition doesn't have, or one a
+    // teambuilder team replaced.
+    .filter(r => r.teamTids.length >= 2 || r.isOverridden)
+  return [...trophies, ...named]
+}
+
+/**
+ * The built-in rivals of one team: [{ rivalTid, name, trophyName }]. A pairing
+ * with a name of its own (Army–Navy Game, Holy War) uses it over the name of a
+ * trophy that more teams share.
+ */
+export function getBuiltInRivalsForTeam(dynasty, tid) {
+  const mine = Number(tid)
+  const byRival = new Map()
+  for (const r of getBuiltInRivalries(dynasty)) {
+    if (r.hidden || !r.teamTids.includes(mine)) continue
+    for (const rivalTid of r.teamTids) {
+      if (rivalTid === mine) continue
+      const seen = byRival.get(rivalTid)
+      if (seen && seen.size <= r.teamTids.length) continue
+      byRival.set(rivalTid, { rivalTid, name: r.name, trophyName: r.trophyName || seen?.trophyName || null, size: r.teamTids.length })
+    }
+  }
+  return [...byRival.values()].map(({ size, ...rival }) => rival)
+}
+
+const pairKey = (a, b) => [Number(a), Number(b)].sort((x, y) => x - y).join('-')
+
+function resolveRivalryTidSets(dynasty) {
+  const builtIns = getBuiltInRivalries(dynasty)
+  const toSet = (r) => ({ id: r.id, tids: new Set(r.teamTids), name: r.name, imageUrl: r.image })
+  // A hidden built-in must stop matching games entirely — that's the whole
+  // point of hiding it (e.g. a dynasty where those schools aren't rivals).
+  const visible = builtIns.filter(r => !r.hidden && r.teamTids.length >= 2)
+  const hiddenPairs = new Set(builtIns.filter(r => r.hidden && r.teamTids.length === 2).map(r => pairKey(...r.teamTids)))
+
+  // The dynasty's own rivalries, stored in one of two shapes:
+  //   { id, name, teamTids: [...], imageUrl }        from Manage Rivalries; every
+  //                                                  team in it rivals the others
+  //   { id, name, tid, rivalTid, trophyImageUrl }    from a team's Rivalries tab
+  // Carries the name + image so getRivalryTrophyForTeams can badge the game
+  // without a re-lookup.
+  const own = []
+  for (const r of (dynasty?.rivalries || [])) {
+    if (!r || r.dismissed || r.active === false) continue
+    let teamTids = r.teamTids
+    if (!Array.isArray(teamTids)) {
+      if (r.rivalTid == null) continue
+      teamTids = [r.tid ?? dynasty.currentTid, r.rivalTid]
+      // The tab adds the built-in rivals to a team's list by itself; that copy
+      // must not bring back one the user hid.
+      if (!r.manuallyAdded && hiddenPairs.has(pairKey(...teamTids))) continue
+    }
+    const tids = new Set(teamTids.map(Number).filter(Number.isFinite))
+    if (tids.size >= 2) {
+      // `manuallyAdded` is only false on rivals the app added by itself.
+      own.push({ id: r.id ?? null, custom: r.manuallyAdded !== false, name: r.name || '', imageUrl: r.imageUrl || r.trophyImageUrl || null, tids })
+    }
+  }
+
+  // Trophies first (a win has to count for the Trophy Room), then the user's
+  // own name for a rivalry before the stock one. An own rivalry without a name
+  // comes last, so it can't hide the stock name.
+  const hasTrophy = (r) => !!TROPHY_BY_ID[r.id]
+  return [
+    ...visible.filter(hasTrophy).map(toSet),
+    ...own.filter(r => r.name),
+    ...visible.filter(r => !hasTrophy(r)).map(toSet),
+    ...own.filter(r => !r.name),
+  ]
 }
 
 // Resolve an award winner's pid for the player-page link. awardsByYear stores
@@ -309,12 +377,12 @@ export function getRivalryTrophyForTeams(dynasty, tidA, tidB) {
   if (!Number.isFinite(a) || !Number.isFinite(b)) return null
   for (const r of resolveRivalryTidSets(dynasty)) {
     if (!r.tids.has(a) || !r.tids.has(b)) continue
-    if (!r.custom && r.id && TROPHY_BY_ID[r.id]) {
+    const stock = !r.custom && r.id ? TROPHY_BY_ID[r.id] : null
+    if (stock) {
       // Return the OVERRIDDEN name/image when the user edited this built-in,
       // so the schedule badge and game title show their version rather than
       // the stock catalog entry. Falls through to the catalog object untouched
       // when nothing was overridden.
-      const stock = TROPHY_BY_ID[r.id]
       if (r.name && r.name !== (stock.gameName || stock.name)) {
         return { ...stock, name: r.name, gameName: r.name, image: r.imageUrl ?? stock.image }
       }
@@ -323,21 +391,29 @@ export function getRivalryTrophyForTeams(dynasty, tidA, tidB) {
       }
       return stock
     }
-    if (r.custom) {
-      // A user-defined rivalry carries its own name and (optional) trophy image
-      // URL. Return a synthetic trophy so the rivalries filter, game title, and
-      // schedule badge all recognize it. Callers that render a badge image must
-      // null-check `.image` (they fall back to a text "RIVALRY" chip when the
-      // user didn't provide an image URL).
-      const school = (tid) => {
-        const nm = dynasty?.teams?.[tid]?.name || TEAMS[tid]?.name || ''
-        return stripMascotFromName(nm) || nm || `Team ${tid}`
-      }
-      const label = r.name || `${school(a)}–${school(b)} Rivalry`
-      return { id: r.id ?? `custom-rivalry-${Math.min(a, b)}-${Math.max(a, b)}`, name: label, gameName: label, category: 'rivalry', image: r.imageUrl || null, custom: true }
+    // A rivalry without a trophy — built in or user-defined — carries its own
+    // name and (optional) image URL. Return a synthetic trophy so the rivalries
+    // filter, game title, and schedule badge all recognize it. Callers that
+    // render a badge image must null-check `.image` (they fall back to a text
+    // "RIVALRY" chip when there is no image).
+    const school = (tid) => {
+      const nm = dynasty?.teams?.[tid]?.name || TEAMS[tid]?.name || ''
+      return stripMascotFromName(nm) || nm || `Team ${tid}`
     }
+    const label = r.name || `${school(a)}–${school(b)} Rivalry`
+    return { id: r.id ?? `custom-rivalry-${Math.min(a, b)}-${Math.max(a, b)}`, name: label, gameName: label, category: 'rivalry', image: r.imageUrl || null, custom: !!r.custom }
   }
   return null
+}
+
+// What to call the game when these two teams meet, for a sentence in a recap
+// ("the Battle of the Bricks", "Deeper Than Hate"), or null when they aren't
+// rivals.
+export function getRivalryGameName(dynasty, tidA, tidB) {
+  const rivalry = getRivalryTrophyForTeams(dynasty, tidA, tidB)
+  if (!rivalry) return null
+  const name = rivalry.gameName || rivalry.name
+  return rivalry.custom || /^(the|deeper|clean|\d+ miles|bedlam)\b/i.test(name) ? name : `the ${name}`
 }
 
 // The user's own AI-generated custom rivalry trophy (name/image/description
@@ -350,7 +426,7 @@ export function getCustomRivalryTrophy(dynasty, myTid, otherTid) {
   const my = Number(myTid), other = Number(otherTid)
   if (!Number.isFinite(my) || !Number.isFinite(other)) return null
   const rivalries = dynasty?.rivalries || []
-  return rivalries.find(r => Number(r.rivalTid) === other && r.trophyImageUrl) || null
+  return rivalries.find(r => !r.dismissed && Number(r.rivalTid) === other && r.trophyImageUrl) || null
 }
 
 // Distinct, sorted years a trophy was earned.
