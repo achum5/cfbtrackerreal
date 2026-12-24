@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import { useParams, Link } from 'react-router-dom'
-import { useDynasty, propagateCFPWinner, GAME_TYPES, isPlayerOnRoster, migrateRanksToRankByWeek, syncGameRanksFromRankByWeek, getCustomConferencesForYear, getPlayerClassForYear, getRecruitingCommitments, computeScheduleDiff, applyScheduleDiff, getScheduleForTeam } from '../../context/DynastyContext'
+import { useDynasty, propagateCFPWinner, GAME_TYPES, isPlayerOnRoster, migrateRanksToRankByWeek, syncGameRanksFromRankByWeek, getPlayerClassForYear, getRecruitingCommitments, computeScheduleDiff, applyScheduleDiff, getScheduleForTeam } from '../../context/DynastyContext'
 import { useAuth } from '../../context/AuthContext'
 import { useToast } from '../../components/ui/Toast'
 import { useConfirm } from '../../components/ui/ConfirmDialog'
