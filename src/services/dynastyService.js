@@ -37,6 +37,8 @@ import {
   PER_TEAM_YEAR_FIELDS,
   foldTeamsByYearFieldsFromFlat,
 } from './seasonSubcollection'
+import { foldRecruitingClassesIntoTeams } from '../utils/recruitingClassRosters'
+import { stampOwnSave } from '../utils/ownSaves'
 
 const DYNASTIES_COLLECTION = 'dynasties'
 const PLAYERS_SUBCOLLECTION = 'players'
@@ -80,12 +82,16 @@ const BATCH_SIZE = 450
 // write stream, and enough of them in flight at the same moment overflows
 // its queue — confirmed in production as "Write stream exhausted maximum
 // allowed queued writes" during a large sync, alongside read timeouts on
-// other subcollections competing for the same connection. Routing every
-// batch.commit() in this file through this limiter caps how many are
+// other subcollections competing for the same connection. Routing the batches
+// of every multi-batch job in this file through this limiter caps how many are
 // actually in flight AT ONCE, globally, regardless of how many independent
 // save functions are running concurrently — without changing what gets
-// written, its ordering guarantees within a single function, or slowing
-// down the common one-batch case at all.
+// written or its ordering guarantees within a single function.
+//
+// A save that is ONE batch never waits here. A commit only finishes when the
+// server answers, so without a connection three saves would fill the limiter
+// and later ones would exist in this page's memory alone. Handed to Firestore
+// they are on the device at once and sync after a restart too.
 const MAX_CONCURRENT_BATCH_COMMITS = 3
 let _activeBatchCommits = 0
 const _batchCommitQueue = []
@@ -97,7 +103,8 @@ function _drainBatchCommitQueue() {
   }
 }
 
-export function commitBatch(batch) {
+export function commitBatch(batch, { oneOfMany = false } = {}) {
+  if (!oneOfMany) return batch.commit()
   return new Promise((resolve, reject) => {
     const run = () => {
       _activeBatchCommits++
@@ -179,18 +186,18 @@ function chunkForFirestoreBatch(items, sizeOf, costOf = sizeOf) {
  * write; `extra(batch)` (e.g. the main-doc lastModified bump) rides on the LAST
  * piece so it still lands after every write it announces.
  */
-async function commitChunkAdaptive(chunk, addToBatch, extra = null) {
+async function commitChunkAdaptive(chunk, addToBatch, extra = null, oneOfMany = false) {
   const batch = writeBatch(db)
   for (const item of chunk) addToBatch(batch, item)
   if (extra) extra(batch)
   try {
-    await commitBatch(batch)
+    await commitBatch(batch, { oneOfMany })
   } catch (err) {
     if (!isTransactionTooBigError(err) || chunk.length < 2) throw err
     const mid = Math.ceil(chunk.length / 2)
     console.warn(`[commitChunkAdaptive] ${chunk.length}-write commit refused as too big — retrying as ${mid} + ${chunk.length - mid}`)
-    await commitChunkAdaptive(chunk.slice(0, mid), addToBatch, null)
-    await commitChunkAdaptive(chunk.slice(mid), addToBatch, extra)
+    await commitChunkAdaptive(chunk.slice(0, mid), addToBatch, null, true)
+    await commitChunkAdaptive(chunk.slice(mid), addToBatch, extra, true)
   }
 }
 
@@ -234,13 +241,13 @@ function sanitizeForFirestore(obj) {
 }
 
 // Get all dynasties for a specific user
-export async function getUserDynasties(userId) {
+export async function getUserDynasties(userId, { serverFirst = false } = {}) {
   try {
     const q = query(
       collection(db, DYNASTIES_COLLECTION),
       where('userId', '==', userId)
     )
-    const snapshot = await getDocs(q)
+    const snapshot = await (serverFirst ? getDocsFromServer(q) : getDocs(q))
     return snapshot.docs.map(doc => {
       const data = doc.data()
       // Remove any 'id' field from data to avoid conflicts with Firestore doc ID
@@ -1051,7 +1058,7 @@ export async function getSeasonGamesFromServer(dynastyId, year) {
  */
 function bumpDynastyLastModifiedInBatch(batch, dynastyId) {
   const mainDocRef = doc(db, DYNASTIES_COLLECTION, dynastyId)
-  batch.update(mainDocRef, { lastModified: Date.now() })
+  batch.update(mainDocRef, { lastModified: stampOwnSave() })
 }
 
 // Like the above, but also stamps socialUpdatedAt. Other devices watch this
@@ -1059,7 +1066,7 @@ function bumpDynastyLastModifiedInBatch(batch, dynastyId) {
 // re-fetch the social subcollections — there's no live listener on them.
 function bumpSocialUpdatedAtInBatch(batch, dynastyId) {
   const mainDocRef = doc(db, DYNASTIES_COLLECTION, dynastyId)
-  const now = Date.now()
+  const now = stampOwnSave()
   batch.update(mainDocRef, { lastModified: now, socialUpdatedAt: now })
 }
 
@@ -1137,13 +1144,17 @@ export async function savePlayersToSubcollection(dynastyId, players, options = {
 
     console.log(`[savePlayersToSubcollection] Saving ${playersToSave.length} players to dynasty ${dynastyId}${pidsToRemove.length ? ` (+${pidsToRemove.length} targeted removals)` : ''}`)
 
+    // Not awaited until the end: commits keep their order anyway, and without
+    // a connection the players below would never be handed to Firestore.
+    const removals = []
     if (pidsToRemove.length > 0) {
       for (let i = 0; i < pidsToRemove.length; i += BATCH_SIZE) {
         const batch = writeBatch(db)
         pidsToRemove.slice(i, i + BATCH_SIZE).forEach(id => {
           batch.delete(doc(db, DYNASTIES_COLLECTION, dynastyId, PLAYERS_SUBCOLLECTION, id))
         })
-        await commitBatch(batch)
+        removals.push(commitBatch(batch, { oneOfMany: pidsToRemove.length > BATCH_SIZE }))
+        removals.at(-1).catch(() => {})
       }
     }
 
@@ -1172,7 +1183,7 @@ export async function savePlayersToSubcollection(dynastyId, players, options = {
             orphanedIds.slice(i, i + BATCH_SIZE).forEach(id => {
               batch.delete(doc(db, DYNASTIES_COLLECTION, dynastyId, PLAYERS_SUBCOLLECTION, id))
             })
-            await commitBatch(batch)
+            await commitBatch(batch, { oneOfMany: orphanedIds.length > BATCH_SIZE })
           }
           await waitForPendingWrites(db)
         }
@@ -1184,7 +1195,7 @@ export async function savePlayersToSubcollection(dynastyId, players, options = {
           orphanedIds.slice(i, i + BATCH_SIZE).forEach(id => {
             batch.delete(doc(db, DYNASTIES_COLLECTION, dynastyId, PLAYERS_SUBCOLLECTION, id))
           })
-          await commitBatch(batch)
+          await commitBatch(batch, { oneOfMany: orphanedIds.length > BATCH_SIZE })
         }
         await waitForPendingWrites(db)
       }
@@ -1235,7 +1246,7 @@ export async function savePlayersToSubcollection(dynastyId, players, options = {
       const chunk = playerChunks[batchNum]
       await commitChunkAdaptive(chunk, (batch, p) => {
         batch.set(doc(db, DYNASTIES_COLLECTION, dynastyId, PLAYERS_SUBCOLLECTION, p.pid), p.data)
-      })
+      }, null, playerChunks.length > 1)
       playersSaved += chunk.length
       console.log(`[savePlayersToSubcollection] Batch ${batchNum + 1}/${playerChunks.length} committed locally (${chunk.length} players)`)
       // Report progress so the create UI can show a moving bar during a big seed.
@@ -1250,6 +1261,8 @@ export async function savePlayersToSubcollection(dynastyId, players, options = {
         await new Promise(resolve => setTimeout(resolve, delayMs))
       }
     }
+
+    await Promise.all(removals)
 
     console.log(`[savePlayersToSubcollection] All batches committed locally - waiting for server sync...`)
 
@@ -1342,67 +1355,58 @@ export function stableStringify(v) {
 /**
  * INCREMENTAL save for the Recruiting Database subcollection. Callers pass the
  * complete current list (import, batch edit, delete, JSON restore all rebuild
- * the whole array), but we only WRITE the docs that are new or actually changed
- * and only DELETE the ones removed — computed by diffing against the stored
- * copies. The previous version re-wrote every recruit on every save, which
+ * the whole array), but we only WRITE the docs that are new or actually changed.
+ * The previous version re-wrote every recruit on every save, which
  * doesn't scale: a heavy user building a 10k-recruit database would issue 10k
  * writes on every single add and blow past Firestore's queued-write ceiling
  * ("resource-exhausted: Write stream exhausted maximum allowed queued writes").
  * Now adding 19 recruits to 110 writes 19 docs, and editing one writes one.
  * Batched with the same inter-batch delay savePlayersToSubcollection uses, for
  * the rare case where the delta itself spans multiple Firestore batches.
+ *
+ * @param {Array} [options.before] - the list `players` was made from. What
+ *   differs between the two is what the user did, and only that is written:
+ *   a recruit a teammate added or edited meanwhile, or one that failed to load
+ *   here, is in neither list as a change and stays. Without it nothing is
+ *   deleted, and `players` is compared with what is stored.
  */
-export async function saveRecruitingDatabaseSubcollection(dynastyId, players) {
+export async function saveRecruitingDatabaseSubcollection(dynastyId, players, { before = null } = {}) {
   const toSave = (players || []).filter(p => p?.pid != null)
   try {
-    const ref = collection(db, DYNASTIES_COLLECTION, dynastyId, RECRUITING_DATABASE_SUBCOLLECTION)
-    const existingSnapshot = await getDocs(ref)
-    const existingById = new Map(existingSnapshot.docs.map(d => [d.id, d.data()]))
-    const nextIds = new Set(toSave.map(p => String(p.pid)))
-    let orphanedIds = [...existingById.keys()].filter(id => !nextIds.has(id))
-
-    // Mass-deletion guard — same rule savePlayersToSubcollection has had all
-    // along, which this save was missing. Every caller sends "the complete
-    // current list" from React state, and a FAILED board load is caught
-    // upstream and treated as an empty board. So one bad load (the recurring
-    // 15s fetch timeout, a rules hiccup, flaky mobile network) followed by
-    // ANY board edit made this orphan pass delete the entire national board
-    // except the handful of rows in memory — silently, and the deletion then
-    // looked like "recruits randomly disappearing" long after the actual
-    // failure. Skipping cleanup keeps stale rows around (harmless, cleaned
-    // next healthy save); deleting real rows is unrecoverable.
-    const existingCount = existingById.size
-    if (orphanedIds.length > 0 && existingCount > 50) {
-      const pct = (orphanedIds.length / existingCount) * 100
-      if (pct > 50) {
-        console.error(`[saveRecruitingDatabaseSubcollection] SAFETY CHECK BLOCKED: would delete ${orphanedIds.length} of ${existingCount} recruits (${pct.toFixed(1)}%) — the in-memory board is likely a failed/partial load, not a real mass removal. Saving ${toSave.length} recruits WITHOUT orphan cleanup.`)
-        orphanedIds = []
-      }
+    let beforeById
+    if (before) {
+      beforeById = new Map(before.filter(p => p?.pid != null).map(p => [String(p.pid), p]))
+    } else {
+      const stored = await getDocs(collection(db, DYNASTIES_COLLECTION, dynastyId, RECRUITING_DATABASE_SUBCOLLECTION))
+      beforeById = new Map(stored.docs.map(d => [d.id, d.data()]))
     }
+    const nextIds = new Set(toSave.map(p => String(p.pid)))
+    const removedIds = before ? [...beforeById.keys()].filter(id => !nextIds.has(id)) : []
 
-    // Only new or content-changed recruits. _firestoreId is a client-only field
-    // that never lands in Firestore, so strip it before both comparing and
-    // writing (otherwise every recruit would look "changed").
+    // _firestoreId is a client-only field that never lands in Firestore, so
+    // strip it before both comparing and writing (otherwise every recruit
+    // would look "changed").
+    const storable = ({ _firestoreId, ...raw }) => sanitizeForFirestore(raw)
     const changed = []
     for (const player of toSave) {
-      const { _firestoreId, ...raw } = player
-      const data = sanitizeForFirestore(raw)
-      const prev = existingById.get(String(player.pid))
-      if (!prev || stableStringify(data) !== stableStringify(prev)) {
+      const prev = beforeById.get(String(player.pid))
+      if (prev === player) continue
+      const data = storable(player)
+      if (!prev || stableStringify(data) !== stableStringify(storable(prev))) {
         changed.push({ pid: String(player.pid), data })
       }
     }
 
     // Truly nothing to do — don't touch Firestore at all (no write, no bump).
-    if (changed.length === 0 && orphanedIds.length === 0) return
+    if (changed.length === 0 && removedIds.length === 0) return
 
     // Delete removed recruits (batched).
-    for (let i = 0; i < orphanedIds.length; i += BATCH_SIZE) {
+    for (let i = 0; i < removedIds.length; i += BATCH_SIZE) {
       const batch = writeBatch(db)
-      orphanedIds.slice(i, i + BATCH_SIZE).forEach(id => {
+      removedIds.slice(i, i + BATCH_SIZE).forEach(id => {
         batch.delete(doc(db, DYNASTIES_COLLECTION, dynastyId, RECRUITING_DATABASE_SUBCOLLECTION, id))
       })
-      await commitBatch(batch)
+      await commitBatch(batch, { oneOfMany: removedIds.length > BATCH_SIZE })
     }
 
     // Write only the changed/new recruits (batched, small delay between batches
@@ -1426,14 +1430,15 @@ export async function saveRecruitingDatabaseSubcollection(dynastyId, players) {
         // Bump the main doc's lastModified in the SAME batch as the last chunk
         // so other devices' dynasty listener notices the change.
         isLast ? (batch) => bumpDynastyLastModifiedInBatch(batch, dynastyId) : null,
+        recruitChunks.length > 1,
       )
       if (!isLast) {
         await new Promise(resolve => setTimeout(resolve, recruitChunks.length > 3 ? 300 : 200))
       }
     }
-    // Only orphans were deleted (no doc writes) — still bump lastModified so the
+    // Only removals (no doc writes) — still bump lastModified so the
     // deletion propagates to other devices.
-    if (changed.length === 0 && orphanedIds.length > 0) {
+    if (changed.length === 0 && removedIds.length > 0) {
       const batch = writeBatch(db)
       bumpDynastyLastModifiedInBatch(batch, dynastyId)
       await commitBatch(batch)
@@ -1736,6 +1741,7 @@ export async function saveGamesToSubcollection(dynastyId, games, options = {}) {
     // Targeted removals (diff-based saves): delete exactly the ids the
     // caller knows were removed — no full-collection orphan scan.
     const idsToRemove = Array.isArray(removeIds) ? removeIds.map(String).filter(Boolean) : []
+    const removals = [] // awaited at the end, see savePlayersToSubcollection
     if (idsToRemove.length > 0) {
       console.log(`[saveGamesToSubcollection] Removing ${idsToRemove.length} games by id (targeted)`)
       for (let i = 0; i < idsToRemove.length; i += BATCH_SIZE) {
@@ -1743,7 +1749,8 @@ export async function saveGamesToSubcollection(dynastyId, games, options = {}) {
         idsToRemove.slice(i, i + BATCH_SIZE).forEach(id => {
           batch.delete(doc(db, DYNASTIES_COLLECTION, dynastyId, GAMES_SUBCOLLECTION, id))
         })
-        await commitBatch(batch)
+        removals.push(commitBatch(batch, { oneOfMany: idsToRemove.length > BATCH_SIZE }))
+        removals.at(-1).catch(() => {})
       }
     }
 
@@ -1784,14 +1791,17 @@ export async function saveGamesToSubcollection(dynastyId, games, options = {}) {
               batch.delete(gameRef)
             }
 
-            await commitBatch(batch)
+            await commitBatch(batch, { oneOfMany: orphanedIds.length > BATCH_SIZE })
           }
         }
       }
     }
 
     // Save games (skip if empty)
-    if (gamesToSave.length === 0) return
+    if (gamesToSave.length === 0) {
+      await Promise.all(removals)
+      return
+    }
 
     // Surface duplicate ids — see the matching check in
     // savePlayersToSubcollection (same silent last-wins collapse).
@@ -1825,7 +1835,7 @@ export async function saveGamesToSubcollection(dynastyId, games, options = {}) {
       const chunk = gameChunks[batchNum]
       await commitChunkAdaptive(chunk, (batch, g) => {
         batch.set(doc(db, DYNASTIES_COLLECTION, dynastyId, GAMES_SUBCOLLECTION, g.id), g.data)
-      })
+      }, null, gameChunks.length > 1)
 
       // Add delay between batches to prevent "Write stream exhausted" error
       // — same protection savePlayersToSubcollection already has, and the
@@ -1838,6 +1848,7 @@ export async function saveGamesToSubcollection(dynastyId, games, options = {}) {
         await new Promise(resolve => setTimeout(resolve, delayMs))
       }
     }
+    await Promise.all(removals)
   } catch (error) {
     console.error('Error saving games to subcollection:', error)
     throw error
@@ -1879,37 +1890,35 @@ export async function deleteGameFromSubcollection(dynastyId, gameId) {
  * only the load path that hydrates `dynasty.teamFuture` needs to call this.
  */
 export async function getTeamFutureSubcollection(dynastyId, options = {}) {
-  const { onFresh = null } = options
+  const { onFresh = null, serverFirst = false } = options
   const ref = collection(db, DYNASTIES_COLLECTION, dynastyId, TEAM_FUTURE_SUBCOLLECTION)
+  // serverFirst — see comment in getPlayersSubcollection.
+  if (serverFirst) return buildTeamFutureMap((await getDocsFromServer(ref)).docs)
   try {
     const cached = await getDocsFromCache(ref)
     if (!cached.empty) {
-      const out = {}
-      for (const d of cached.docs) out[d.id] = d.data()
       // Background refresh so a plan edited on another device shows up
       // without waiting for this cache entry to get evicted.
       if (onFresh) {
         getDocsFromServer(ref).then(snap => {
-          const fresh = {}
-          for (const d of snap.docs) fresh[d.id] = d.data()
-          try { onFresh(fresh) } catch (e) { console.error('onFresh callback threw:', e) }
+          try { onFresh(buildTeamFutureMap(snap.docs)) } catch (e) { console.error('onFresh callback threw:', e) }
         }).catch(() => {})
       }
-      return out
+      return buildTeamFutureMap(cached.docs)
     }
   } catch (_) {
     // Cache unavailable — fall through to the network.
   }
   try {
     const snap = await getDocs(ref)
-    const out = {}
-    for (const d of snap.docs) out[d.id] = d.data()
-    return out
+    return buildTeamFutureMap(snap.docs)
   } catch (error) {
     console.error('Error fetching teamFuture subcollection:', error)
     return {}
   }
 }
+
+const buildTeamFutureMap = (docs) => Object.fromEntries(docs.map(d => [d.id, d.data()]))
 
 /**
  * Save the whole teamFuture object to its subcollection — one doc per tid,
@@ -1928,7 +1937,7 @@ export async function saveTeamFutureSubcollection(dynastyId, teamFuture) {
       batch.set(doc(db, DYNASTIES_COLLECTION, dynastyId, TEAM_FUTURE_SUBCOLLECTION, String(tid)), sanitizeForFirestore(data))
     }
     bumpDynastyLastModifiedInBatch(batch, dynastyId)
-    await commitBatch(batch)
+    await commitBatch(batch, { oneOfMany: entries.length > BATCH_SIZE })
   }
 }
 
@@ -1985,40 +1994,43 @@ const recruitingClassDocId = (tid, year) => `${tid}_${year}`
  * the load path that hydrates it needs to call this.
  */
 export async function getRecruitingClassesSubcollection(dynastyId, options = {}) {
-  const { onFresh = null } = options
+  const { onFresh = null, serverFirst = false } = options
   const ref = collection(db, DYNASTIES_COLLECTION, dynastyId, RECRUITING_CLASSES_SUBCOLLECTION)
-  const shapeDocs = (docs) => {
-    const out = {}
-    for (const d of docs) {
-      const sep = d.id.lastIndexOf('_')
-      if (sep === -1) continue
-      const tidKey = d.id.slice(0, sep)
-      const yearKey = d.id.slice(sep + 1)
-      if (!out[tidKey]) out[tidKey] = {}
-      out[tidKey][yearKey] = d.data()?.roster || []
-    }
-    return out
-  }
+  // serverFirst — see comment in getPlayersSubcollection.
+  if (serverFirst) return buildRecruitingClassesMap((await getDocsFromServer(ref)).docs)
   try {
     const cached = await getDocsFromCache(ref)
     if (!cached.empty) {
       if (onFresh) {
         getDocsFromServer(ref).then(snap => {
-          try { onFresh(shapeDocs(snap.docs)) } catch (e) { console.error('onFresh callback threw:', e) }
+          try { onFresh(buildRecruitingClassesMap(snap.docs)) } catch (e) { console.error('onFresh callback threw:', e) }
         }).catch(() => {})
       }
-      return shapeDocs(cached.docs)
+      return buildRecruitingClassesMap(cached.docs)
     }
   } catch (_) {
     // Cache unavailable — fall through to the network.
   }
   try {
     const snap = await getDocs(ref)
-    return shapeDocs(snap.docs)
+    return buildRecruitingClassesMap(snap.docs)
   } catch (error) {
     console.error('Error fetching recruitingClasses subcollection:', error)
     return {}
   }
+}
+
+function buildRecruitingClassesMap(docs) {
+  const out = {}
+  for (const d of docs) {
+    const sep = d.id.lastIndexOf('_')
+    if (sep === -1) continue
+    const tidKey = d.id.slice(0, sep)
+    const yearKey = d.id.slice(sep + 1)
+    if (!out[tidKey]) out[tidKey] = {}
+    out[tidKey][yearKey] = d.data()?.roster || []
+  }
+  return out
 }
 
 /**
@@ -2051,6 +2063,7 @@ export async function saveRecruitingClassesSubcollection(dynastyId, recruitingCl
       chunks[batchNum],
       (batch, p) => batch.set(doc(db, DYNASTIES_COLLECTION, dynastyId, RECRUITING_CLASSES_SUBCOLLECTION, p.id), p.data),
       (batch) => bumpDynastyLastModifiedInBatch(batch, dynastyId),
+      chunks.length > 1,
     )
     if (batchNum + 1 < chunks.length) {
       const delayMs = chunks.length > 3 ? 300 : 200
@@ -2626,7 +2639,7 @@ export async function getPublicDynastyWithSubcollections(shareCode) {
     // recap subcollections to dodge Firestore's 1 MB cap). Public
     // share viewers were stuck on the pre-migration shape and
     // silently lost everything that had been migrated.
-    const [players, games, weekRecaps, seasonalRehydrated, socialFeedData, socialCharData, recruitingDatabase] = await Promise.all([
+    const [players, games, weekRecaps, seasonalRehydrated, socialFeedData, socialCharData, recruitingDatabase, teamFuture, recruitingClasses] = await Promise.all([
       getPlayersSubcollection(mainDoc.id),
       getGamesSubcollection(mainDoc.id),
       getWeekRecapsSubcollection(mainDoc.id),
@@ -2634,9 +2647,11 @@ export async function getPublicDynastyWithSubcollections(shareCode) {
       getSocialFeedSubcollection(mainDoc.id),
       getSocialCharactersSubcollection(mainDoc.id),
       getRecruitingDatabaseSubcollection(mainDoc.id),
+      getTeamFutureSubcollection(mainDoc.id),
+      getRecruitingClassesSubcollection(mainDoc.id),
     ])
 
-    return assemblePublicDynasty(mainDoc, { players, games, weekRecaps, seasonalRehydrated, socialFeedData, socialCharData, recruitingDatabase })
+    return assemblePublicDynasty(mainDoc, { players, games, weekRecaps, seasonalRehydrated, socialFeedData, socialCharData, recruitingDatabase, teamFuture, recruitingClasses })
   } catch (error) {
     console.error('Error fetching public dynasty with subcollections:', error)
     throw error
@@ -2649,7 +2664,7 @@ export async function getPublicDynastyWithSubcollections(shareCode) {
  * path above and the edge-cached /api/view-dynasty path below — one merge
  * implementation, two transports.
  */
-function assemblePublicDynasty(mainDoc, { players, games, weekRecaps, seasonalRehydrated, socialFeedData, socialCharData, recruitingDatabase }) {
+function assemblePublicDynasty(mainDoc, { players, games, weekRecaps, seasonalRehydrated, socialFeedData, socialCharData, recruitingDatabase, teamFuture, recruitingClasses }) {
   {
     // Merge weekRecaps: legacy main-doc `weekRecapsByYear` UNION
     // subcollection, with subcollection winning per-(year, week) on
@@ -2725,6 +2740,8 @@ function assemblePublicDynasty(mainDoc, { players, games, weekRecaps, seasonalRe
       socialFeedByYear: socialFeedData || {},
       socialCharacters: socialCharData || {},
       recruitingDatabasePlayers: recruitingDbOut,
+      teamFuture: Object.keys(teamFuture).length > 0 ? teamFuture : (mainDoc.teamFuture || {}),
+      teams: foldRecruitingClassesIntoTeams(mainDoc.teams, recruitingClasses),
     })
   }
 }
@@ -2771,6 +2788,8 @@ export async function getPublicDynastyCached(shareCode) {
       socialFeedData: buildSocialFeedMap(asDocs(raw.socialFeed)),
       socialCharData: mergeSocialCharacterDocs(asDocs(raw.socialCharacters)),
       recruitingDatabase: (raw.recruitingDatabase || []).map(r => ({ ...r.data, _firestoreId: r.id })),
+      teamFuture: buildTeamFutureMap(asDocs(raw.teamFuture)),
+      recruitingClasses: buildRecruitingClassesMap(asDocs(raw.recruitingClasses)),
     })
   } catch (error) {
     console.warn('[view] cached api path failed, falling back to direct Firestore reads:', error?.message || error)
@@ -2809,7 +2828,7 @@ async function deleteSubcollection(dynastyId, subcollectionName) {
       for (const docSnap of snapshot.docs.slice(i, i + BATCH_SIZE)) {
         batch.delete(docSnap.ref)
       }
-      batches.push(commitBatch(batch))
+      batches.push(commitBatch(batch, { oneOfMany: true }))
     }
     await Promise.all(batches)
   } catch (error) {

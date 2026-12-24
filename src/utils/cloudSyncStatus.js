@@ -66,6 +66,9 @@ export function getSyncStatus() {
   return snapshot()
 }
 
+/** Whether a cloud write of this page is still waiting for the server. */
+export const hasWritesInFlight = () => inflight.size > 0
+
 // BOTH code and message. This used to be `err.code || err.message`, which
 // returned 'invalid-argument' and discarded the message — but the message is
 // the only part that says WHICH limit was hit ('too many index entries for

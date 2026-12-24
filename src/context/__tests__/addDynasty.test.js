@@ -19,7 +19,7 @@ const league = () => local('old', {
 })
 const names = () => device.dynasties.map(d => d.id)
 
-beforeEach(() => { session.user = { uid: ME }; session.isPremium = false; cloud.docs = {} })
+beforeEach(() => { session.user = { uid: ME }; session.isPremium = false; cloud.docs = {}; device.unreadable = false })
 
 describe('adding a dynasty to this device', () => {
   const create = (app) => app.value().createDynasty({ teamName: 'Michigan Wolverines', startYear: 2026, gameEdition: 'cfb26' })
@@ -34,10 +34,10 @@ describe('adding a dynasty to this device', () => {
 
   it('saves nothing when the stored dynasties could not be read', async () => {
     const app = open(DynastyProvider, local('1'))
-    device.dynasties = []
-    await expect(create(app)).rejects.toThrow('Could not read')
-    await expect(app.value().importDynastyData(league())).rejects.toThrow('Could not read')
-    expect(device.dynasties).toEqual([])
+    device.unreadable = true
+    await expect(create(app)).rejects.toThrow('could not be read')
+    await expect(app.value().importDynastyData(league())).rejects.toThrow('could not be read')
+    expect(names()).toEqual(['1'])
   })
 })
 

@@ -1198,6 +1198,7 @@ export default function Home() {
                     <div className="flex-1 min-w-0 text-sm text-txt-secondary">
                       {duplicateDetails(primary)}
                       {primary.lastModified && <span className="text-txt-tertiary ml-2 text-xs">{getRelativeTime(primary.lastModified)}</span>}
+                      <span className="text-txt-tertiary ml-2 text-xs">{primary.storageType === 'cloud' ? 'Cloud' : 'Local'}</span>
                     </div>
                     <span className="text-xs font-medium px-2 py-0.5 rounded" style={{ backgroundColor: 'var(--surface-4)', color: 'var(--text-secondary)' }}>Kept</span>
                   </div>
@@ -1219,6 +1220,7 @@ export default function Home() {
                         <div className="flex-1 min-w-0 text-sm text-txt-primary">
                           {duplicateDetails(d)}
                           {d.lastModified && <span className="text-txt-tertiary ml-2 text-xs">{getRelativeTime(d.lastModified)}</span>}
+                          <span className="text-txt-tertiary ml-2 text-xs">{d.storageType === 'cloud' ? 'Cloud' : 'Local'}</span>
                         </div>
                         {checked && <span className="text-xs font-medium flex-shrink-0" style={{ color: 'var(--accent-error)' }}>Delete</span>}
                       </label>

@@ -40,6 +40,7 @@ import {
 import { doc, getDocFromServer, collection, getDocsFromServer } from 'firebase/firestore'
 import { db } from '../../config/firebase'
 import { saveWeeklyGamesChanges } from '../../services/dynastyService'
+import { isStoredInCloud } from '../../utils/dynastyStorage'
 
 // Firestore's per-document cap, and the size the storage report starts
 // warning at (90%).
@@ -1349,9 +1350,7 @@ export default function DangerZone() {
       // save committed to Firestore but a background stale-read reverted the
       // React state, so one of the two copies isn't visible locally.
       let games = currentDynasty.games || []
-      const looksLikeCloud = typeof currentDynasty?.id === 'string' &&
-        currentDynasty.id.length >= 20 && !/^\d+$/.test(currentDynasty.id)
-      if (looksLikeCloud) {
+      if (isStoredInCloud(currentDynasty)) {
         try {
           const gamesRef = collection(db, 'dynasties', currentDynasty.id, 'games')
           const snap = await getDocsFromServer(gamesRef)
@@ -1380,7 +1379,7 @@ export default function DangerZone() {
       // path uses saveGamesToSubcollection with deleteOrphans=true, which has a 30%
       // safety block that fires on large dynasties and silently skips the deletion.
       // Targeted delete bypasses that check because we're only removing known bad docs.
-      if (looksLikeCloud) {
+      if (isStoredInCloud(currentDynasty)) {
         await saveWeeklyGamesChanges(currentDynasty.id, [], duplicates.map(g => g.id))
         // Sync React state to match what we just deleted from Firestore.
         await updateDynasty(currentDynasty.id, cleaned, { skipGamesSubcollection: true })

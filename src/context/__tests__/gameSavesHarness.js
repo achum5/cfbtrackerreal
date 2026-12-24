@@ -5,6 +5,8 @@
 // In the test file (vi.mock is hoisted, so it can't live here):
 //   vi.mock('react', async (o) => (await import('./gameSavesHarness')).reactMock(o))
 //   ... see gameSaves.test.js
+import { deviceStoreMock } from './deviceStoreMock'
+
 const runtime = { on: false, slots: [], i: 0 }
 const slot = (make) => (runtime.slots[runtime.i++] ??= make())
 
@@ -38,10 +40,7 @@ export const device = { dynasties: [] }
 export const cloud = { games: new Map(), seasonal: [] }
 
 export const storageMock = () => ({
-  indexedDBStorage: {
-    getDynasties: async () => copy(device.dynasties),
-    saveDynasties: async (list) => { device.dynasties = copy(list) },
-  },
+  indexedDBStorage: deviceStoreMock(device),
   storageService: { initialize() {} },
 })
 

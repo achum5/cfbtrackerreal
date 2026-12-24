@@ -21,6 +21,7 @@ import { firebaseStorage } from './firebaseStorage';
 import {
   createDynasty as createDynastyInFirestore,
   updateDynasty as updateDynastyInFirestore,
+  getUserDynasties,
   getPlayersSubcollection,
   getGamesSubcollection,
   savePlayersToSubcollection,
@@ -30,6 +31,10 @@ import {
   saveSocialCharacterShards,
   getRecruitingDatabaseSubcollection,
   saveRecruitingDatabaseSubcollection,
+  getTeamFutureSubcollection,
+  saveTeamFutureSubcollection,
+  getRecruitingClassesSubcollection,
+  saveRecruitingClassesSubcollection,
   getWeekRecapsSubcollection,
   getSocialFeedSubcollection,
   getSocialCharactersSubcollection,
@@ -41,6 +46,8 @@ import {
   writeSeasonalUpdate,
   getSeasonsSubcollection
 } from '../seasonSubcollection';
+import { addFromCloud, hasDeviceCopy } from '../../utils/dynastyStorage';
+import { foldRecruitingClassesIntoTeams, stripRecruitingClassRosterFromTeams } from '../../utils/recruitingClassRosters';
 
 // Storage type constants (per dynasty)
 export const STORAGE_TYPE = {
@@ -359,6 +366,7 @@ export const storageService = {
       //   weekRecapsByYear         -> weekRecaps subcollection
       //   socialFeedByYear         -> socialFeed subcollection
       //   socialCharacters         -> socialCharacters (sharded) subcollection
+      //   teamFuture, class rosters in teams -> their own subcollections
       const {
         players,
         games,
@@ -369,6 +377,10 @@ export const storageService = {
         // Recruiting Database recruit list -> its own subcollection too, same
         // 1MB-main-doc reasoning as players/games/weekRecaps.
         recruitingDatabasePlayers,
+        teamFuture,
+        // Only mean something on this device.
+        copiedFromCloudId: _copiedFromCloudId,
+        copiedFromCloudAt: _copiedFromCloudAt,
         ...rest
       } = dynasty;
 
@@ -382,6 +394,8 @@ export const storageService = {
           mainDynastyData[key] = value;
         }
       }
+      const { strippedTeams, extracted: recruitingClasses } = stripRecruitingClassRosterFromTeams(dynasty.teams);
+      if (strippedTeams) mainDynastyData.teams = strippedTeams;
 
       // Create the main dynasty document WITHOUT any of the heavy fields.
       // The main doc still carries `teams` (with per-team-year schedules,
@@ -526,6 +540,20 @@ export const storageService = {
         }
       }
 
+      try {
+        await saveTeamFutureSubcollection(cloudDynastyId, teamFuture);
+      } catch (tfErr) {
+        console.error('[Storage] Failed to save depth charts:', tfErr);
+        failedParts.push('depth charts');
+      }
+
+      try {
+        await saveRecruitingClassesSubcollection(cloudDynastyId, recruitingClasses);
+      } catch (rcErr) {
+        console.error('[Storage] Failed to save signing classes:', rcErr);
+        failedParts.push('signing classes');
+      }
+
       if (failedParts.length > 0) {
         // Keep the local copy intact so the user hasn't lost anything; the
         // cloud doc exists but is incomplete and will be reconciled on a
@@ -628,6 +656,8 @@ export const storageService = {
           socialFeedByYear,
           socialCharacters,
           recruitingDatabasePlayers,
+          teamFuture,
+          teams: dynasty.teams,
           ...seasonalUpdates,
         },
       };
@@ -694,6 +724,7 @@ export const storageService = {
       socialFeedByYear,
       socialCharacters,
       recruitingDatabasePlayers,
+      teamFuture,
       ...rest
     } = source;
 
@@ -703,6 +734,8 @@ export const storageService = {
       if (isSeasonalField(key)) seasonalUpdates[key] = value;
       else mainDynastyData[key] = value;
     }
+    const { strippedTeams, extracted: recruitingClasses } = stripRecruitingClassRosterFromTeams(source.teams);
+    if (strippedTeams) mainDynastyData.teams = strippedTeams;
 
     // 1) Main-doc fields (teams -> schedules, dynastyPoints -> NIL, settings).
     //    Force cloud identity; never clobber storageType/userId with local's.
@@ -816,6 +849,16 @@ export const storageService = {
       }
     }
 
+    // 9) Depth charts and signing classes.
+    try {
+      await saveTeamFutureSubcollection(cloudDynastyId, teamFuture);
+      await saveRecruitingClassesSubcollection(cloudDynastyId, recruitingClasses);
+      written.push('depth charts & signing classes');
+    } catch (e) {
+      console.error('[Storage] Re-sync depth charts / signing classes failed:', e);
+      failed.push('depth charts & signing classes');
+    }
+
     log(`Re-sync complete. Wrote: [${written.join(', ')}]. Failed: [${failed.join(', ')}].`);
     return {
       success: failed.length === 0,
@@ -839,9 +882,10 @@ export const storageService = {
    * @param {string} dynastyId
    * @param {Object} options
    * @param {boolean} [options.deleteFromCloud=true] — when false, the
-   *   cloud copy is left in place as a backup. Cancel-time auto-export
-   *   uses this so a user who lapses but later re-subscribes (or who
-   *   simply needs to recover) hasn't lost their cloud data.
+   *   cloud copy is left in place as a backup, and the local one gets its
+   *   own id. Cancel-time auto-export uses this so a user who lapses but
+   *   later re-subscribes (or who simply needs to recover) hasn't lost
+   *   their cloud data.
    * @returns {Promise<{success: boolean, dynasty?: Object, players?: number, games?: number}>}
    */
   async migrateDynastyToLocal(dynastyId, options = {}) {
@@ -875,6 +919,8 @@ export const storageService = {
       let weekRecapsByYear = {};
       let socialFeedByYear = {};
       let socialCharacters = {};
+      let teamFuture = {};
+      let recruitingClasses = {};
       try {
         // serverFirst on EVERY read: this is a destructive one-shot (when
         // deleteFromCloud, the cloud main doc is deleted after the pull), so
@@ -902,6 +948,8 @@ export const storageService = {
         weekRecapsByYear = (await getWeekRecapsSubcollection(dynastyId, { serverFirst: true })) || {};
         socialFeedByYear = (await getSocialFeedSubcollection(dynastyId, { serverFirst: true })) || {};
         socialCharacters = (await getSocialCharactersSubcollection(dynastyId, { serverFirst: true })) || {};
+        teamFuture = await getTeamFutureSubcollection(dynastyId, { serverFirst: true });
+        recruitingClasses = await getRecruitingClassesSubcollection(dynastyId, { serverFirst: true });
         log(`Pulled ${players.length} players + ${games.length} games + ${recruitingDatabasePlayers.length} Recruiting Database recruits + ${Object.keys(seasonalFields).length} seasonal fields from cloud subcollections (server-verified) for ${dynastyId}`);
       } catch (subErr) {
         console.error('[Storage] Failed to fetch subcollections during migrate-to-local:', subErr);
@@ -926,20 +974,14 @@ export const storageService = {
         weekRecapsByYear: { ...(dynasty.weekRecapsByYear || {}), ...weekRecapsByYear },
         socialFeedByYear: { ...(dynasty.socialFeedByYear || {}), ...socialFeedByYear },
         socialCharacters: { ...(dynasty.socialCharacters || {}), ...socialCharacters },
+        teamFuture: { ...(dynasty.teamFuture || {}), ...teamFuture },
+        teams: foldRecruitingClassesIntoTeams(dynasty.teams, recruitingClasses),
         storageType: STORAGE_TYPE.LOCAL,
         _subcollectionsMigrated: undefined, // local format doesn't use this flag
       };
-      // UPSERT, not blind create: the local copy keeps the cloud id, and
-      // createDynasty just pushes onto the list with no id dedupe. A retried
-      // downgrade auto-export (partial failure → pendingDowngrade re-runs the
-      // whole loop next session) or a repeat manual switch would otherwise
-      // create a SECOND local record with the same id — after which every
-      // id-keyed read/update/delete silently operates on whichever copy
-      // happens to be first, leaving the other as a stale ghost.
-      const existingLocal = await indexedDBStorage.getDynasty(dynastyId);
-      const localDynasty = existingLocal
-        ? await indexedDBStorage.updateDynasty(dynastyId, localPayload)
-        : await indexedDBStorage.createDynasty(localPayload);
+      await indexedDBStorage.changeDynasties(
+        list => addFromCloud(list, localPayload, { cloudStays: !deleteFromCloud })
+      );
 
       // Only delete cloud copy after local save succeeded AND caller
       // explicitly opted in. NOTE: deleteDynasty currently deletes only
@@ -951,7 +993,7 @@ export const storageService = {
       }
 
       log(`Migrated dynasty ${dynastyId} to local (players=${players.length}, games=${games.length}, deletedCloud=${deleteFromCloud})`);
-      return { success: true, dynasty: localDynasty, players: players.length, games: games.length };
+      return { success: true, dynasty: localPayload, players: players.length, games: games.length };
     } catch (error) {
       console.error('[Storage] Migration to local failed:', error);
       return { success: false, error: error.message };
@@ -1055,25 +1097,27 @@ export const storageService = {
    * @param {boolean} [options.deleteFromCloud=true] — pass false to
    *   preserve the cloud copies as a backup. The cancel flow uses
    *   false so a lapsed user doesn't lose Firestore data on the way
-   *   back to local.
+   *   back to local. Dynasties this device already has are skipped.
+   * @returns {Promise<{migratedCount: number, failedCount: number}>}
+   *   Throws when the list of cloud dynasties can't be read.
    */
   async migrateToLocal(options = {}) {
     const { deleteFromCloud = true } = options;
-    try {
-      const cloudDynasties = await firebaseStorage.getDynasties();
-      let migratedCount = 0;
+    // From the server: offline, the cache can answer with an empty list.
+    const cloudDynasties = (await getUserDynasties(this._userId, { serverFirst: true }))
+      .filter(d => !d._deleting);
+    const onDevice = await indexedDBStorage.readDynasties();
+    let migratedCount = 0;
+    let failedCount = 0;
 
-      for (const dynasty of cloudDynasties) {
-        const result = await this.migrateDynastyToLocal(dynasty.id, { deleteFromCloud });
-        if (result.success) {
-          migratedCount++;
-        }
-      }
-
-      return { success: true, migratedCount };
-    } catch (error) {
-      return { success: false, migratedCount: 0 };
+    for (const dynasty of cloudDynasties) {
+      if (!deleteFromCloud && hasDeviceCopy(onDevice, dynasty)) continue;
+      const result = await this.migrateDynastyToLocal(dynasty.id, { deleteFromCloud });
+      if (result.success) migratedCount++;
+      else failedCount++;
     }
+
+    return { migratedCount, failedCount };
   },
 
   // ============================================================================

@@ -160,6 +160,12 @@ import { shapeTargetForDatabase } from '../utils/recruitAttributes'
 import { settleOrProceed } from '../utils/firestoreWriteGuard'
 import { describeInvalidFirestoreValues, findInvalidFirestoreValues } from '../utils/firestorePayloadAudit'
 import { withTimeout } from '../utils/withTimeout'
+import { hasWritesInFlight } from '../utils/cloudSyncStatus'
+import { isOwnSave, stampOwnSave } from '../utils/ownSaves'
+import { mergeEdit } from '../utils/mergeEdit'
+import { foldRecruitingClassesIntoTeams, stripRecruitingClassRosterFromTeams } from '../utils/recruitingClassRosters'
+import { noteEditsSaved, useOtherTabSaves } from '../hooks/useOtherTabSaves'
+import { isStoredInCloud, lastChangedAt, mergeDynastyLists, separateFromCloud } from '../utils/dynastyStorage'
 import { normalizeEditionKey, DEFAULT_EDITION, isPcAutoDynasty, getEditionKey } from '../editions'
 import { getSyncStamp, setSyncStamp } from '../utils/subcollectionSyncStamp'
 import { SYNC_PHASES, getPhaseDurations, recordPhaseDuration } from '../utils/syncPhaseTiming'
@@ -221,68 +227,6 @@ const DynastyContext = createContext()
 // here converts the silent over-size "save then vanish + wedge every later
 // write" failure into a loud, actionable error. See the guard in updateDynasty.
 const MAIN_DOC_BYTE_LIMIT = 1_000_000
-
-/**
- * Strip teams[tid].byYear[year].recruitingClassRoster OUT of a teams object,
- * returning both the stripped copy and the extracted values as
- * { [tidKey]: { [yearKey]: roster } } — the shape
- * saveRecruitingClassesSubcollection expects. Same job as
- * stripTeamsByYearFlatFields (seasonSubcollection.js) but for this one field,
- * which deliberately ISN'T in that shared registry — see
- * getRecruitingClassesSubcollection's own header comment for why this field
- * needs its own (tid, year)-granular subcollection instead of the shared
- * per-YEAR seasons doc every other teams[].byYear[] field routes through.
- */
-function stripRecruitingClassRosterFromTeams(teams) {
-  const extracted = {}
-  if (!teams || typeof teams !== 'object') return { strippedTeams: teams, extracted }
-  let stripped = teams
-  let teamsTouched = false
-  for (const [tidKey, team] of Object.entries(teams)) {
-    const byYear = team?.byYear
-    if (!byYear || typeof byYear !== 'object') continue
-    let byYearTouched = false
-    let nextByYear = byYear
-    for (const [yearKey, yearData] of Object.entries(byYear)) {
-      if (!yearData || typeof yearData !== 'object' || !('recruitingClassRoster' in yearData)) continue
-      if (!extracted[tidKey]) extracted[tidKey] = {}
-      extracted[tidKey][yearKey] = yearData.recruitingClassRoster
-      if (!byYearTouched) { nextByYear = { ...byYear }; byYearTouched = true }
-      const { recruitingClassRoster, ...restYearData } = nextByYear[yearKey]
-      nextByYear[yearKey] = restYearData
-    }
-    if (byYearTouched) {
-      if (!teamsTouched) { stripped = { ...teams }; teamsTouched = true }
-      stripped[tidKey] = { ...team, byYear: nextByYear }
-    }
-  }
-  return { strippedTeams: stripped, extracted }
-}
-
-/**
- * Inverse of stripRecruitingClassRosterFromTeams: fold the recruitingClasses
- * subcollection's `{ [tidKey]: { [yearKey]: roster } }` shape (see
- * getRecruitingClassesSubcollection) back onto teams[tid].byYear[year].
- * recruitingClassRoster, so every existing reader (Recruiting.jsx,
- * TeamYear.jsx) keeps working unchanged — they only ever read that inline
- * path, never call this subcollection directly.
- */
-function foldRecruitingClassesIntoTeams(teams, recruitingClasses) {
-  if (!teams || typeof teams !== 'object' || !recruitingClasses) return teams
-  let next = teams
-  let touched = false
-  for (const [tidKey, byYearMap] of Object.entries(recruitingClasses)) {
-    if (!byYearMap || typeof byYearMap !== 'object' || !next[tidKey]) continue
-    for (const [yearKey, roster] of Object.entries(byYearMap)) {
-      if (!touched) { next = { ...teams }; touched = true }
-      const team = next[tidKey]
-      const byYear = team.byYear || {}
-      const yearData = byYear[yearKey] || {}
-      next[tidKey] = { ...team, byYear: { ...byYear, [yearKey]: { ...yearData, recruitingClassRoster: roster } } }
-    }
-  }
-  return next
-}
 
 // ============================================================================
 // GAME TYPE CONSTANTS - Unified game classification system
@@ -4002,49 +3946,40 @@ export function migrateToUnifiedGames(dynasty) {
 
   const existingGames = [...(dynasty.games || [])]
   const migratedGames = []
-  const processedKeys = new Set() // Track what we've processed to avoid duplicates
+  const gamesOfType = new Map() // `${year}-${type}` -> the games already there
 
-  // Helper to generate a unique key for dedup
-  const getGameKey = (year, team1, team2, type) => {
-    const teams = [team1, team2].sort().join('-')
-    return `${year}-${teams}-${type}`
+  const addGame = (game) => {
+    const key = `${Number(game.year)}-${game.gameType}`
+    if (!gamesOfType.has(key)) gamesOfType.set(key, [])
+    gamesOfType.get(key).push(game)
+    migratedGames.push(game)
   }
 
-  // Helper to check if game already exists
-  const gameExists = (year, team1, team2, type) => {
-    const key = getGameKey(year, team1, team2, type)
-    if (processedKeys.has(key)) return true
+  const teamTids = (game) => [
+    game.team1Tid ?? getTidFromAbbr(game.team1, dynasty.teams) ?? game.team1,
+    game.team2Tid ?? getTidFromAbbr(game.team2, dynasty.teams) ?? game.team2,
+  ].map(String).sort().join('-')
 
-    // Check in existing games array
-    const found = existingGames.find(g => {
-      const gType = detectGameType(g)
-      if (gType !== type) return false
-      if (Number(g.year) !== Number(year)) return false
-
-      const gTeam1 = g.team1 || g.userTeam
-      const gTeam2 = g.team2 || g.opponent
-      const matchedTeams = [gTeam1, gTeam2].sort().join('-')
-      return matchedTeams === [team1, team2].sort().join('-')
-    })
-
-    return !!found
+  // Newer games hold team ids and older results abbreviations, so compare the
+  // teams by id. A bowl and a conference title game are also the same game when
+  // they are for the same bowl or conference: there is one of each per season.
+  const gameExists = (year, game, type) => {
+    const there = gamesOfType.get(`${Number(year)}-${type}`) || []
+    const teams = teamTids(game)
+    return there.some(g => teamTids(g) === teams
+      || (type === GAME_TYPES.BOWL && g.bowlName === game.bowlName)
+      || (type === GAME_TYPES.CONFERENCE_CHAMPIONSHIP && !!game.conference && g.conference === game.conference))
   }
 
   // Process existing games - add gameType if missing
   existingGames.forEach(game => {
-    const gameType = detectGameType(game)
-    const team1 = game.team1 || game.userTeam
-    const team2 = game.team2 || game.opponent
-    const key = getGameKey(game.year, team1, team2, gameType)
-
-    migratedGames.push({
+    addGame({
       ...game,
-      gameType,
+      gameType: detectGameType(game),
       // Normalize team fields
-      team1: team1,
-      team2: team2
+      team1: game.team1 || game.userTeam,
+      team2: game.team2 || game.opponent
     })
-    processedKeys.add(key)
   })
 
   // Migrate CFP results
@@ -4056,12 +3991,9 @@ export function migrateToUnifiedGames(dynasty) {
     const firstRound = Array.isArray(yearData.firstRound) ? yearData.firstRound : []
     firstRound.forEach(game => {
       if (!game || !game.team1 || !game.team2) return
-      if (gameExists(year, game.team1, game.team2, GAME_TYPES.CFP_FIRST_ROUND)) return
+      if (gameExists(year, game, GAME_TYPES.CFP_FIRST_ROUND)) return
 
-      const key = getGameKey(year, game.team1, game.team2, GAME_TYPES.CFP_FIRST_ROUND)
-      processedKeys.add(key)
-
-      migratedGames.push({
+      addGame({
         id: game.id || `migrate-cfp-fr-${year}-${game.team1}-${game.team2}`,
         year: Number(year),
         gameType: GAME_TYPES.CFP_FIRST_ROUND,
@@ -4080,12 +4012,9 @@ export function migrateToUnifiedGames(dynasty) {
     const quarterfinals = Array.isArray(yearData.quarterfinals) ? yearData.quarterfinals : []
     quarterfinals.forEach(game => {
       if (!game || !game.team1 || !game.team2) return
-      if (gameExists(year, game.team1, game.team2, GAME_TYPES.CFP_QUARTERFINAL)) return
+      if (gameExists(year, game, GAME_TYPES.CFP_QUARTERFINAL)) return
 
-      const key = getGameKey(year, game.team1, game.team2, GAME_TYPES.CFP_QUARTERFINAL)
-      processedKeys.add(key)
-
-      migratedGames.push({
+      addGame({
         id: game.id || `migrate-cfp-qf-${year}-${game.team1}-${game.team2}`,
         year: Number(year),
         gameType: GAME_TYPES.CFP_QUARTERFINAL,
@@ -4105,12 +4034,9 @@ export function migrateToUnifiedGames(dynasty) {
     const semifinals = Array.isArray(yearData.semifinals) ? yearData.semifinals : []
     semifinals.forEach(game => {
       if (!game || !game.team1 || !game.team2) return
-      if (gameExists(year, game.team1, game.team2, GAME_TYPES.CFP_SEMIFINAL)) return
+      if (gameExists(year, game, GAME_TYPES.CFP_SEMIFINAL)) return
 
-      const key = getGameKey(year, game.team1, game.team2, GAME_TYPES.CFP_SEMIFINAL)
-      processedKeys.add(key)
-
-      migratedGames.push({
+      addGame({
         id: game.id || `migrate-cfp-sf-${year}-${game.team1}-${game.team2}`,
         year: Number(year),
         gameType: GAME_TYPES.CFP_SEMIFINAL,
@@ -4130,12 +4056,9 @@ export function migrateToUnifiedGames(dynasty) {
     const championship = Array.isArray(yearData.championship) ? yearData.championship : []
     championship.forEach(game => {
       if (!game || !game.team1 || !game.team2) return
-      if (gameExists(year, game.team1, game.team2, GAME_TYPES.CFP_CHAMPIONSHIP)) return
+      if (gameExists(year, game, GAME_TYPES.CFP_CHAMPIONSHIP)) return
 
-      const key = getGameKey(year, game.team1, game.team2, GAME_TYPES.CFP_CHAMPIONSHIP)
-      processedKeys.add(key)
-
-      migratedGames.push({
+      addGame({
         id: game.id || `migrate-cfp-nc-${year}-${game.team1}-${game.team2}`,
         year: Number(year),
         gameType: GAME_TYPES.CFP_CHAMPIONSHIP,
@@ -4162,12 +4085,9 @@ export function migrateToUnifiedGames(dynasty) {
       weekGames.forEach(game => {
         if (!game || !game.team1 || !game.team2) return
         if (!game.bowlName) return // Skip if no bowl name
-        if (gameExists(year, game.team1, game.team2, GAME_TYPES.BOWL)) return
+        if (gameExists(year, game, GAME_TYPES.BOWL)) return
 
-        const key = getGameKey(year, game.team1, game.team2, GAME_TYPES.BOWL)
-        processedKeys.add(key)
-
-        migratedGames.push({
+        addGame({
           id: game.id || `migrate-bowl-${year}-${game.bowlName.replace(/\s+/g, '-')}`,
           year: Number(year),
           gameType: GAME_TYPES.BOWL,
@@ -4192,12 +4112,9 @@ export function migrateToUnifiedGames(dynasty) {
     const games = Array.isArray(yearData) ? yearData : []
     games.forEach(game => {
       if (!game || !game.team1 || !game.team2) return
-      if (gameExists(year, game.team1, game.team2, GAME_TYPES.CONFERENCE_CHAMPIONSHIP)) return
+      if (gameExists(year, game, GAME_TYPES.CONFERENCE_CHAMPIONSHIP)) return
 
-      const key = getGameKey(year, game.team1, game.team2, GAME_TYPES.CONFERENCE_CHAMPIONSHIP)
-      processedKeys.add(key)
-
-      migratedGames.push({
+      addGame({
         id: game.id || `migrate-cc-${year}-${game.conference || 'unknown'}`,
         year: Number(year),
         gameType: GAME_TYPES.CONFERENCE_CHAMPIONSHIP,
@@ -8029,6 +7946,43 @@ export function DynastyProvider({ children }) {
   const phaseTransitionInProgressRef = useRef(false)
   // Timestamp of when skip was set - auto-clears after timeout to prevent stuck state
   const skipListenerTimestampRef = useRef(0)
+  // A snapshot skipped because this page was saving can carry somebody else's
+  // save too, and Firestore doesn't send it again. Keep the latest one when it
+  // does, and go through it once our own saves have reached the server.
+  const savesSeenRef = useRef({}) // listener -> Map of dynasty id -> lastModified in its last snapshot
+  const heldSnapshotsRef = useRef(new Map()) // listener -> goes through its latest skipped snapshot
+  const heldTimerRef = useRef(null)
+
+  // The first snapshot of a subscription always counts: nothing is shown yet.
+  const hasNews = (listener, docs) => {
+    const seen = savesSeenRef.current[listener]
+    savesSeenRef.current[listener] = new Map(docs.map(d => [d.id, d.lastModified]))
+    return !seen || docs.some(d => seen.get(d.id) !== d.lastModified && !isOwnSave(d))
+  }
+
+  const stopListener = (listener) => {
+    delete savesSeenRef.current[listener]
+    heldSnapshotsRef.current.delete(listener)
+  }
+
+  const goThroughHeldSnapshots = () => {
+    clearTimeout(heldTimerRef.current)
+    if (phaseTransitionInProgressRef.current || hasWritesInFlight() || Date.now() - skipListenerTimestampRef.current < 2000) {
+      heldTimerRef.current = setTimeout(goThroughHeldSnapshots, 1000)
+      return
+    }
+    skipListenerUpdatesCountRef.current = 0
+    const held = [...heldSnapshotsRef.current.values()]
+    heldSnapshotsRef.current.clear()
+    for (const goThrough of held) goThrough()
+  }
+
+  const holdSnapshot = (listener, isNews, goThrough) => {
+    if (!isNews && !heldSnapshotsRef.current.has(listener)) return
+    heldSnapshotsRef.current.set(listener, goThrough)
+    goThroughHeldSnapshots()
+  }
+
   // CRITICAL: Track when we last updated players locally to prevent listener from overwriting
   // This is separate from skip counter because player updates need longer protection
   const lastPlayersUpdateTimestampRef = useRef(0)
@@ -8153,6 +8107,7 @@ export function DynastyProvider({ children }) {
   // (see the versioned-migrations block at the end of applyMigrations).
   const schemaWriteScheduledRef = useRef(new Set())
   const loadedDynastyIdsRef = useRef(new Set())
+  const loadedForUidRef = useRef(undefined)
   // Once per session per dynasty, the games load bypasses the read-cost gate
   // and forces the background SERVER read even when the sync stamp matches
   // the rev. The gate's premise is "every change bumps the rev" — but a
@@ -8381,17 +8336,6 @@ export function DynastyProvider({ children }) {
       return Number.isFinite(t) ? t : 0
     }
     return Math.max(toMs(d?.updatedAt), toMs(d?.lastModified))
-  }
-
-  // The dynasties on this device, for a save that adds one. Always read fresh:
-  // another tab may have saved since this one loaded. A failed read comes back
-  // empty, and saving after that would wipe everything else on the device.
-  const readDeviceDynasties = async () => {
-    const stored = await withTimeout(indexedDBStorage.getDynasties(), 10000, 'Reading local dynasties') || []
-    if (stored.length === 0 && dynasties.some(d => d.storageType !== 'cloud')) {
-      throw new Error('Could not read the dynasties saved on this device. Reload the page and try again.')
-    }
-    return stored
   }
 
   // Helper to find dynasty by ID - checks state first (both local + cloud), then IndexedDB as fallback
@@ -8911,24 +8855,18 @@ export function DynastyProvider({ children }) {
       const [migratedDynasty] = applyMigrations([dynastyWithData], recruitingWeekShiftsHere)
       persistRecruitingWeekShifts(recruitingWeekShiftsHere)
 
-      // Write the loaded data back into whichever list owns it.
-      if (ownerDynasty) {
-        setDynasties(prev => prev.map(d =>
-          d.id === dynastyId ? migratedDynasty : d
-        ))
-      } else {
-        setSharedDynasties(prev => prev.map(d =>
-          d.id === dynastyId ? migratedDynasty : d
-        ))
+      // Put what was saved while this was loading on top of what was loaded.
+      const withSaves = (d) => {
+        if (d?.id !== dynastyId) return d
+        return d === dynasty ? migratedDynasty : { ...migratedDynasty, ...mergeEdit(migratedDynasty, dynasty, d) }
       }
 
+      // Write the loaded data back into whichever list owns it.
+      const setList = ownerDynasty ? setDynasties : setSharedDynasties
+      setList(prev => prev.map(withSaves))
+
       // If this is the current dynasty, update it too
-      setCurrentDynasty(prev => {
-        if (prev?.id === dynastyId) {
-          return migratedDynasty
-        }
-        return prev
-      })
+      setCurrentDynasty(withSaves)
 
       loadedDynastyIdsRef.current.add(dynastyId)
     } catch (err) {
@@ -8943,7 +8881,7 @@ export function DynastyProvider({ children }) {
   // every migration in here is safe to re-run every load EXCEPT ones whose
   // transform lacks a fixed point (see the recruitingWeekShifts comment
   // below). recruitingWeekShifts is an out-param: pass an array and this
-  // pushes { id, updates } for every dynasty that needs those updates
+  // pushes { id, dynasty, updates } for every dynasty that needs those updates
   // persisted so the migration truly runs once — callers are responsible
   // for actually firing updateDynasty with them.
   const applyMigrations = (dynastyList, recruitingWeekShifts = []) => {
@@ -9202,14 +9140,13 @@ export function DynastyProvider({ children }) {
       // A stored 7 is ambiguous (old-model Training, or current-model
       // Transfers), but only the latter can be reached by anyone active since
       // this migration shipped 2026-07-17 — and they are the ones actively
-      // wedged — so 7 is now left alone. `w >= 8` stays: the current model
-      // has no week 8, so a stored 8 is unambiguously old-model. That also
-      // makes the transform a fixed point (8→7, 7→7), so re-running it on an
-      // already-migrated value is a genuine no-op and the unpersisted flag
-      // stops mattering.
+      // wedged — so 7 is now left alone.
+      //
+      // The week 8 there is now (Transfers) came with _recruitingWeekExpandV1,
+      // which IS stored. An 8 without that flag is old-model.
       // PC dynasties use the save's own weeks, which do go to 8.
       if (!migrated._offseasonWeekCollapseV1) {
-        if (migrated.currentPhase === 'offseason' && typeof migrated.currentWeek === 'number' && !isPcAutoDynasty(migrated)) {
+        if (!migrated._recruitingWeekExpandV1 && migrated.currentPhase === 'offseason' && typeof migrated.currentWeek === 'number' && !isPcAutoDynasty(migrated)) {
           const w = migrated.currentWeek
           const newW = w >= 8 ? 7 : w
           if (newW !== w) migrated = { ...migrated, currentWeek: newW }
@@ -9281,6 +9218,7 @@ export function DynastyProvider({ children }) {
         if (migrated.id) {
           recruitingWeekShifts.push({
             id: migrated.id,
+            dynasty: migrated,
             updates: {
               _recruitingWeekExpandV1: true,
               ...(weekShifted ? { currentWeek: migrated.currentWeek } : {}),
@@ -9662,7 +9600,7 @@ export function DynastyProvider({ children }) {
           migrated = versioned
           if (migrated.id && !schemaWriteScheduledRef.current.has(migrated.id)) {
             schemaWriteScheduledRef.current.add(migrated.id)
-            recruitingWeekShifts.push({ id: migrated.id, updates })
+            recruitingWeekShifts.push({ id: migrated.id, dynasty: migrated, updates })
             console.warn(`[migrations] ${migrated.id}: applied ${applied.join(', ')} -> schemaVersion ${updates.schemaVersion}`)
           }
         }
@@ -9672,16 +9610,20 @@ export function DynastyProvider({ children }) {
     })
   }
 
-  // Persist the { id, updates } entries applyMigrations collected via its
+  // Persist the { id, dynasty, updates } entries applyMigrations collected via its
   // recruitingWeekShifts out-param. Fire-and-forget, matching the other
   // migration-persistence calls in this file (e.g. migrateTeamFutureToSubcollection
   // above) — the in-memory dynasty is already correct for this render either
   // way; this just makes sure the NEXT load doesn't re-evaluate the shift
   // against a value that's since moved on.
-  // Also carries src/migrations' { id, updates } entries (schemaVersion and
+  // Also carries src/migrations' entries (schemaVersion and
   // whatever the applied steps changed) — same fire-and-forget contract.
   const persistRecruitingWeekShifts = (shifts) => {
-    for (const { id, updates } of shifts) {
+    for (const { id, dynasty, updates } of shifts) {
+      // Device dynasties are stored whole, flags included, by the save effect.
+      if (dynasty.storageType === 'local') continue
+      // An owner without premium can't write to it, and didn't ask to.
+      if (dynasty.userId === user?.uid && !isPremium) continue
       updateDynasty(id, updates).catch(err => {
         console.warn(`[migration persist] failed for ${id}:`, err?.code || err?.message || err)
       })
@@ -9694,50 +9636,46 @@ export function DynastyProvider({ children }) {
     // Initialize storage service with user info
     storageService.initialize({ isPremium, uid: user?.uid })
 
-    // Track local dynasties separately (they don't have real-time updates)
-    let localDynastiesRef = []
-
     // Load local dynasties (IndexedDB). Normally instant, but on an iOS
     // home-screen (standalone) PWA the shared IndexedDB subsystem can hang the
     // localforage open with NO success/error event, so these awaits would never
     // settle — freezing the app forever on "Loading dynasties...". Race a
     // timeout so boot always proceeds; if the read ever lands, merge it in.
+    // Returns null when the list couldn't be read, which is not the same as [].
     const LOCAL_LOAD_TIMEOUT_MS = 4000
     const loadLocalDynasties = async () => {
       const read = (async () => {
         // First, migrate any existing localStorage data to IndexedDB, then load.
         await indexedDBStorage.migrateFromLocalStorage()
-        const saved = await indexedDBStorage.getDynasties()
-        return (saved || []).map(d => ({ ...d, storageType: 'local' }))
+        return indexedDBStorage.readDynasties()
       })().catch((error) => {
         console.error('Error loading local dynasties:', error)
-        return []
+        return null
       })
+      let timedOut = false
       const result = await Promise.race([
         read,
-        new Promise((resolve) => setTimeout(() => resolve(null), LOCAL_LOAD_TIMEOUT_MS)),
+        new Promise((resolve) => setTimeout(() => { timedOut = true; resolve(null) }, LOCAL_LOAD_TIMEOUT_MS)),
       ])
-      if (result == null) {
+      if (result == null && timedOut) {
         console.warn('[DynastyContext] Local IndexedDB did not respond in time — proceeding without local data (likely iOS standalone PWA). Cloud sync continues.')
-        // If the read eventually resolves with data, merge it — but only if
-        // nothing else (cloud) has populated the list in the meantime.
         read.then((late) => {
-          if (Array.isArray(late) && late.length > 0) {
-            localDynastiesRef = late
-            const recruitingWeekShiftsHere = []
-            const lateMigrated = applyMigrations(late, recruitingWeekShiftsHere)
-            setDynasties((prev) => (prev.length === 0 ? lateMigrated : prev))
-            persistRecruitingWeekShifts(recruitingWeekShiftsHere)
-          }
-        }).catch(() => {})
-        return []
+          if (!late?.length) return
+          const lateMigrated = applyMigrations(late)
+          setDynasties((prev) => {
+            const shown = prev.filter(d => d.storageType === 'local')
+            const missing = lateMigrated.filter(d => !shown.some(s => s.id === d.id))
+            return mergeDynastyLists([...missing, ...shown], prev.filter(d => d.storageType === 'cloud'), { isPremium })
+          })
+        })
       }
-      localDynastiesRef = result
       return result
     }
 
-    // Clear lazy loading cache when user changes (logout or login as different user)
-    loadedDynastyIdsRef.current.clear()
+    // Clear lazy loading cache when user changes (logout or login as different user).
+    // Not when only premium changes: the loaded dynasties stay on screen.
+    if (loadedForUidRef.current !== user?.uid) loadedDynastyIdsRef.current.clear()
+    loadedForUidRef.current = user?.uid
     migrationsAttemptedRef.current.recaps.clear()
     migrationsAttemptedRef.current.seasonal.clear()
     migrationsAttemptedRef.current.recruitingDatabase.clear()
@@ -9755,9 +9693,8 @@ export function DynastyProvider({ children }) {
       setCloudSyncing(false)
       const loadOnlyLocal = async () => {
         const localDynasties = await loadLocalDynasties()
-        if (localDynasties.length > 0) {
-          const recruitingWeekShiftsHere = []
-          let migratedDynasties = applyMigrations(localDynasties, recruitingWeekShiftsHere)
+        if (localDynasties?.length > 0) {
+          let migratedDynasties = applyMigrations(localDynasties)
           // Under dev-auth, claim any unowned local dynasty for the
           // mock user so per-user views (CoachCareer, recruiting
           // commitments, etc.) render with real data instead of an
@@ -9768,7 +9705,6 @@ export function DynastyProvider({ children }) {
             ))
           }
           setDynasties(migratedDynasties)
-          persistRecruitingWeekShifts(recruitingWeekShiftsHere)
         } else {
           setDynasties([])
         }
@@ -9812,17 +9748,14 @@ export function DynastyProvider({ children }) {
     // dynasties continue syncing in the background and merge in when
     // the snapshot lands.
     loadLocalDynasties().then(localDynasties => {
-      if (localDynasties.length > 0 && dynasties.length === 0) {
-        const recruitingWeekShiftsHere = []
-        const migratedLocal = applyMigrations(localDynasties, recruitingWeekShiftsHere)
-        setDynasties(migratedLocal)
-        persistRecruitingWeekShifts(recruitingWeekShiftsHere)
+      if (localDynasties?.length > 0 && dynasties.length === 0) {
+        setDynasties(applyMigrations(localDynasties))
       }
       setLoading(false)
     })
 
     // Subscribe to real-time updates for cloud dynasties (Firestore)
-    const unsubscribe = subscribeToDynasties(user.uid, async (firestoreDynasties, meta) => {
+    const onDynasties = async (firestoreDynasties, meta, { held = false } = {}) => {
       // A confirmed-from-server snapshot proves every dynasty it contains is
       // NOT sitting on a stale local cache right now — mark them regardless
       // of the skip/transition guards below (same reasoning as onFreshGames/
@@ -9834,8 +9767,12 @@ export function DynastyProvider({ children }) {
         for (const d of firestoreDynasties) markPcDynastyPartConfirmed(d.id, 'dynastyDoc')
       }
 
+      const isNews = hasNews('own', firestoreDynasties)
+      const hold = () => holdSnapshot('own', isNews, () => onDynasties(firestoreDynasties, meta, { held: true }))
+
       // Check if phase transition is in progress - ALWAYS skip during transitions
       if (phaseTransitionInProgressRef.current) {
+        hold()
         return
       }
 
@@ -9849,9 +9786,12 @@ export function DynastyProvider({ children }) {
           skipListenerUpdatesCountRef.current = 0
         } else {
           skipListenerUpdatesCountRef.current--
+          hold()
           return
         }
       }
+      heldSnapshotsRef.current.delete('own')
+      const lastOwnSave = skipListenerTimestampRef.current
 
       // Half-deleted dynasties: a teardown that died partway leaves the main
       // doc alive with some subcollections already gone. It's tombstoned with
@@ -10259,33 +10199,23 @@ export function DynastyProvider({ children }) {
         })
       )
 
-      // Reload local dynasties to get fresh data
-      const freshLocalDynasties = await loadLocalDynasties()
+      // Reload local dynasties to get fresh data. If they can't be read right
+      // now, keep the ones already on screen.
+      let freshLocalDynasties = await loadLocalDynasties()
+        || dynastiesStateRef.current.filter(d => d.storageType === 'local')
 
       // NOTE: Auto-migration for non-premium users is DISABLED.
       // Previously this would copy cloud dynasties to local and DELETE from Firestore,
       // which was too aggressive and caused data loss. Now we just show both.
       // Users can manually migrate through the Storage Switch Modal if needed.
-      const dynastiesToUse = cloudDynastiesWithSubcollections
-
-      // Combine local and cloud dynasties with deduplication
-      // dynastiesToUse is either: cloud dynasties (premium) or converted-to-local dynasties (non-premium)
-      //
-      // Id-collision rule: a local and a cloud copy share an id ONLY after a
-      // cloud→local export that kept the cloud copy (downgrade / beta-lapse
-      // auto-export, deleteFromCloud:false). For a PREMIUM user the cloud copy
-      // is the live one — cloud wins. For a NON-premium user the cloud copy is
-      // read-only; letting it shadow the freshly-exported LOCAL copy would
-      // defeat the entire point of the export (the user's editable copy
-      // becomes invisible). So on collision: premium → cloud wins, free →
-      // local wins.
-      const localIds = new Set(freshLocalDynasties.map(d => String(d.id)))
-      const cloudToUse = isPremium
-        ? dynastiesToUse
-        : dynastiesToUse.filter(d => !localIds.has(String(d.id)))
-      const usedIds = new Set(cloudToUse.map(d => d.id))
-      const uniqueLocalDynasties = freshLocalDynasties.filter(d => !usedIds.has(d.id))
-      const allDynasties = [...uniqueLocalDynasties, ...cloudToUse]
+      const separate = (list) => separateFromCloud(list, cloudDynastiesWithSubcollections, { isPremium })
+      if (separate(freshLocalDynasties) !== freshLocalDynasties) {
+        freshLocalDynasties = await indexedDBStorage.changeDynasties(separate).catch(err => {
+          console.error('Could not separate a device copy from its cloud dynasty:', err)
+          return freshLocalDynasties
+        })
+      }
+      const allDynasties = mergeDynastyLists(freshLocalDynasties, cloudDynastiesWithSubcollections, { isPremium })
 
       // Apply all migrations
       const recruitingWeekShiftsHere = []
@@ -10301,9 +10231,15 @@ export function DynastyProvider({ children }) {
       // protection — the very next snapshot could silently revert it. Now
       // applied uniformly to every dynasty in the incoming snapshot, not just
       // the one currently open.
+      //
+      // A held snapshot was read after our saves reached the server, so it has
+      // them. Protecting those fields would drop what the other person changed.
+      const reconcile = held && skipListenerTimestampRef.current === lastOwnSave
+        ? (fresh) => fresh
+        : reconcileWithRecentWrites
       setDynasties(prevDynasties => migratedDynasties.map(fresh => {
         const prev = prevDynasties.find(d => String(d.id) === String(fresh.id))
-        return prev ? reconcileWithRecentWrites(fresh, prev) : fresh
+        return prev ? reconcile(fresh, prev) : fresh
       }))
       setLoading(false)
       setCloudSyncing(false)
@@ -10320,10 +10256,13 @@ export function DynastyProvider({ children }) {
           // editors[]), it lives in sharedDynasties state instead.
           // Don't clobber currentDynasty in that case — only nuke it
           // if it's genuinely gone (deleted, or access revoked).
+          // A cloud dynasty that a device copy stands in for isn't listed
+          // either, but the one being looked at stays open.
           const isOwnedByUser = prevCurrent.userId === user?.uid
-          return isOwnedByUser ? null : prevCurrent
+          const stillInCloud = cloudDynastiesWithSubcollections.some(d => d.id === prevCurrent.id)
+          return isOwnedByUser && !stillInCloud ? null : prevCurrent
         }
-        return reconcileWithRecentWrites(updated, prevCurrent)
+        return reconcile(updated, prevCurrent)
       })
 
       // PERSIST MIGRATION FLAGS: Save migration flags back to Firestore so migrations don't run again
@@ -10445,9 +10384,10 @@ export function DynastyProvider({ children }) {
 
       // Run the persistence (don't await - let it run in background but serially)
       processMigrationPersistence()
-    })
+    }
+    const unsubscribe = subscribeToDynasties(user.uid, onDynasties)
 
-    return () => { clearTimeout(bootWatchdog); unsubscribe() }
+    return () => { clearTimeout(bootWatchdog); unsubscribe(); stopListener('own') }
     // Intentionally omitting currentDynasty?.id: the listener uses
     // currentDynastyIdRef internally, so navigating between dynasties
     // doesn't tear down and re-establish the Firestore subscription.
@@ -10471,83 +10411,87 @@ export function DynastyProvider({ children }) {
     setDynasties(prev => prev.map(d => d.userId ? d : { ...d, userId: user.uid }))
   }, [dynasties, user])
 
-  // Save local dynasties to IndexedDB whenever dynasties state changes
-  // Only saves dynasties with storageType !== 'cloud'
+  // Store what the start-up clean-ups changed in the device dynasties. Every
+  // other change is stored by the action that made it. This only updates
+  // dynasties that are on disk and not newer there: the list in this tab may be
+  // missing some, or be behind another tab.
+  const storedLocalRef = useRef(new WeakSet())
   useEffect(() => {
     // Don't save during initial load
     if (loading) return
 
-    // Filter to only local dynasties
-    const localDynasties = dynasties.filter(d => d.storageType !== 'cloud')
-
-    if (localDynasties.length > 0) {
-      // Save to IndexedDB (async, fire and forget)
-      indexedDBStorage.saveDynasties(localDynasties).catch(error => {
-        console.error('Error saving local dynasties to IndexedDB:', error)
-      })
-    }
-    // Note: We don't remove data when empty to avoid accidental data loss
+    const unstored = dynasties.filter(d => d.storageType !== 'cloud' && !storedLocalRef.current.has(d))
+    if (unstored.length === 0) return
+    for (const d of unstored) storedLocalRef.current.add(d)
+    indexedDBStorage.changeDynasties(stored => stored.map(d => {
+      const cleaned = unstored.find(u => String(u.id) === String(d.id))
+      return cleaned && lastChangedAt(cleaned) >= lastChangedAt(d) ? cleaned : d
+    })).catch(error => {
+      console.error('Error saving local dynasties to IndexedDB:', error)
+    })
   }, [dynasties, loading])
+
+  // Another tab saved: show its dynasties here too. One that didn't change keeps
+  // the object that is on screen.
+  useOtherTabSaves(async () => {
+    try {
+      const onDevice = (await indexedDBStorage.readOtherTabSaves()).map(d => {
+        const shown = dynastiesStateRef.current.find(s => s.id === d.id && s.storageType === 'local')
+        if (shown && lastChangedAt(shown) === lastChangedAt(d)) return shown
+        const [ready] = applyMigrations([d])
+        storedLocalRef.current.add(ready)
+        return ready
+      })
+      setDynasties(prev => mergeDynastyLists(onDevice, prev.filter(d => d.storageType === 'cloud'), { isPremium }))
+      setCurrentDynasty(prev => (prev?.storageType === 'local' ? onDevice.find(d => d.id === prev.id) || null : prev))
+    } catch (err) {
+      console.error("[DynastyContext] could not read another tab's save:", err)
+    }
+  })
+
+  // Copy the user's cloud dynasties to this device, for when premium ends.
+  // Returns whether they are all here now. The cloud ones stay as a soft
+  // backup: if part of this fails (network, permissions, bug) the source is
+  // still there, and the user can re-subscribe and get back to it.
+  const copyCloudDynastiesToDevice = async (whatEnded) => {
+    try {
+      const { migratedCount, failedCount } = await storageService.migrateToLocal({ deleteFromCloud: false })
+      const onDevice = applyMigrations(await indexedDBStorage.readDynasties())
+      setDynasties(prev => mergeDynastyLists(onDevice, prev.filter(d => d.storageType === 'cloud'), { isPremium: false }))
+      if (migratedCount > 0) {
+        toast.info(`${whatEnded} — ${migratedCount} cloud ${migratedCount === 1 ? 'dynasty' : 'dynasties'} copied to this device.`)
+      }
+      if (failedCount === 0) return true
+    } catch (err) {
+      console.error('[DynastyContext] copying cloud dynasties to this device failed:', err)
+    }
+    toast.error('Some cloud dynasties could not be copied to this device. They are still in the cloud. We will try again next time you open the app.')
+    return false
+  }
 
   // When the user's premium subscription ends (cancel, refund, dispute,
   // customer deletion), the webhook flips tier→free and sets
   // pendingDowngrade: true on the user doc. We pick that up here and
   // copy all of the user's cloud dynasties into local storage, so they
-  // don't lose access to their data. Cloud copies are removed after
-  // the local copy succeeds; Firestore rules still allow read of
+  // don't lose access to their data. Firestore rules still allow read of
   // owned dynasties even when not premium so this migration works.
   //
   // Guarded by a ref so concurrent re-renders don't try to migrate twice.
-  const migratingDowngradeRef = useRef(false)
+  const downgradedUidRef = useRef(null)
   useEffect(() => {
-    if (!user || !subscription?.pendingDowngrade) return
-    if (migratingDowngradeRef.current) return
-    migratingDowngradeRef.current = true
+    if (!user || isPremium || !subscription?.pendingDowngrade) return
+    if (downgradedUidRef.current === user.uid) return
+    downgradedUidRef.current = user.uid
 
-    let cancelled = false
     ;(async () => {
-      try {
-        // deleteFromCloud: false — keep cloud copies as a soft backup.
-        // If the migrate-to-local step fails partway (network, permissions,
-        // bug), we want the source data preserved in Firestore. User can
-        // re-subscribe and get back to the original cloud dynasties later,
-        // and we still have an escape hatch for recovery.
-        const result = await storageService.migrateToLocal({ deleteFromCloud: false })
-        if (cancelled) return
-
-        // Reload all dynasties so the UI reflects the migrated copies.
-        // Dedup: the export keeps the cloud copy (deleteFromCloud:false) and
-        // the local copy keeps the SAME id, so the raw concat holds both —
-        // rendering two cards per dynasty (one read-only). Apply the same
-        // local-wins-for-free-users rule the listener merge uses.
-        const all = await storageService.getDynasties()
-        const localIds = new Set(all.filter(d => d.storageType !== 'cloud').map(d => String(d.id)))
-        const deduped = all.filter(d => d.storageType !== 'cloud' || !localIds.has(String(d.id)))
-        if (!cancelled) setDynasties(deduped)
-
-        if (result?.migratedCount > 0) {
-          toast.info(
-            `Premium ended — ${result.migratedCount} cloud ${result.migratedCount === 1 ? 'dynasty' : 'dynasties'} copied to this device.`
-          )
-        }
-      } catch (err) {
-        console.error('[DynastyContext] auto-export on downgrade failed:', err)
-        // Don't clear the flag if migration failed — leave it so we
-        // retry on the next session.
-        migratingDowngradeRef.current = false
-        return
-      }
-
-      // Clear the flag only after migration succeeded.
+      if (!await copyCloudDynastiesToDevice('Premium ended')) return // flag stays set → retried next session
       try {
         await updateDoc(doc(db, 'users', user.uid), { pendingDowngrade: false })
       } catch (err) {
         console.error('Failed to clear pendingDowngrade flag:', err)
       }
     })()
-
-    return () => { cancelled = true }
-  }, [user, subscription?.pendingDowngrade, toast])
+  }, [user, isPremium, subscription?.pendingDowngrade])
 
   // Beta-grant lapse → same cloud→local rescue as a real cancellation.
   //
@@ -10563,7 +10507,7 @@ export function DynastyProvider({ children }) {
   // exactly right: each device needs its own local copy, and migrateToLocal
   // keeps the cloud copies (deleteFromCloud:false) so other devices — and a
   // future re-subscribe — still have the source data.
-  const migratingLapseRef = useRef(false)
+  const lapsedUidRef = useRef(null)
   useEffect(() => {
     if (!user || !subscription) return
     // Only beta/dev grants that have lapsed but were never downgraded.
@@ -10576,37 +10520,14 @@ export function DynastyProvider({ children }) {
 
     const guardKey = `betaLapseMigrated:${user.uid}:${endMs}`
     try { if (localStorage.getItem(guardKey) === '1') return } catch { /* ignore */ }
-    if (migratingLapseRef.current) return
-    migratingLapseRef.current = true
+    if (lapsedUidRef.current === user.uid) return
+    lapsedUidRef.current = user.uid
 
-    let cancelled = false
-    ;(async () => {
-      try {
-        // Match the cancellation path exactly: keep cloud copies as a soft
-        // backup so a re-subscribe (or another device) still has the source.
-        const result = await storageService.migrateToLocal({ deleteFromCloud: false })
-        if (cancelled) return
-        // Same local-wins dedup as the cancellation path above — the export
-        // leaves a cloud copy with the SAME id as the new local copy.
-        const all = await storageService.getDynasties()
-        const localIds = new Set(all.filter(d => d.storageType !== 'cloud').map(d => String(d.id)))
-        const deduped = all.filter(d => d.storageType !== 'cloud' || !localIds.has(String(d.id)))
-        if (!cancelled) setDynasties(deduped)
-        if (result?.migratedCount > 0) {
-          toast.info(
-            `Your free premium ended — ${result.migratedCount} cloud ${result.migratedCount === 1 ? 'dynasty' : 'dynasties'} copied to this device.`
-          )
-        }
-        try { localStorage.setItem(guardKey, '1') } catch { /* ignore */ }
-      } catch (err) {
-        console.error('[DynastyContext] beta-lapse auto-export failed:', err)
-        // Leave the guard unset so we retry next session.
-        migratingLapseRef.current = false
-      }
-    })()
-
-    return () => { cancelled = true }
-  }, [user, subscription, isPremium, toast])
+    copyCloudDynastiesToDevice('Your free premium ended').then(allCopied => {
+      if (!allCopied) return // guard stays unset → retried next session
+      try { localStorage.setItem(guardKey, '1') } catch { /* ignore */ }
+    })
+  }, [user, subscription, isPremium])
 
   // Defensive read-only guard for mutation functions. The Firestore
   // rules already reject writes from non-premium users on cloud
@@ -10645,6 +10566,19 @@ export function DynastyProvider({ children }) {
       console.warn(`[DynastyContext] blocked ${actionLabel} on ${dynastyId} (cloud + not premium)`)
     }
     return readOnly
+  }
+
+  const isDynastyLoaded = (dynasty) =>
+    dynasty?.storageType !== 'cloud' || loadedDynastyIdsRef.current.has(dynasty.id)
+
+  // Moving the calendar before the roster, games and season data are here would
+  // work with none of them. Returns true (and says so) when it should wait.
+  const blockIfLoading = (dynastyId) => {
+    const dynasty = [currentDynasty, ...dynasties].find(d => String(d?.id) === String(dynastyId))
+    if (isDynastyLoaded(dynasty)) return false
+    toast.info('This dynasty is still loading. Please try again in a moment.')
+    if (loadingDynastyId !== dynastyId) loadDynastyData(dynastyId) // it failed, or never started
+    return true
   }
 
   // Gate league-wide calendar actions (advance/revert week, advance season) to
@@ -11133,15 +11067,11 @@ export function DynastyProvider({ children }) {
         lastModified: Date.now()
       }
 
-      // Immediately save to IndexedDB before updating state
-      // IMPORTANT: Only save local dynasties to IndexedDB (filter out cloud ones)
-      const updatedLocalDynasties = [...await readDeviceDynasties(), newDynasty]
       if (seededPlayers.length > 0) await report(`Saving ${seededPlayers.length.toLocaleString()} players…`, 55)
-      await indexedDBStorage.saveDynasties(updatedLocalDynasties)
+      await withTimeout(indexedDBStorage.createDynasty(newDynasty), 20000, 'Saving to local storage')
       await report('Finalizing…', 98)
 
-      // Update state with all dynasties (local + cloud)
-      setDynasties(prev => [...prev, newDynasty])
+      setDynasties(prev => [...prev.filter(d => d.id !== newDynasty.id), newDynasty])
       setCurrentDynasty(newDynasty)
       return newDynasty
     }
@@ -11150,7 +11080,7 @@ export function DynastyProvider({ children }) {
     try {
       const newDynasty = await createDynastyInFirestore(user.uid, {
         ...newDynastyData,
-        lastModified: Date.now(),
+        lastModified: stampOwnSave(),
         // New dynasties start with subcollections enabled to avoid 1MB limit
         _subcollectionsMigrated: true
       })
@@ -11208,6 +11138,7 @@ export function DynastyProvider({ children }) {
         dynastyWithFlag,
       ])
       setCurrentDynasty(dynastyWithFlag)
+      loadedDynastyIdsRef.current.add(dynastyWithFlag.id) // everything there is, is here
       return dynastyWithFlag
     } catch (error) {
       console.error('Error creating dynasty:', error)
@@ -12138,6 +12069,10 @@ export function DynastyProvider({ children }) {
     }
   }
 
+  // The times this tab saved a device dynasty, and the last time another one did.
+  const ownSavesRef = useRef(new Set())
+  const otherTabSaveRef = useRef({})
+
   const updateDynasty = async (dynastyId, updates, options = {}) => {
     const { skipLastModified = false, forceOverwrite = false, skipGamesSubcollection = false, skipPlayersSubcollection = false, changedPlayerPids = null, changedGameIds = null, replaceTeams = false, replaceSeasonal = [], confirmedRemovals = null, jobChange = false } = options
 
@@ -12154,10 +12089,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Route based on dynasty's storageType, not global premium status
-    // SAFEGUARD: Firebase IDs are 20+ character alphanumeric strings (not timestamps)
-    // If the ID looks like a Firebase ID, we should route to cloud even if storageType is missing
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isLocalStorage = !looksLikeFirebaseId && (!dynasty || dynasty.storageType !== 'cloud' || !user)
+    const isLocalStorage = !isStoredInCloud(dynasty, dynastyId)
 
     // Helper to recursively remove undefined values (Firestore doesn't accept undefined)
     const removeUndefined = (obj) => {
@@ -12240,22 +12172,11 @@ export function DynastyProvider({ children }) {
     // Add lastModified timestamp to updates (unless skipLastModified is true)
     const updatesWithTimestamp = removeUndefined({
       ...sanitizedUpdates,
-      ...(skipLastModified ? {} : { lastModified: Date.now() })
+      ...(skipLastModified ? {} : { lastModified: isLocalStorage ? Date.now() : stampOwnSave() })
     })
 
     if (isLocalStorage) {
       // Local storage: update IndexedDB
-
-      // CRITICAL FIX: Read from IndexedDB to get the absolute latest local data
-      // This prevents race conditions when multiple updates happen in quick succession.
-      // withTimeout guards against a wedged IndexedDB connection (e.g. a second tab
-      // holding the DB open) — without it, localforage's getItem/setItem can hang
-      // forever, leaving every "Saving…"/"Importing…" spinner stuck until refresh
-      // (and a refresh can't clear it while the other tab holds the lock). Rejecting
-      // surfaces a real error to the caller's catch instead of the endless hang.
-      const currentLocalDynasties = await withTimeout(
-        indexedDBStorage.getDynasties(), 10000, 'Reading local dynasties'
-      ) || []
 
       // Apply the updates to one local dynasty. Plain keys shallow-replace
       // (unchanged behavior); Firestore-style dot-notation keys (e.g.
@@ -12264,10 +12185,10 @@ export function DynastyProvider({ children }) {
       // this, a shallow spread stored a literal "teams.42" field and left
       // teams[42] untouched, so editing a team on a local (free-tier) dynasty
       // looked like it "didn't save" and reverted to the original.
-      const applyLocalUpdates = (d) => {
+      const applyLocalUpdates = (d, edit) => {
         const plain = {}
         const dotted = []
-        for (const [key, value] of Object.entries(updatesWithTimestamp)) {
+        for (const [key, value] of Object.entries(edit)) {
           if (key.includes('.')) dotted.push([key, value])
           else plain[key] = value
         }
@@ -12285,42 +12206,34 @@ export function DynastyProvider({ children }) {
         return next
       }
 
-      // Update the specific dynasty in the local dynasties list
-      const updatedLocalDynasties = currentLocalDynasties.map(d =>
-        String(d.id) === String(dynastyId) ? applyLocalUpdates(d) : d
-      )
+      // Change what is on disk now, not the list in memory: other saves may have
+      // finished since. withTimeout guards against a wedged IndexedDB connection
+      // (e.g. a second tab holding the DB open), which would otherwise leave
+      // every "Saving…" spinner stuck until refresh.
+      ownSavesRef.current.add(updatesWithTimestamp.lastModified)
+      const stored = await withTimeout(indexedDBStorage.changeDynasties(list => {
+        // Fail loudly, so the caller shows a save error instead of losing the edit.
+        if (!list.some(d => String(d.id) === String(dynastyId))) {
+          throw new Error('This dynasty was not found on this device, so your change was not saved. Reload the page and try again.')
+        }
+        return list.map(d => {
+          if (String(d.id) !== String(dynastyId)) return d
+          // Callers hand over whole lists built from the dynasty in this tab.
+          // If another tab saved after that, keep what it changed.
+          const storedAt = lastChangedAt(d)
+          if (!ownSavesRef.current.has(storedAt)) otherTabSaveRef.current[dynastyId] = storedAt
+          const isBehind = dynasty && lastChangedAt(dynasty) < (otherTabSaveRef.current[dynastyId] || 0)
+          return applyLocalUpdates(d, isBehind ? mergeEdit(d, dynasty, updatesWithTimestamp) : updatesWithTimestamp)
+        })
+      }), 20000, 'Saving to local storage')
 
-      // DATA-LOSS GUARD: if the dynasty we're updating isn't in what we just
-      // read, the read almost certainly failed transiently (getDynasties()
-      // swallows errors and returns [], or returned a partial list). Persisting
-      // this result would drop the dynasty being edited — and if the read came
-      // back empty, wipe every local dynasty. Abort loudly instead; the caller's
-      // catch surfaces a retryable save error rather than silent loss. The
-      // in-memory state is untouched, so nothing is lost.
-      const targetPresent = updatedLocalDynasties.some(d => String(d.id) === String(dynastyId))
-      if (!targetPresent) {
-        throw new Error('Local save aborted: dynasty not found in stored data (likely a transient read failure). Your changes were not lost — please try again.')
-      }
-
-      // Immediately save to IndexedDB (only local dynasties). Guarded so a wedged
-      // IndexedDB write can't hang the save UI forever (see the read above).
-      await withTimeout(
-        indexedDBStorage.saveDynasties(updatedLocalDynasties), 10000, 'Saving to local storage'
-      )
-
-      // Update state: merge updated local dynasties with existing cloud dynasties
-      // This preserves cloud dynasties in the state
-      const cloudDynasties = dynasties.filter(d => d.storageType === 'cloud')
-      const updatedAllDynasties = [...updatedLocalDynasties.map(d => ({ ...d, storageType: 'local' })), ...cloudDynasties]
-
-      setDynasties(updatedAllDynasties)
-
-      // CRITICAL FIX: Update currentDynasty with the full updated object from the array
-      // instead of just merging updates (which can miss nested object changes)
-      if (String(currentDynasty?.id) === String(dynastyId)) {
-        const updatedDynasty = updatedAllDynasties.find(d => String(d.id) === String(dynastyId))
-        setCurrentDynasty(updatedDynasty)
-      }
+      const saved = stored.find(d => String(d.id) === String(dynastyId))
+      storedLocalRef.current.add(saved)
+      noteEditsSaved()
+      setDynasties(prev => prev.some(d => String(d.id) === String(dynastyId))
+        ? prev.map(d => String(d.id) === String(dynastyId) ? saved : d)
+        : [...prev, saved])
+      setCurrentDynasty(prev => String(prev?.id) === String(dynastyId) ? saved : prev)
       return
     }
 
@@ -13023,6 +12936,11 @@ export function DynastyProvider({ children }) {
         // parallel fast path.
         const isCalendarWrite = ['currentYear', 'currentPhase', 'currentWeek']
           .some(k => k in mainDocUpdates)
+        // Without a connection those writes can't succeed yet, and waiting for
+        // them would keep the new week in this page's memory only. They are
+        // queued ahead of it, except a roster or games save, which can be many
+        // commits.
+        const isQueuedAhead = globalThis.navigator?.onLine === false && !wrotePlayersSubcollection && !wroteGamesSubcollection
         // Firestore answers a malformed payload with a bare `invalid-argument`
         // naming NOTHING. On a whole-league sync payload that's unactionable —
         // it cost days of back-and-forth once already. Audit only on failure
@@ -13044,7 +12962,7 @@ export function DynastyProvider({ children }) {
           }
           throw err
         })
-        if (isCalendarWrite && subcollectionPromises.length > 0) {
+        if (isCalendarWrite && subcollectionPromises.length > 0 && !isQueuedAhead) {
           writePromises.length = 0
           writePromises.push(
             withPayloadDiagnostics(
@@ -13238,8 +13156,7 @@ export function DynastyProvider({ children }) {
       : dynasties.find(d => String(d.id) === String(dynastyId))
     if (!dynasty) throw new Error('Dynasty not found')
 
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloud = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloud = isStoredInCloud(dynasty, dynastyId)
 
     const yearN = Number(year)
     const weekN = Number(week)
@@ -13302,8 +13219,7 @@ export function DynastyProvider({ children }) {
       : dynasties.find(d => String(d.id) === String(dynastyId))
     if (!dynasty) throw new Error('Dynasty not found')
 
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloud = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloud = isStoredInCloud(dynasty, dynastyId)
 
     const yearN = Number(year)
     const weekN = Number(week)
@@ -13396,11 +13312,6 @@ export function DynastyProvider({ children }) {
     (String(currentDynasty?.id) === String(dynastyId) ? currentDynasty : null) ||
     dynasties.find(d => String(d.id) === String(dynastyId))
 
-  const socialIsCloud = (dynasty, dynastyId) => {
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    return looksLikeFirebaseId || (dynasty?.storageType === 'cloud' && !!user)
-  }
-
   // Social data lives in dedicated state (keyed by dynasty id), NOT on the
   // dynasty object — the dynasty listener rebuilds currentDynasty constantly,
   // which would wipe lazily-loaded social fields and re-trigger an infinite
@@ -13441,7 +13352,7 @@ export function DynastyProvider({ children }) {
     const dynasty = socialFindDynasty(dynastyId)
     if (!dynasty) return { socialCharacters: {}, socialFeedByYear: {} }
 
-    if (!socialIsCloud(dynasty, dynastyId)) {
+    if (!isStoredInCloud(dynasty, dynastyId)) {
       const rawCharacters = dynasty.socialCharacters
       const rawFeed = dynasty.socialFeedByYear
       const last = localSocialSourceRef.current[dynastyId]
@@ -13510,7 +13421,7 @@ export function DynastyProvider({ children }) {
   // the social subcollections, so this is how remote imports/edits propagate).
   useEffect(() => {
     const d = currentDynasty
-    if (!d?.id || !socialIsCloud(d, d.id)) return
+    if (!d?.id || !isStoredInCloud(d, d.id)) return
     if (!socialFetchedRef.current[d.id]) return // initial mount-load handles first fetch
     const remote = Number(d.socialUpdatedAt || 0)
     const loaded = Number(socialLoadedAtRef.current[d.id] || 0)
@@ -13530,7 +13441,7 @@ export function DynastyProvider({ children }) {
     if (!dynasty) throw new Error('Dynasty not found')
     const validTids = new Set(Object.keys(dynasty.teams || {}).map(Number).filter(Number.isFinite))
     const { byId, count, skipped, dupHandles } = importUniverse(rawArray, { validTids })
-    if (socialIsCloud(dynasty, dynastyId)) {
+    if (isStoredInCloud(dynasty, dynastyId)) {
       // On a replace import the file is authoritative — wipe stale per-account
       // overrides first so they can't mask the freshly imported bios/avatars.
       if (replace) await settleOrProceed(clearSocialCharacterOverrides(dynastyId), 10000, 'clearSocialOverrides')
@@ -13575,7 +13486,7 @@ export function DynastyProvider({ children }) {
     const nextFeed = { ...cur.feed, [yearN]: { ...(cur.feed[yearN] || {}), [weekN]: mergedWeek } }
     const nextChars = hasNewChars ? { ...cur.characters, ...newCharacters } : cur.characters
 
-    if (socialIsCloud(dynasty, dynastyId)) {
+    if (isStoredInCloud(dynasty, dynastyId)) {
       // Guarded so a wedged WebChannel ack can't spin the "Adding…"/"Saving…"
       // UI forever (these subcollection writes are durable in
       // persistentLocalCache and sync in the background). Mirrors updateDynasty.
@@ -13608,7 +13519,7 @@ export function DynastyProvider({ children }) {
     const hasNewChars = newCharacters && Object.keys(newCharacters).length > 0
     const nextFeed = { ...cur.feed, [yearN]: { ...(cur.feed[yearN] || {}), [weekN]: posts } }
     const nextChars = hasNewChars ? { ...cur.characters, ...newCharacters } : cur.characters
-    if (socialIsCloud(dynasty, dynastyId)) {
+    if (isStoredInCloud(dynasty, dynastyId)) {
       // Guarded (see saveSocialPosts) so an un-acked write can't hang the UI.
       await settleOrProceed(Promise.all([
         saveSocialFeedToSubcollection(dynastyId, yearN, weekN, posts),
@@ -13630,7 +13541,7 @@ export function DynastyProvider({ children }) {
     if (!dynasty || !charsById || Object.keys(charsById).length === 0) return
     const cur = getSocialFor(dynastyId)
     const nextChars = { ...cur.characters, ...charsById }
-    if (socialIsCloud(dynasty, dynastyId)) {
+    if (isStoredInCloud(dynasty, dynastyId)) {
       await settleOrProceed(saveSocialCharacterOverrides(dynastyId, charsById), 10000, 'saveSocialCharacters')
     } else {
       await updateDynasty(dynastyId, { socialCharacters: nextChars, socialUpdatedAt: Date.now() })
@@ -14307,8 +14218,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Determine storage type for optimization
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     // OPTIMIZATION: For cloud storage with simple game (no box score processing),
     // save just the single game doc instead of rewriting all games
@@ -14422,8 +14332,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Determine storage type
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     // Build updated games array for local state
     const games = dynasty.games || []
@@ -14812,8 +14721,7 @@ export function DynastyProvider({ children }) {
     const updatedGames = [...games]
     updatedGames[idx] = updatedGame
 
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     if (isCloudStorage) {
       try {
@@ -14861,8 +14769,7 @@ export function DynastyProvider({ children }) {
     // mutated ones.
     const changed = updatedPlayers.filter((p, i) => p !== originalPlayers[i])
 
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     // Too many changes for the fast batch path → fall back to the
     // full subcollection rewrite (same behavior as before this fix).
@@ -14930,8 +14837,7 @@ export function DynastyProvider({ children }) {
     const recordUpdates = recordUpdatesForRemovedGames(
       dynasty, (dynasty.games || []).filter(g => deletedIds.has(String(g?.id))), localGamesArray)
 
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     if (isCloudStorage) {
       try {
@@ -15399,8 +15305,7 @@ export function DynastyProvider({ children }) {
     // game in the subcollection on every weekly save and was the
     // source of the "Write stream exhausted" Firestore error on
     // multi-year dynasties.
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     if (isCloudStorage) {
       try {
@@ -16146,6 +16051,7 @@ export function DynastyProvider({ children }) {
   const advanceWeek = async (dynastyId, classConfirmations = {}) => {
     if (blockIfReadOnly(dynastyId, 'advance week')) return
     if (blockIfNotCommish(dynastyId, 'advance the week')) return
+    if (blockIfLoading(dynastyId)) return
     console.log('[advanceWeek] ========== STARTING ==========')
     console.log('[advanceWeek] dynastyId:', dynastyId)
     console.log('[advanceWeek] classConfirmations:', classConfirmations)
@@ -16162,6 +16068,7 @@ export function DynastyProvider({ children }) {
     if (!dynasty) {
       console.error('[advanceWeek] Dynasty not found! dynastyId:', dynastyId)
       console.error('[advanceWeek] Available dynasty ids:', dynasties.map(d => d.id))
+      phaseTransitionInProgressRef.current = false
       return
     }
 
@@ -17082,6 +16989,7 @@ export function DynastyProvider({ children }) {
   const advanceToNewSeason = async (dynastyId) => {
     if (blockIfReadOnly(dynastyId, 'advance to new season')) return
     if (blockIfNotCommish(dynastyId, 'advance to a new season')) return
+    if (blockIfLoading(dynastyId)) return
     // CRITICAL: Set phase transition flag to prevent listener from overwriting data
     phaseTransitionInProgressRef.current = true
     console.log('[advanceToNewSeason] Phase transition flag SET')
@@ -17353,6 +17261,7 @@ export function DynastyProvider({ children }) {
   const revertWeek = async (dynastyId) => {
     if (blockIfReadOnly(dynastyId, 'revert week')) return
     if (blockIfNotCommish(dynastyId, 'revert the week')) return
+    if (blockIfLoading(dynastyId)) return
     // A league shared with this user isn't in `dynasties`
     const dynasty = (String(currentDynasty?.id) === String(dynastyId))
       ? currentDynasty
@@ -19700,8 +19609,7 @@ export function DynastyProvider({ children }) {
     const nameChanged = oldName && newName && oldName !== newName
 
     // Determine storage type
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     // Prepare the final player object (with yearStats if provided)
     let finalPlayer = { ...updatedPlayer }
@@ -19880,8 +19788,7 @@ export function DynastyProvider({ children }) {
       console.error('Dynasty not found:', dynastyId)
       return
     }
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     if (!isCloudStorage) {
       await updateDynasty(dynastyId, { recruitingDatabasePlayers: players })
@@ -19897,11 +19804,12 @@ export function DynastyProvider({ children }) {
     lastRecruitingDbUpdateTimestampRef.current = Date.now()
     lastRecruitingDbUpdateDynastyIdRef.current = dynastyId
     bumpSkipCount(3)
+    skipListenerTimestampRef.current = Date.now()
 
     // Capped like the other cloud saves: a slow/marginal connection must not
     // spin the Recruiting Database's Saving… UI forever (the delta is durable
     // locally and syncs in the background). Fast rejections still surface.
-    await settleOrProceed(saveRecruitingDatabaseSubcollection(dynastyId, players), 10000, `updateRecruitingDatabasePlayers(${dynastyId})`)
+    await settleOrProceed(saveRecruitingDatabaseSubcollection(dynastyId, players, { before: dynasty.recruitingDatabasePlayers || [] }), 10000, `updateRecruitingDatabasePlayers(${dynastyId})`)
     lastRecruitingDbUpdateTimestampRef.current = Date.now()
 
     // Optimistic local update, same shape as updatePlayer's single-doc
@@ -20367,8 +20275,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Determine storage type
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     // Find the player being deleted to add a removal movement
     const playerToDelete = (dynasty.players || []).find(p => p.pid === playerPid)
@@ -20883,38 +20790,21 @@ export function DynastyProvider({ children }) {
       // Fan out to per-team field — single source of truth for
       // conference assignment going forward.
       const sheetYear = Number(dynasty.currentYear) || new Date().getFullYear()
-      const { localPatch, cloudPatch } = buildPerTeamConferencePatch(dynasty, sheetYear, conferences)
+      const { cloudPatch } = buildPerTeamConferencePatch(dynasty, sheetYear, conferences)
 
       if (useLocalStorage) {
-        // Local storage: Use IndexedDB
-        const currentDynasties = await indexedDBStorage.getDynasties() || []
-        const dynastyToUpdate = currentDynasties.find(d => d.id === dynastyId)
-        if (dynastyToUpdate) {
-          dynastyToUpdate.customConferences = conferences
-          dynastyToUpdate.preseasonSetup = {
-            ...dynastyToUpdate.preseasonSetup,
-            conferencesEntered: true
-          }
-          if (localPatch.teams) {
-            dynastyToUpdate.teams = {
-              ...(dynastyToUpdate.teams || {}),
-              ...localPatch.teams,
-            }
-          }
-          dynastyToUpdate.lastModified = Date.now()
-          await indexedDBStorage.saveDynasties(currentDynasties)
-          setDynasties(currentDynasties)
-          if (currentDynasty?.id === dynastyId) {
-            setCurrentDynasty(dynastyToUpdate)
-          }
-        }
+        await updateDynasty(dynastyId, {
+          customConferences: conferences,
+          'preseasonSetup.conferencesEntered': true,
+          ...cloudPatch,
+        })
       } else {
         // Cloud storage: Use Firestore dot notation
         await updateDynastyInFirestore(dynastyId, {
           customConferences: conferences,
           'preseasonSetup.conferencesEntered': true,
           ...cloudPatch,
-          lastModified: Date.now()
+          lastModified: stampOwnSave()
         })
       }
 
@@ -20971,7 +20861,7 @@ export function DynastyProvider({ children }) {
         // showed a clean, single copy, precisely because the export
         // described one device's cache and not the server. A backup, of
         // all things, must describe the server.
-        const [players, games, weekRecaps, seasonalRehydrated, socialFeed, socialChars, recruitingDb, freshMainDoc] = await Promise.all([
+        const [players, games, weekRecaps, seasonalRehydrated, socialFeed, socialChars, recruitingDb, teamFuture, recruitingClasses, freshMainDoc] = await Promise.all([
           getPlayersSubcollection(dynasty.id, { serverFirst: true }),
           getGamesSubcollection(dynasty.id, { serverFirst: true }),
           getWeekRecapsSubcollection(dynasty.id, { serverFirst: true }),
@@ -20979,6 +20869,8 @@ export function DynastyProvider({ children }) {
           getSocialFeedSubcollection(dynasty.id, { serverFirst: true }),
           getSocialCharactersSubcollection(dynasty.id, { serverFirst: true }),
           getRecruitingDatabaseSubcollection(dynasty.id, { serverFirst: true }),
+          getTeamFutureSubcollection(dynasty.id, { serverFirst: true }),
+          getRecruitingClassesSubcollection(dynasty.id, { serverFirst: true }),
           getDynastyFromServer(dynasty.id).catch((err) => {
             console.error('Failed to fetch fresh main doc for export:', err)
             return null
@@ -21002,11 +20894,18 @@ export function DynastyProvider({ children }) {
           socialFeedByYear: socialFeed || {},
           socialCharacters: socialChars || {},
           ...((recruitingDb && recruitingDb.length > 0) ? { recruitingDatabasePlayers: recruitingDb } : {}),
+          ...(Object.keys(teamFuture).length > 0 ? { teamFuture } : {}),
+          teams: foldRecruitingClassesIntoTeams((freshMainDoc || dynasty).teams, recruitingClasses),
           ...seasonalRehydrated,
         }
       } catch (err) {
         console.error('Failed to fetch subcollection data for export:', err)
-        // Continue with whatever data we have in state
+        // Continue with the data on screen. A dynasty that was never opened has
+        // no players or games there, which would make an empty backup.
+        if (!loadedDynastyIdsRef.current.has(dynasty.id)) {
+          toast.error('This dynasty could not be loaded from the cloud, so nothing was exported. Please try again.')
+          return
+        }
       }
     }
 
@@ -21114,6 +21013,11 @@ export function DynastyProvider({ children }) {
     // IMPORTANT: Set storageType to 'local' for imported dynasties
     cleanDynastyData.storageType = 'local'
 
+    // The import is a dynasty of its own, not a stand-in for the cloud one the
+    // exported copy came from.
+    delete cleanDynastyData.copiedFromCloudId
+    delete cleanDynastyData.copiedFromCloudAt
+
     // CRITICAL: Reset roster migration flag to ensure teamsByYear entries are properly
     // populated for all players. Without this, players may not appear on the roster
     // after import because their teamsByYear entries might be missing or incomplete.
@@ -21169,21 +21073,13 @@ export function DynastyProvider({ children }) {
       // "Try it out" loader) can navigate straight into the imported dynasty.
       cleanDynastyData.id = newId
 
-      const importedDynasty = {
-        ...cleanDynastyData,
-        id: newId,
-        storageType: 'local'
-      }
-
-      const updatedDynasties = [...await readDeviceDynasties(), importedDynasty]
-
-      // CRITICAL: Apply migrations to all dynasties (including the imported one)
+      // CRITICAL: Apply migrations to the imported dynasty.
       // This ensures roster data, movements, and tid structures are properly set up
       // Without this, players may be missing teamsByYear entries and not appear on roster
-      const migratedDynasties = applyMigrations(updatedDynasties)
+      const [importedDynasty] = applyMigrations([{ ...cleanDynastyData, id: newId, storageType: 'local' }])
 
-      await indexedDBStorage.saveDynasties(migratedDynasties)
-      setDynasties(prev => [...migratedDynasties, ...prev.filter(d => d.storageType === 'cloud')])
+      await withTimeout(indexedDBStorage.createDynasty(importedDynasty), 20000, 'Saving to local storage')
+      setDynasties(prev => [...prev.filter(d => d.id !== newId), importedDynasty])
 
       reportProgress('complete', 'Import complete!', 100)
     } else {
@@ -21215,7 +21111,9 @@ export function DynastyProvider({ children }) {
       // bytes" failure a social-heavy dynasty hit on import. The migrate
       // (Move to Cloud) path already fans these out; import must match it
       // or a user who exports/re-imports instead of migrating still fails.
-      const { players, games, weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers, ...rest } = cleanDynastyData
+      const { players, games, weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers, teamFuture, ...rest } = cleanDynastyData
+      const { strippedTeams, extracted: recruitingClasses } = stripRecruitingClassRosterFromTeams(rest.teams)
+      if (strippedTeams) rest.teams = strippedTeams
       const playerCount = players?.length || 0
       const gameCount = games?.length || 0
 
@@ -21353,6 +21251,20 @@ export function DynastyProvider({ children }) {
           console.warn('[import] recruiting database save failed:', err?.message)
           importFailedParts.push('recruiting database')
         }
+      }
+
+      // Stage 2g: Depth charts and signing classes have their own collections too.
+      try {
+        await saveTeamFutureSubcollection(result.id, teamFuture)
+      } catch (err) {
+        console.warn('[import] depth chart save failed:', err?.message)
+        importFailedParts.push('depth charts')
+      }
+      try {
+        await saveRecruitingClassesSubcollection(result.id, recruitingClasses)
+      } catch (err) {
+        console.warn('[import] signing class save failed:', err?.message)
+        importFailedParts.push('signing classes')
       }
 
       // Stage 3: Save players to subcollection if there are any
@@ -22449,6 +22361,20 @@ export function DynastyProvider({ children }) {
     sharedDynastiesRef.current = sharedDynasties
   }, [sharedDynasties])
 
+  // The main doc carries nothing that lives in a collection of its own, and
+  // lacks the rankings, schedules and signing classes under `teams` too. Put
+  // back what is loaded, so a new version of the main doc doesn't blank it.
+  const keepLoadedData = (fresh, loaded) => {
+    const kept = {}
+    for (const field of ['players', 'games', 'weekRecapsByYear', 'recruitingDatabasePlayers', 'teamFuture', ...ALL_SEASONAL_FIELD_NAMES]) {
+      if (loaded[field] !== undefined) kept[field] = loaded[field]
+    }
+    // `teams` has this page's own latest edits of those fields.
+    Object.assign(kept, stripTeamsByYearFlatFields(loaded.teams).extracted)
+    const { extracted: classes } = stripRecruitingClassRosterFromTeams(loaded.teams)
+    return foldTeamsByYearFieldsFromFlat({ ...fresh, ...kept, teams: foldRecruitingClassesIntoTeams(fresh.teams, classes) })
+  }
+
   // Re-pull a shared dynasty's subcollections and push fresh data into both
   // the shared-list entry and currentDynasty. This is the live-sync path for
   // editors: the shared-dynasty listener only carries main-doc metadata, so
@@ -22460,10 +22386,17 @@ export function DynastyProvider({ children }) {
     if (!dynId) return
     const guard = () => skipListenerUpdatesCountRef.current === 0 && !phaseTransitionInProgressRef.current
     const apply = (patch) => {
-      if (!patch || !Object.keys(patch).length) return
+      if (!Object.keys(patch).length) return
+      const hasSeasonData = Object.keys(patch).some(isSeasonalField)
+      const patched = (d) => (hasSeasonData ? foldTeamsByYearFieldsFromFlat({ ...d, ...patch }) : { ...d, ...patch })
+      setSharedDynasties(prev => prev.map(d => String(d.id) === String(dynId) ? patched(d) : d))
+      setCurrentDynasty(prev => (prev && String(prev.id) === String(dynId)) ? patched(prev) : prev)
+    }
+    const applyCached = (patch) => {
       // Recent-write protection (same rule as the owner path's
-      // reconcileWithRecentWrites): a server re-read racing this editor's
-      // own just-saved roster/games must not revert them with a stale copy.
+      // reconcileWithRecentWrites): a cached copy must not revert this
+      // editor's own just-saved roster/games. Server reads are checked by
+      // when they started instead, see isStaleFreshRead.
       const now = Date.now()
       if (patch.players
           && String(lastPlayersUpdateDynastyIdRef.current) === String(dynId)
@@ -22475,9 +22408,7 @@ export function DynastyProvider({ children }) {
           && (now - lastGamesUpdateTimestampRef.current) < RECENT_WRITE_PROTECTION_MS) {
         delete patch.games
       }
-      if (!Object.keys(patch).length) return
-      setSharedDynasties(prev => prev.map(d => String(d.id) === String(dynId) ? { ...d, ...patch } : d))
-      setCurrentDynasty(prev => (prev && String(prev.id) === String(dynId)) ? { ...prev, ...patch } : prev)
+      apply(patch)
     }
     try {
       const [players, games, recaps, seasons, recruitingDb] = await Promise.all([
@@ -22489,7 +22420,7 @@ export function DynastyProvider({ children }) {
         getSeasonsSubcollection(dynId, { onFresh: (fresh) => { if (guard()) apply(fresh) } }),
         // Recruiting Database — without this, a teammate's recruit edits stay
         // invisible to other shared-league editors until a full page reload.
-        getRecruitingDatabaseSubcollection(dynId, { onFresh: (fresh) => { if (guard()) apply({ recruitingDatabasePlayers: fresh }) } }).catch(() => []),
+        getRecruitingDatabaseSubcollection(dynId, { onFresh: (fresh, meta) => { if (guard() && !isStaleFreshRead(dynId, meta, lastRecruitingDbUpdateTimestampRef, lastRecruitingDbUpdateDynastyIdRef)) apply({ recruitingDatabasePlayers: fresh }) } }).catch(() => []),
       ])
       if (!guard()) return
       const patch = {}
@@ -22498,7 +22429,7 @@ export function DynastyProvider({ children }) {
       if (recaps && Object.keys(recaps).length) patch.weekRecapsByYear = recaps
       if (seasons && Object.keys(seasons).length) Object.assign(patch, seasons)
       if (Array.isArray(recruitingDb) && recruitingDb.length) patch.recruitingDatabasePlayers = recruitingDb
-      apply(patch)
+      applyCached(patch)
     } catch (e) {
       console.warn('[shared sync] subcollection refresh failed:', e?.code || e?.message || e)
     }
@@ -22509,7 +22440,8 @@ export function DynastyProvider({ children }) {
       setSharedDynasties([])
       return
     }
-    const unsub = subscribeToSharedDynasties(user.uid, (leagues, { fromCache = false } = {}) => {
+    const onShared = (leagues, { fromCache = false } = {}, { held = false } = {}) => {
+      const isNews = hasNews('shared', leagues)
       // Drain the write-echo skip counter here too. updateDynasty sets it to
       // 3 on EVERY cloud write, but only the OWNER listener decremented it —
       // a shared write never fires that listener for the writer, so a
@@ -22521,9 +22453,11 @@ export function DynastyProvider({ children }) {
           skipListenerUpdatesCountRef.current = 0
         } else {
           skipListenerUpdatesCountRef.current--
+          holdSnapshot('shared', isNews, () => onShared(leagues, { fromCache }, { held: true }))
           return
         }
       }
+      heldSnapshotsRef.current.delete('shared')
       const tagged = leagues
         .filter(d => d.userId !== user.uid)
         .map(d => ({ ...d, storageType: 'cloud' }))
@@ -22539,10 +22473,7 @@ export function DynastyProvider({ children }) {
       const recruitingWeekShiftsHere = []
       const migratedShared = applyMigrations(tagged.map(d => {
         const old = prevById.get(String(d.id))
-        if (old && (old.players || old.games)) {
-          return { ...d, players: old.players, games: old.games, weekRecapsByYear: old.weekRecapsByYear }
-        }
-        return d
+        return old && (old.players || old.games) ? keepLoadedData(d, old) : d
       }), recruitingWeekShiftsHere)
       setSharedDynasties(migratedShared)
       persistRecruitingWeekShifts(recruitingWeekShiftsHere)
@@ -22559,17 +22490,12 @@ export function DynastyProvider({ children }) {
         // the metadata-only snapshot doesn't blank them.
         setCurrentDynasty(prev => {
           if (!prev || String(prev.id) !== String(openId)) return prev
-          const merged = { ...prev }
-          for (const [k, v] of Object.entries(openFresh)) {
-            if (k === 'players' || k === 'games' || k === 'weekRecapsByYear') continue
-            if (ALL_SEASONAL_FIELD_NAMES.includes(k)) continue
-            merged[k] = v
-          }
+          const merged = { ...prev, ...keepLoadedData(openFresh, prev) }
           // Same stale-echo protection the owner path gets: a snapshot
           // arriving within the recent-write window must not revert fields
           // this editor just saved (skip-counter drain alone is shorter than
           // the 20s durability window).
-          return reconcileWithRecentWrites(merged, prev)
+          return held ? merged : reconcileWithRecentWrites(merged, prev)
         })
         // Only re-pull subcollections when THIS shared dynasty's main doc
         // advanced (a teammate wrote to it). When the fire was caused by a
@@ -22598,8 +22524,9 @@ export function DynastyProvider({ children }) {
           prev && String(prev.id) === String(openId) && isLostSharedDynasty(prev, user.uid) ? null : prev
         ))
       }
-    })
-    return unsub
+    }
+    const unsub = subscribeToSharedDynasties(user.uid, onShared)
+    return () => { unsub(); stopListener('shared') }
   }, [user?.uid])
 
   // Merge owner dynasties + shared dynasties, dedup by id. Owner entries
@@ -22813,6 +22740,8 @@ export function DynastyProvider({ children }) {
     loading,
     cloudSyncing,
     loadingDynastyId,
+    isDynastyLoaded,
+    blockIfLoading,
     isPcDynastyDataConfirmed,
     isPcDynastyDocConfirmed,
     getPcLoadProgress,

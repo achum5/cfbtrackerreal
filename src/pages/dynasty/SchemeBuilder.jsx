@@ -15,6 +15,7 @@ import {
 import { SortableContext, useSortable, arrayMove, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { useDynasty } from '../../context/DynastyContext'
+import { useDraftUntilSaved } from '../../hooks/useDraftUntilSaved'
 import { getEditionKey, isPcAutoDynasty } from '../../editions'
 import { TEAMS, getColorsFromTid } from '../../data/teamRegistry'
 import { getContrastTextColor } from '../../utils/colorUtils'
@@ -228,7 +229,8 @@ export default function SchemeBuilder() {
   const schemeField = side === 'offense' ? 'offenseScheme' : 'defenseScheme'
   const selectedScheme = currentDynasty?.[schemeField] || null
 
-  const builderState = currentDynasty?.schemeBuilder?.[tid]?.[year] || {}
+  const [schemeBuilder, keepUntilSaved] = useDraftUntilSaved(currentDynasty?.schemeBuilder)
+  const builderState = schemeBuilder?.[tid]?.[year] || {}
   const packageKey = `${side}PackageIds`
   const packageIds = builderState[packageKey] || []
   const packageSet = useMemo(() => new Set(packageIds), [packageIds])
@@ -265,15 +267,20 @@ export default function SchemeBuilder() {
   // first's change instead of composing with it. Takes an object of
   // key -> value so a single call can set multiple fields at once.
   const buildSchemeBuilderPatch = (updates) => {
-    const sb = currentDynasty?.schemeBuilder || {}
+    const sb = schemeBuilder || {}
     const forTid = sb[tid] || {}
     const forYear = forTid[year] || {}
     return { schemeBuilder: { ...sb, [tid]: { ...forTid, [year]: { ...forYear, ...updates } } } }
   }
 
+  const save = (updates) => {
+    const saving = updateDynasty(currentDynasty.id, updates)
+    if (updates.schemeBuilder) keepUntilSaved(updates.schemeBuilder, saving)
+  }
+
   const writeSchemeBuilderField = (key, value) => {
     if (isViewOnly || !currentDynasty) return
-    updateDynasty(currentDynasty.id, buildSchemeBuilderPatch({ [key]: value }))
+    save(buildSchemeBuilderPatch({ [key]: value }))
   }
 
   const selectScheme = (scheme) => {
@@ -286,7 +293,7 @@ export default function SchemeBuilder() {
     const updates = selectedPlaybookTeamId
       ? { [schemeField]: next, ...buildSchemeBuilderPatch({ [playbookKey]: undefined, [packageKey]: undefined }) }
       : { [schemeField]: next }
-    updateDynasty(currentDynasty.id, updates)
+    save(updates)
   }
 
   const setPackageIds = (next) => writeSchemeBuilderField(packageKey, next)
@@ -430,7 +437,7 @@ export default function SchemeBuilder() {
     const adding = !packageSet.has(fid)
     const nextPackageIds = adding ? [...packageIds, fid] : packageIds.filter((id) => id !== fid)
     const tag = `formation:${fid}`
-    updateDynasty(currentDynasty.id, buildSchemeBuilderPatch({
+    save(buildSchemeBuilderPatch({
       [packageKey]: nextPackageIds,
       ...(adding ? addToGameplanColumns(tag) : removeFromGameplanColumns(tag)),
     }))
@@ -442,14 +449,14 @@ export default function SchemeBuilder() {
   const addCategory = () => {
     if (isViewOnly || !currentDynasty) return
     const newCat = { id: crypto.randomUUID(), name: '', formationIds: [], playIds: [] }
-    updateDynasty(currentDynasty.id, buildSchemeBuilderPatch({
+    save(buildSchemeBuilderPatch({
       [situationalCategoriesKey]: [...situationalCategories, newCat],
       ...addToGameplanColumns(`category:${newCat.id}`),
     }))
   }
   const removeCategory = (catId) => {
     if (isViewOnly || !currentDynasty) return
-    updateDynasty(currentDynasty.id, buildSchemeBuilderPatch({
+    save(buildSchemeBuilderPatch({
       [situationalCategoriesKey]: situationalCategories.filter((c) => c.id !== catId),
       ...removeFromGameplanColumns(`category:${catId}`),
     }))
@@ -458,14 +465,14 @@ export default function SchemeBuilder() {
   const addDivider = () => {
     if (isViewOnly || !currentDynasty) return
     const newDiv = { id: crypto.randomUUID(), title: '' }
-    updateDynasty(currentDynasty.id, buildSchemeBuilderPatch({
+    save(buildSchemeBuilderPatch({
       [gameplanDividersKey]: [...gameplanDividers, newDiv],
       ...addToGameplanColumns(`divider:${newDiv.id}`),
     }))
   }
   const removeDivider = (divId) => {
     if (isViewOnly || !currentDynasty) return
-    updateDynasty(currentDynasty.id, buildSchemeBuilderPatch({
+    save(buildSchemeBuilderPatch({
       [gameplanDividersKey]: gameplanDividers.filter((d) => d.id !== divId),
       ...removeFromGameplanColumns(`divider:${divId}`),
     }))
@@ -482,7 +489,7 @@ export default function SchemeBuilder() {
   const selectPlaybook = (teamId) => {
     if (isViewOnly || !currentDynasty) return
     const next = teamId === selectedPlaybookTeamId ? undefined : teamId
-    updateDynasty(currentDynasty.id, buildSchemeBuilderPatch({ [playbookKey]: next, [packageKey]: undefined }))
+    save(buildSchemeBuilderPatch({ [playbookKey]: next, [packageKey]: undefined }))
     setQuery('')
     setPlaybookSearch('')
   }
@@ -494,7 +501,7 @@ export default function SchemeBuilder() {
     if (isViewOnly || !currentDynasty) return
     const updates = buildSchemeBuilderPatch({ [playbookKey]: teamId, [packageKey]: undefined })
     if (scheme && scheme !== selectedScheme) updates[schemeField] = scheme
-    updateDynasty(currentDynasty.id, updates)
+    save(updates)
     setPlaybookSearch('')
     setQuery('')
   }

@@ -4,7 +4,7 @@
 // of that render, exactly as a component's handlers do.
 import { vi } from 'vitest'
 
-const h = vi.hoisted(() => ({ slots: [], next: 0, user: null, stored: [], seasonWrites: [], serverPlayers: {} }))
+const h = vi.hoisted(() => ({ slots: [], next: 0, user: null, dynasties: [], seasonWrites: [], serverPlayers: {} }))
 const copy = (x) => (x === undefined ? undefined : JSON.parse(JSON.stringify(x)))
 
 vi.mock('react', async (importOriginal) => {
@@ -25,11 +25,8 @@ vi.mock('../../../components/ui/Toast', () => ({
   useToast: () => ({ toast: { error() {}, success() {}, info() {}, warning() {} } }),
 }))
 vi.mock('../../../config/firebase', () => ({ db: {}, auth: {} }))
-vi.mock('../../../services/storage', () => ({
-  indexedDBStorage: {
-    getDynasties: async () => copy(h.stored),
-    saveDynasties: async (list) => { h.stored = copy(list) },
-  },
+vi.mock('../../../services/storage', async () => ({
+  indexedDBStorage: (await import('../deviceStoreMock')).deviceStoreMock(h),
   storageService: {},
 }))
 vi.mock('../../../services/dynastyService', async (importOriginal) => {
@@ -66,7 +63,7 @@ export async function mountDynasty(dynasty, { cloud = false, uid = 'owner', shar
   }
   Object.assign(h, {
     slots: [shared ? [] : [start], start], next: 0, user: { uid },
-    stored: cloud ? [] : [copy(start)], seasonWrites: [],
+    dynasties: cloud ? [] : [copy(start)], seasonWrites: [],
     serverPlayers: Object.fromEntries(start.players.map(p => [p.pid, copy(p)])),
   })
   const value = () => { h.next = 0; return DynastyProvider({ children: null }).props.value }

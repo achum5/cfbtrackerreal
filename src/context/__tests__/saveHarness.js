@@ -2,6 +2,7 @@
 // just big enough to call them, an in-memory device store, and a Firestore that
 // records what it is asked to write. Effects don't run.
 import React from 'react'
+import { deviceStoreMock } from './deviceStoreMock'
 
 const clone = (x) => JSON.parse(JSON.stringify(x))
 export const DELETE = '__deleteField__'
@@ -11,10 +12,7 @@ export const cloud = { writes: [], docs: {} }
 export const session = { user: null, isPremium: false }
 
 export const storageMock = {
-  indexedDBStorage: {
-    getDynasties: async () => clone(device.dynasties),
-    saveDynasties: async (list) => { device.dynasties = clone(list) },
-  },
+  indexedDBStorage: deviceStoreMock(device),
   storageService: { isPremium: () => session.isPremium },
 }
 export const authMock = { useAuth: () => ({ ...session, subscription: null }) }

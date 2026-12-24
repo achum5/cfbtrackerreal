@@ -50,6 +50,72 @@ async function maybeSnapshotBackup(dynasties) {
   }
 }
 
+// Reads and changes take turns. A change reads the whole list, edits it and
+// writes it back, so two at once would lose the first one's edit. A turn stops
+// waiting after a while: one wedged read must not block every later save.
+const TURN_WAIT_MS = 10000;
+let lastTurn = Promise.resolve();
+
+function inTurn(job) {
+  let timer;
+  const waited = new Promise((resolve) => { timer = setTimeout(resolve, TURN_WAIT_MS); });
+  const run = Promise.race([lastTurn, waited]).then(() => { clearTimeout(timer); return job(); });
+  lastTurn = run.catch(() => {});
+  return run;
+}
+
+// Every save leaves a new mark here. localStorage tells the other tabs about it
+// at once, and a tab that was asleep can compare it with the last mark it knew.
+export const CHANGE_MARK_KEY = 'cfb-dynasties-changed';
+let changedInAnotherTab = false;
+
+let knownMark = null;
+const readMark = () => {
+  try { return localStorage.getItem(CHANGE_MARK_KEY); } catch { return knownMark; }
+};
+knownMark = readMark();
+
+function checkMark() {
+  const mark = readMark();
+  if (mark !== knownMark) changedInAnotherTab = true;
+  knownMark = mark;
+}
+
+function leaveMark() {
+  checkMark();
+  knownMark = `${Date.now()}-${Math.random()}`;
+  try { localStorage.setItem(CHANGE_MARK_KEY, knownMark); } catch { /* saves are merged without it */ }
+}
+
+// Throws when the store can't be read: "couldn't read" must not look like "empty".
+async function readList() {
+  const dynasties = await dynastyStore.getItem(DYNASTIES_KEY);
+  return (dynasties || []).map(d => ({ ...d, storageType: 'local' }));
+}
+
+async function writeList(dynasties, { allowEmpty = false } = {}) {
+  const list = Array.isArray(dynasties) ? dynasties : [];
+
+  // DATA-LOSS GUARD: refuse to overwrite a non-empty store with an empty
+  // array unless the caller explicitly intends it. Only a genuine "deleted my
+  // last dynasty" / clearAll passes allowEmpty, so blocking the rest is safe.
+  if (list.length === 0 && !allowEmpty) {
+    const existing = await dynastyStore.getItem(DYNASTIES_KEY);
+    if (Array.isArray(existing) && existing.length > 0) {
+      console.error(`[IndexedDB] BLOCKED empty overwrite of ${existing.length} existing dynasties (pass { allowEmpty: true } for an intentional clear).`);
+      throw new Error('Refusing to overwrite existing local dynasties with an empty list');
+    }
+  }
+
+  // Snapshot the good state into the rolling backup ring BEFORE the write,
+  // so even a corrupt write leaves a recoverable prior copy. Throttled and
+  // best-effort — never blocks the real save.
+  await maybeSnapshotBackup(list);
+
+  await dynastyStore.setItem(DYNASTIES_KEY, list);
+  leaveMark();
+}
+
 /**
  * IndexedDB Storage Implementation
  *
@@ -58,19 +124,61 @@ async function maybeSnapshotBackup(dynasties) {
  */
 export const indexedDBStorage = {
   /**
-   * Get all dynasties from IndexedDB
+   * Get all dynasties from IndexedDB. Throws when they can't be read.
+   * @returns {Promise<Array>} Array of dynasty objects
+   */
+  async readDynasties() {
+    return inTurn(readList);
+  },
+
+  /** Whether another tab saved since this one last called readOtherTabSaves(). */
+  changedInAnotherTab() {
+    checkMark();
+    return changedInAnotherTab;
+  },
+
+  async readOtherTabSaves() {
+    changedInAnotherTab = false;
+    try {
+      return await this.readDynasties();
+    } catch (error) {
+      changedInAnotherTab = true;
+      throw error;
+    }
+  },
+
+  /**
+   * Get all dynasties from IndexedDB, or [] when they can't be read.
    * @returns {Promise<Array>} Array of dynasty objects
    */
   async getDynasties() {
     try {
-      log('getDynasties() called');
-      const dynasties = await dynastyStore.getItem(DYNASTIES_KEY);
-      log(`getDynasties() returned ${dynasties?.length || 0} dynasties`);
-      return dynasties || [];
+      const dynasties = await this.readDynasties();
+      log(`getDynasties() returned ${dynasties.length} dynasties`);
+      return dynasties;
     } catch (error) {
       console.error('[IndexedDB] Error getting dynasties:', error);
       return [];
     }
+  },
+
+  /**
+   * Change the stored list: `change` gets what is on disk now and returns the
+   * new list. Nothing is written when every dynasty in it is the one it got.
+   * Use this for every edit; saveDynasties() with a list held in memory drops
+   * what was saved since.
+   * @param {(dynasties: Array) => Array} change
+   * @param {Object} [options] - see saveDynasties
+   * @returns {Promise<Array>} the stored list
+   */
+  async changeDynasties(change, options) {
+    return inTurn(async () => {
+      const current = await readList();
+      const next = change(current);
+      const unchanged = next.length === current.length && next.every((d, i) => d === current[i]);
+      if (!unchanged) await writeList(next, options);
+      return next;
+    });
   },
 
   /**
@@ -83,32 +191,9 @@ export const indexedDBStorage = {
    * @returns {Promise<void>}
    */
   async saveDynasties(dynasties, options = {}) {
-    const { allowEmpty = false } = options;
     try {
-      const list = Array.isArray(dynasties) ? dynasties : [];
-      log(`saveDynasties() called with ${list.length} dynasties`);
-
-      // DATA-LOSS GUARD: refuse to overwrite a non-empty store with an empty
-      // array unless the caller explicitly intends it. getDynasties() returns
-      // [] on a transient read error, and the local update path maps that to
-      // [] and would then persist it here — silently wiping every local
-      // dynasty. Only a genuine "deleted my last dynasty" / clearAll passes
-      // allowEmpty, so blocking the rest is safe.
-      if (list.length === 0 && !allowEmpty) {
-        const existing = await dynastyStore.getItem(DYNASTIES_KEY);
-        if (Array.isArray(existing) && existing.length > 0) {
-          console.error(`[IndexedDB] BLOCKED empty overwrite of ${existing.length} existing dynasties (pass { allowEmpty: true } for an intentional clear).`);
-          throw new Error('Refusing to overwrite existing local dynasties with an empty list');
-        }
-      }
-
-      // Snapshot the good state into the rolling backup ring BEFORE the write,
-      // so even a corrupt write leaves a recoverable prior copy. Throttled and
-      // best-effort — never blocks the real save.
-      await maybeSnapshotBackup(list);
-
-      await dynastyStore.setItem(DYNASTIES_KEY, list);
-      log('saveDynasties() complete');
+      log(`saveDynasties() called with ${dynasties?.length || 0} dynasties`);
+      await inTurn(() => writeList(dynasties, options));
     } catch (error) {
       console.error('[IndexedDB] Error saving dynasties:', error);
       throw error;
@@ -142,13 +227,13 @@ export const indexedDBStorage = {
     if (!snap || !Array.isArray(snap.dynasties)) {
       throw new Error('Backup snapshot not found');
     }
-    const current = await this.getDynasties();
-    const byId = new Map(current.map(d => [String(d.id), d]));
-    for (const d of snap.dynasties) {
-      if (d && d.id != null) byId.set(String(d.id), d);
-    }
-    const merged = [...byId.values()];
-    await this.saveDynasties(merged);
+    await this.changeDynasties(current => {
+      const byId = new Map(current.map(d => [String(d.id), d]));
+      for (const d of snap.dynasties) {
+        if (d && d.id != null) byId.set(String(d.id), d);
+      }
+      return [...byId.values()];
+    });
     return { restored: snap.dynasties.length };
   },
 
@@ -178,9 +263,7 @@ export const indexedDBStorage = {
   async createDynasty(dynasty) {
     try {
       log(`createDynasty() called for "${dynasty.name}"`);
-      const dynasties = await this.getDynasties();
-      dynasties.push(dynasty);
-      await this.saveDynasties(dynasties);
+      await this.changeDynasties(dynasties => [...dynasties, dynasty]);
       log(`createDynasty() complete - id: ${dynasty.id}`);
       return dynasty;
     } catch (error) {
@@ -198,33 +281,34 @@ export const indexedDBStorage = {
   async updateDynasty(dynastyId, updates) {
     try {
       log(`updateDynasty(${dynastyId}) called with keys:`, Object.keys(updates));
-      const dynasties = await this.getDynasties();
-      const index = dynasties.findIndex(d => String(d.id) === String(dynastyId));
+      let updated;
+      await this.changeDynasties(dynasties => {
+        const index = dynasties.findIndex(d => String(d.id) === String(dynastyId));
 
-      if (index === -1) {
-        throw new Error(`Dynasty ${dynastyId} not found`);
-      }
-
-      // Apply updates (supports dot notation for nested fields)
-      const updated = { ...dynasties[index] };
-
-      for (const [key, value] of Object.entries(updates)) {
-        if (key.includes('.')) {
-          // Handle dot notation (e.g., 'preseasonSetup.scheduleEntered')
-          const parts = key.split('.');
-          let obj = updated;
-          for (let i = 0; i < parts.length - 1; i++) {
-            if (!obj[parts[i]]) obj[parts[i]] = {};
-            obj = obj[parts[i]];
-          }
-          obj[parts[parts.length - 1]] = value;
-        } else {
-          updated[key] = value;
+        if (index === -1) {
+          throw new Error(`Dynasty ${dynastyId} not found`);
         }
-      }
 
-      dynasties[index] = updated;
-      await this.saveDynasties(dynasties);
+        // Apply updates (supports dot notation for nested fields)
+        updated = { ...dynasties[index] };
+
+        for (const [key, value] of Object.entries(updates)) {
+          if (key.includes('.')) {
+            // Handle dot notation (e.g., 'preseasonSetup.scheduleEntered')
+            const parts = key.split('.');
+            let obj = updated;
+            for (let i = 0; i < parts.length - 1; i++) {
+              if (!obj[parts[i]]) obj[parts[i]] = {};
+              obj = obj[parts[i]];
+            }
+            obj[parts[parts.length - 1]] = value;
+          } else {
+            updated[key] = value;
+          }
+        }
+
+        return dynasties.map((d, i) => (i === index ? updated : d));
+      });
       log(`updateDynasty(${dynastyId}) complete`);
       return updated;
     } catch (error) {
@@ -241,14 +325,11 @@ export const indexedDBStorage = {
   async deleteDynasty(dynastyId) {
     try {
       log(`deleteDynasty(${dynastyId}) called`);
-      const dynasties = await this.getDynasties();
-      const filtered = dynasties.filter(d => String(d.id) !== String(dynastyId));
-      // Intentional removal — allow the store to reach empty (deleting the
-      // last dynasty). Guarded so an errant read (getDynasties → []) can't
-      // wipe the store under cover of a delete: only proceed to an empty
-      // result when we actually found and removed the target.
-      const removedTarget = filtered.length < dynasties.length;
-      await this.saveDynasties(filtered, { allowEmpty: removedTarget });
+      // allowEmpty: deleting the last dynasty legitimately leaves nothing.
+      await this.changeDynasties(
+        dynasties => dynasties.filter(d => String(d.id) !== String(dynastyId)),
+        { allowEmpty: true }
+      );
       log(`deleteDynasty(${dynastyId}) complete`);
     } catch (error) {
       console.error('[IndexedDB] Error deleting dynasty:', error);
@@ -263,7 +344,7 @@ export const indexedDBStorage = {
   async clearAll() {
     try {
       log('clearAll() called');
-      await dynastyStore.removeItem(DYNASTIES_KEY);
+      await inTurn(() => dynastyStore.removeItem(DYNASTIES_KEY));
       log('clearAll() complete');
     } catch (error) {
       console.error('[IndexedDB] Error clearing data:', error);
@@ -326,15 +407,17 @@ export const indexedDBStorage = {
       const localData = localStorage.getItem('cfb-dynasties');
       if (!localData) return false;
 
-      const existingIndexedDB = await this.getDynasties();
-      if (existingIndexedDB.length > 0) {
+      const dynasties = JSON.parse(localData);
+      let hadData = false;
+      await this.changeDynasties(current => {
+        hadData = current.length > 0;
+        return hadData ? current : dynasties;
+      });
+      if (hadData) {
         // Already have data in IndexedDB, don't overwrite
         console.log('[IndexedDB] Data already exists, skipping migration');
         return false;
       }
-
-      const dynasties = JSON.parse(localData);
-      await this.saveDynasties(dynasties);
 
       // Optionally remove localStorage after successful migration
       // localStorage.removeItem('cfb-dynasties');

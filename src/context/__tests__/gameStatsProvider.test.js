@@ -1,8 +1,8 @@
 import { describe, it, expect, vi } from 'vitest'
-vi.mock('../../services/storage', async () => (await import('./providerHarness.js')).storageMock)
+vi.mock('../../services/storage', async () => (await import('./mountHarness.js')).storageMock)
 vi.mock('../AuthContext', () => ({ useAuth: () => ({ user: null, isPremium: false, subscription: null }) }))
-vi.mock('../../components/ui/Toast', async () => (await import('./providerHarness.js')).toastMock)
-import { mountProvider, stubBrowser, store } from './providerHarness.js'
+vi.mock('../../components/ui/Toast', async () => (await import('./mountHarness.js')).toastMock)
+import { mountProvider, stubBrowser, store } from './mountHarness.js'
 import { DynastyProvider } from '../DynastyContext'
 
 stubBrowser()

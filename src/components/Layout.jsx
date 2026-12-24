@@ -15,6 +15,7 @@ import { useToast, useConfirm } from './ui'
 import { preloadCommonDynastyPages } from '../routes/lazyPages'
 import { isPcAutoDynasty, hasPcDynastySynced } from '../editions'
 import { titleForPath } from '../utils/pageTitle'
+import { isStoredInCloud } from '../utils/dynastyStorage'
 
 // Build-time version stamp injected by vite.config.js. Format is
 // "YYYY.MM.DD-<short-sha>" so every commit produces a distinct value —
@@ -108,7 +109,7 @@ function InitialSyncRequired({ onSync }) {
 export default function Layout({ children }) {
   const location = useLocation()
   const navigate = useNavigate()
-  const { currentDynasty, advanceWeek, advanceToNewSeason, revertWeek, updateDynasty, phaseOverride, setPhaseOverride, advanceReadyInfo, toggleAdvanceReady, isViewOnly, migrateToSubcollections, isPcDynastyDataConfirmed, isPcDynastyDocConfirmed, getPcLoadProgress } = useDynasty()
+  const { currentDynasty, advanceWeek, advanceToNewSeason, revertWeek, updateDynasty, phaseOverride, setPhaseOverride, advanceReadyInfo, toggleAdvanceReady, isViewOnly, migrateToSubcollections, isPcDynastyDataConfirmed, isPcDynastyDocConfirmed, getPcLoadProgress, loadingDynastyId, isDynastyLoaded, blockIfLoading } = useDynasty()
   const [showCfb27SyncModal, setShowCfb27SyncModal] = useState(false)
 
   // Browser-tab title from the route (see utils/pageTitle.js). Player and
@@ -218,6 +219,9 @@ export default function Layout({ children }) {
   // it repeatedly; the gate prevents duplicate calls and the spinner
   // makes it obvious work is happening.
   const [isAdvancing, setIsAdvancing] = useState(false)
+  const dynastyLoaded = !!currentDynasty && isDynastyLoaded(currentDynasty)
+  const isWeekBusy = isAdvancing || (!!currentDynasty && loadingDynastyId === currentDynasty.id)
+  const weekBusyLabel = isAdvancing ? 'Advancing…' : 'Loading…'
   const [readyBusy, setReadyBusy] = useState(false)
   // Auto-advance fires once per advance stamp on the owner's client when every
   // editor is ready. Guarding on the stamp prevents a re-fire loop if the
@@ -365,10 +369,7 @@ export default function Layout({ children }) {
     const dyn = currentDynasty
     if (!dyn?.id || isViewOnly) return
     if (dyn._subcollectionsMigrated) return
-    // Cloud only. A firebase-style id is the same signal updateDynasty uses.
-    const looksLikeFirebaseId = typeof dyn.id === 'string' && dyn.id.length >= 20 && !/^\d+$/.test(dyn.id)
-    const isCloud = dyn.storageType === 'cloud' || looksLikeFirebaseId
-    if (!isCloud) return
+    if (!isStoredInCloud(dyn)) return
     if (subcollectionMigrationAttemptedRef.current.has(dyn.id)) return
     subcollectionMigrationAttemptedRef.current.add(dyn.id)
 
@@ -580,6 +581,7 @@ export default function Layout({ children }) {
       console.log('[Layout:handleAdvanceWeek] Already advancing, ignoring duplicate tap')
       return
     }
+    if (blockIfLoading(currentDynasty.id)) return
 
     // The preview only changes the date shown. Advancing would move the real
     // week, past every check below.
@@ -855,15 +857,15 @@ export default function Layout({ children }) {
   // fire; co-commishes can still advance manually via the button.
   useEffect(() => {
     if (!advanceReadyInfo?.isShared || !advanceReadyInfo?.allReady || !advanceReadyInfo?.isOwner) return
-    if (isAdvancing || phaseOverride) return
+    if (isAdvancing || phaseOverride || !dynastyLoaded) return
     if (autoAdvanceFiredStamp.current === advanceReadyInfo.stamp) return
     autoAdvanceFiredStamp.current = advanceReadyInfo.stamp
     handleAdvanceWeek()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [advanceReadyInfo?.isShared, advanceReadyInfo?.allReady, advanceReadyInfo?.isOwner, advanceReadyInfo?.stamp, isAdvancing, phaseOverride])
+  }, [advanceReadyInfo?.isShared, advanceReadyInfo?.allReady, advanceReadyInfo?.isOwner, advanceReadyInfo?.stamp, isAdvancing, phaseOverride, dynastyLoaded])
 
   const handleRevertWeek = async () => {
-    if (!currentDynasty) return
+    if (!currentDynasty || blockIfLoading(currentDynasty.id)) return
     if (phaseOverride) {
       toast.warning('You are previewing another week. Exit the preview before going back a week.')
       return
@@ -1120,14 +1122,14 @@ export default function Layout({ children }) {
                   <div className="flex items-center">
                     <button
                       onClick={handleAdvanceWeek}
-                      disabled={isAdvancing}
+                      disabled={isWeekBusy}
                       className="p-1.5 sm:p-2 rounded-md hover:bg-surface-3 transition-colors disabled:opacity-60 disabled:cursor-wait"
                       style={{ color: headerText }}
-                      title={isAdvancing ? 'Advancing…' : (advanceReadyInfo?.isShared ? 'Force Advance' : 'Advance Week')}
-                      aria-label={isAdvancing ? 'Advancing week' : 'Advance week'}
-                      aria-busy={isAdvancing}
+                      title={isWeekBusy ? weekBusyLabel : (advanceReadyInfo?.isShared ? 'Force Advance' : 'Advance Week')}
+                      aria-label={isWeekBusy ? weekBusyLabel : 'Advance week'}
+                      aria-busy={isWeekBusy}
                     >
-                      {isAdvancing ? (
+                      {isWeekBusy ? (
                         // Spinner — gives mobile users feedback during the
                         // slow end-of-season → next-season transition that
                         // used to look frozen.
@@ -1143,7 +1145,7 @@ export default function Layout({ children }) {
                     </button>
                     <button
                       onClick={() => setShowWeekDropdown(!showWeekDropdown)}
-                      disabled={isAdvancing}
+                      disabled={isWeekBusy}
                       className="p-1 rounded-md hover:bg-surface-3 transition-colors -ml-1 disabled:opacity-60 disabled:cursor-wait"
                       style={{ color: headerText }}
                       aria-label="Week menu"

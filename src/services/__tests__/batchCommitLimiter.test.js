@@ -35,11 +35,13 @@ function deferredBatch(tracker) {
 
 const flush = () => new Promise((r) => setTimeout(r, 0))
 
+const oneOfMany = { oneOfMany: true }
+
 describe('commitBatch concurrency limiter', () => {
   it('never runs more than 3 commits at once and still runs them all', async () => {
     const tracker = { inFlight: 0, peak: 0 }
     const batches = Array.from({ length: 12 }, () => deferredBatch(tracker))
-    const all = Promise.all(batches.map((b) => commitBatch(b)))
+    const all = Promise.all(batches.map((b) => commitBatch(b, oneOfMany)))
 
     await flush()
     expect(tracker.peak).toBe(3)
@@ -56,10 +58,21 @@ describe('commitBatch concurrency limiter', () => {
     expect(tracker.peak).toBe(3)
   })
 
+  it('a save that is one batch never waits, however many are unanswered', async () => {
+    const tracker = { inFlight: 0, peak: 0 }
+    const many = Array.from({ length: 5 }, () => deferredBatch(tracker))
+    const jobs = Promise.all(many.map((b) => commitBatch(b, oneOfMany)))
+    const single = deferredBatch(tracker)
+    const p = commitBatch(single)
+    expect(tracker.inFlight).toBe(4)
+    for (const b of [single, ...many]) b.settle.resolve('ok')
+    await expect(Promise.all([p, jobs])).resolves.toHaveLength(2)
+  })
+
   it('runs a lone commit immediately without queueing', async () => {
     const tracker = { inFlight: 0, peak: 0 }
     const b = deferredBatch(tracker)
-    const p = commitBatch(b)
+    const p = commitBatch(b, oneOfMany)
     await flush()
     expect(tracker.inFlight).toBe(1)
     b.settle.resolve('done')
@@ -69,7 +82,7 @@ describe('commitBatch concurrency limiter', () => {
   it('releases the slot when a commit rejects, so the queue keeps draining', async () => {
     const tracker = { inFlight: 0, peak: 0 }
     const batches = Array.from({ length: 5 }, () => deferredBatch(tracker))
-    const results = batches.map((b) => commitBatch(b).then(() => 'ok', () => 'failed'))
+    const results = batches.map((b) => commitBatch(b, oneOfMany).then(() => 'ok', () => 'failed'))
 
     await flush()
     // Fail every one of the first three; a leaked slot here would deadlock
@@ -87,7 +100,7 @@ describe('commitBatch concurrency limiter', () => {
   it('rejects the caller with the underlying error rather than swallowing it', async () => {
     const tracker = { inFlight: 0, peak: 0 }
     const b = deferredBatch(tracker)
-    const p = commitBatch(b)
+    const p = commitBatch(b, oneOfMany)
     await flush()
     b.settle.reject(new Error('write stream exhausted'))
     await expect(p).rejects.toThrow('write stream exhausted')

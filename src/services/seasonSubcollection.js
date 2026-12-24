@@ -41,6 +41,7 @@ import {
 } from 'firebase/firestore'
 import { db } from '../config/firebase'
 import { isDocTooLargeError } from '../utils/firestoreErrors'
+import { stampOwnSave } from '../utils/ownSaves'
 
 const DYNASTIES_COLLECTION = 'dynasties'
 const SEASONS_SUBCOLLECTION = 'seasons'
@@ -665,7 +666,7 @@ export async function replaceSeasonConferenceDivisions(dynastyId, year, division
   const batch = writeBatch(db)
   batch.set(ref, { year: yearNum }, { merge: true })
   batch.update(ref, { conferenceDivisions: clean })
-  batch.update(mainDocRef, { lastModified: Date.now() })
+  batch.update(mainDocRef, { lastModified: stampOwnSave() })
   await batch.commit()
 }
 
@@ -702,7 +703,7 @@ export async function writeSeasonalUpdate(dynastyId, byYear) {
     const commitChunk = async () => {
       const batch = writeBatch(db)
       for (const { ref, data } of chunk) batch.set(ref, data, { merge: true })
-      if (i + BATCH_LIMIT >= writes.length) batch.update(mainDocRef, { lastModified: Date.now() })
+      if (i + BATCH_LIMIT >= writes.length) batch.update(mainDocRef, { lastModified: stampOwnSave() })
       await batch.commit()
     }
     try {

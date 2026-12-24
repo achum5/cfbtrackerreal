@@ -1,10 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 const saves = vi.hoisted(() => ({ players: [], removed: [] }))
-vi.mock('../../services/storage', async () => (await import('./providerHarness.js')).storageMock)
+vi.mock('../../services/storage', async () => (await import('./mountHarness.js')).storageMock)
 vi.mock('../AuthContext', () => ({ useAuth: () => ({ user: { uid: 'u1' }, isPremium: true, subscription: null }) }))
-vi.mock('../../components/ui/Toast', async () => (await import('./providerHarness.js')).toastMock)
-vi.mock('../../config/firebase', async () => (await import('./providerHarness.js')).firebaseConfigMock)
-vi.mock('firebase/firestore', async (original) => (await import('./providerHarness.js')).firestoreMock(await original()))
+vi.mock('../../components/ui/Toast', async () => (await import('./mountHarness.js')).toastMock)
+vi.mock('../../config/firebase', async () => (await import('./mountHarness.js')).firebaseConfigMock)
+vi.mock('firebase/firestore', async (original) => (await import('./mountHarness.js')).firestoreMock(await original()))
 vi.mock('../../services/dynastyService', async (original) => {
   const real = await original()
   const stub = {}
@@ -18,7 +18,7 @@ vi.mock('../../services/dynastyService', async (original) => {
   stub.deletePlayerFromSubcollection = async (id, pid) => { saves.removed.push(Number(pid)) }
   return stub
 })
-import { mountProvider, stubBrowser } from './providerHarness.js'
+import { mountProvider, stubBrowser } from './mountHarness.js'
 import { DynastyProvider, buildRecruitingCommitmentRemoval, getRecruitingCommitments } from '../DynastyContext'
 
 stubBrowser()

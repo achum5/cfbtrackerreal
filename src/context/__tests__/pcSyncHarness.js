@@ -3,15 +3,13 @@
 // builders for the rows the save parser returns. Doesn't import the provider:
 // it is loaded from the mocks the provider itself waits for.
 import React from 'react'
+import { deviceStoreMock } from './deviceStoreMock'
 import { initializeDynastyTeams, getTidFromTeamName } from '../../data/teamRegistry'
 
 const clone = (x) => JSON.parse(JSON.stringify(x))
 const store = { dynasties: [] }
 export const storageMock = {
-  indexedDBStorage: {
-    getDynasties: async () => clone(store.dynasties),
-    saveDynasties: async (list) => { store.dynasties = clone(list) },
-  },
+  indexedDBStorage: deviceStoreMock(store),
   storageService: {},
 }
 
