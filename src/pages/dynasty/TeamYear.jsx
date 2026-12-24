@@ -49,6 +49,7 @@ import { getCoachStints } from '../../data/coachStats'
 import { getRivalryTrophyForTeams } from '../../utils/trophyEngine'
 import { weekNumberLabel } from '../../utils/weekLabel'
 import { computeLiveHonorsByPid, mergeHonorLists, matchHonorToPlayer } from '../../utils/honorMatch'
+import { savedStandingsAreFuller } from '../../utils/savedStandings'
 import TeamOutlook from '../../components/TeamOutlook'
 import RivalriesTab from '../../components/RivalriesTab'
 import { composeTitle } from '../../utils/pageTitle'
@@ -1597,8 +1598,14 @@ export default function TeamYear() {
     // 1) Prefer saved conference standings when they've been entered.
     for (const confTeams of Object.values(yearStandings)) {
       if (!Array.isArray(confTeams)) continue
-      const inConf = confTeams.some(t => t && ((t.tid || resolveTid(t.team, teamsSource)) === tid))
+      const rowTid = (t) => t.tid || resolveTid(t.team, teamsSource)
+      const inConf = confTeams.some(t => t && rowTid(t) === tid)
       if (!inConf) continue
+      if (savedStandingsAreFuller(confTeams, t => calculateTeamRecordFromGames(currentDynasty, Number(rowTid(t)), selectedYear))) {
+        const ranked = confTeams.filter(t => t?.rank != null).sort((a, b) => a.rank - b.rank)
+        const idx = ranked.findIndex(t => rowTid(t) === tid)
+        return idx >= 0 ? idx + 1 : null
+      }
       const hasConfData = confTeams.some(t => t && ((t.confWins || 0) + (t.confLosses || 0) > 0))
       if (!hasConfData) break // fall through to the games-based computation
       const ranked = [...confTeams].filter(Boolean).sort(sortByConf)

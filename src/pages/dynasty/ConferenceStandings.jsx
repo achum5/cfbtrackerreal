@@ -11,6 +11,7 @@ import ConferencesModal from '../../components/ConferencesModal'
 import { conferenceTeams as DEFAULT_CONFERENCE_TEAMS } from '../../data/conferenceTeams'
 import { isPcAutoDynasty } from '../../editions'
 import { getConferenceTrophy } from '../../utils/trophyEngine'
+import { savedStandingsAreFuller, isConfRecordUnknown } from '../../utils/savedStandings'
 import {
   PageHero,
   Card,
@@ -451,6 +452,8 @@ function ConferenceStandings() {
     const liveLosses = recordFromHelper ? recordFromHelper.losses : (team.losses || 0)
     const liveConfWins = recordFromHelper ? (recordFromHelper.confWins || 0) : (team.confWins || 0)
     const liveConfLosses = recordFromHelper ? (recordFromHelper.confLosses || 0) : (team.confLosses || 0)
+    const confUnknown = isConfRecordUnknown(
+      { wins: liveWins, losses: liveLosses, confWins: liveConfWins, confLosses: liveConfLosses }, calc)
     // PF/PA aren't on the helper's return shape — pick them with the
     // same coverage rule: live calc wins when it covers as many
     // games as the helper turned up, else use the standings row.
@@ -529,14 +532,16 @@ function ConferenceStandings() {
         <span
           className="text-sm font-display tabular flex-shrink-0 text-right whitespace-nowrap"
           style={{ width: '120px', color: txt, textShadow: '0 1px 2px rgba(0,0,0,0.3)' }}
-          title={`${liveWins}-${liveLosses} overall ${liveConfWins}-${liveConfLosses} conference`}
+          title={`${liveWins}-${liveLosses} overall${confUnknown ? '' : ` ${liveConfWins}-${liveConfLosses} conference`}`}
         >
           <span className="font-black tabular-nums">
             {liveWins}<span style={{ opacity: 0.55, fontWeight: 400 }}>–</span>{liveLosses}
           </span>
-          <span className="font-normal tabular-nums ml-1.5" style={{ opacity: 0.7 }}>
-            ({liveConfWins}<span style={{ opacity: 0.6 }}>–</span>{liveConfLosses})
-          </span>
+          {!confUnknown && (
+            <span className="font-normal tabular-nums ml-1.5" style={{ opacity: 0.7 }}>
+              ({liveConfWins}<span style={{ opacity: 0.6 }}>–</span>{liveConfLosses})
+            </span>
+          )}
         </span>
 
         <div className="relative flex-shrink-0 group/diff">
@@ -731,9 +736,8 @@ function ConferenceStandings() {
             </div>
             {(() => {
               // Re-sort by live games[]-derived record so the standings
-              // reorder as weekly scores come in. Falls back to the saved
-              // rank when no team in the conference has any game data
-              // for the year (e.g. a future season the user is browsing).
+              // reorder as weekly scores come in. Entered standings that
+              // cover more games than are logged keep their saved order.
               const teamsSrc = currentDynasty?.teams || currentDynasty?.customTeams
               // Find a team's MOST RECENT national rank for the displayed
               // year by walking their rankByWeek and picking the highest
@@ -792,39 +796,40 @@ function ConferenceStandings() {
                   _liveConfLosses: helperRec ? (helperRec.confLosses || 0) : (t.confLosses || 0),
                   _liveDiff: liveDiff,
                   _liveNationalRank: getLatestNationalRank(tid), // null = unranked
-                  _isLive: !!helperRec,
                 }
               })
-              const anyLive = enriched.some(t => t._isLive)
               // Sort by conference record first (the primary standings
               // metric in CFB), then overall record. When records are
               // identical we use national ranking as the next tiebreaker
               // (lower number wins; ranked teams beat unranked teams) —
               // this matches how SEC/B1G/etc publish standings when two
               // teams are tied. Point differential is the final fallback.
-              const sortFn = anyLive
-                ? (a, b) => {
-                    if (b._liveConfWins !== a._liveConfWins) return b._liveConfWins - a._liveConfWins
-                    if (a._liveConfLosses !== b._liveConfLosses) return a._liveConfLosses - b._liveConfLosses
-                    if (b._liveWins !== a._liveWins) return b._liveWins - a._liveWins
-                    if (a._liveLosses !== b._liveLosses) return a._liveLosses - b._liveLosses
-                    // National-ranking tiebreaker. null = unranked. A
-                    // ranked team always beats an unranked team; between
-                    // two ranked teams the lower rank number wins.
-                    const aRank = a._liveNationalRank
-                    const bRank = b._liveNationalRank
-                    if (aRank != null && bRank == null) return -1
-                    if (aRank == null && bRank != null) return 1
-                    if (aRank != null && bRank != null && aRank !== bRank) return aRank - bRank
-                    if (b._liveDiff !== a._liveDiff) return b._liveDiff - a._liveDiff
-                    return 0
-                  }
-                : (a, b) => (a.rank || 0) - (b.rank || 0)
+              const byRecord = (a, b) => {
+                if (b._liveConfWins !== a._liveConfWins) return b._liveConfWins - a._liveConfWins
+                if (a._liveConfLosses !== b._liveConfLosses) return a._liveConfLosses - b._liveConfLosses
+                if (b._liveWins !== a._liveWins) return b._liveWins - a._liveWins
+                if (a._liveLosses !== b._liveLosses) return a._liveLosses - b._liveLosses
+                // National-ranking tiebreaker. null = unranked. A
+                // ranked team always beats an unranked team; between
+                // two ranked teams the lower rank number wins.
+                const aRank = a._liveNationalRank
+                const bRank = b._liveNationalRank
+                if (aRank != null && bRank == null) return -1
+                if (aRank == null && bRank != null) return 1
+                if (aRank != null && bRank != null && aRank !== bRank) return aRank - bRank
+                if (b._liveDiff !== a._liveDiff) return b._liveDiff - a._liveDiff
+                return 0
+              }
+              const useSavedOrder = savedStandingsAreFuller(list,
+                t => getCachedRecord(t.tid != null ? Number(t.tid) : resolveTidLive(t.team)).calc)
+              const sortFn = useSavedOrder
+                ? (a, b) => ((a.rank ?? 999) - (b.rank ?? 999)) || byRecord(a, b)
+                : byRecord
               return enriched.sort(sortFn).map((team, idx) => (
                 <TeamRow
                   key={team.tid ?? `${team.team}-${idx}`}
                   team={team}
-                  rank={anyLive ? idx + 1 : (team.rank || idx + 1)}
+                  rank={idx + 1}
                 />
               ))
               }
