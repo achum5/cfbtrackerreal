@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { findSlotGameIndex, resolveSlotSides } from '../cfpBracketEdit'
+import { findSlotGameIndex, resolveSlotSides, seedsFromBracketGames } from '../cfpBracketEdit'
 
 const game = (team1Tid, team2Tid, team1Score = null, team2Score = null) => ({ team1Tid, team2Tid, team1Score, team2Score })
 const won = (team, out) => ({ team, out })
@@ -40,5 +40,21 @@ describe('resolveSlotSides', () => {
     expect(resolveSlotSides(game(BYE, 8), [won(8, 9), { team: BYE }], [undefined, 12])).toEqual([BYE, 12])
     expect(resolveSlotSides(game(BYE, 8), [won(8, 9), { team: BYE }], [undefined, null])).toEqual([BYE, null])
     expect(resolveSlotSides(null, [won(8, 9), { team: BYE }], [BYE])).toEqual([BYE, 8])
+  })
+})
+
+describe('seedsFromBracketGames', () => {
+  it('reads each seed from its own slot, whichever side the bye seed is on', () => {
+    const at = (cfpSlot, team1Tid, team2Tid, over) => ({ cfpSlot, year: 2030, team1Tid, team2Tid, ...over })
+    const seeds = seedsFromBracketGames([
+      at('cfpqf1', 108, 101), at('cfpqf2', 104, null),
+      at('cfpfr1', 105, 112), at('cfpfr2', 109, 108, { homeTeamTid: 108 }), at('cfpfr3', 106, 111), at('cfpfr4', 107, 110),
+      at('cfpqf3', 55, 56, { year: 2029 }),
+    ], 2030)
+    expect(seeds.map((s) => [s.seed, s.tid])).toEqual([1, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((n) => [n, 100 + n]))
+  })
+
+  it('has nothing to say without bracket games', () => {
+    expect(seedsFromBracketGames([{ id: 'r', year: 2030, week: 1 }], 2030)).toBeNull()
   })
 })
