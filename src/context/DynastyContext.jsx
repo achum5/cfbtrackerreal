@@ -88,7 +88,7 @@ const ALL_SEASONAL_FIELD_NAMES = [...PER_YEAR_FIELDS, ...PER_TEAM_YEAR_FIELDS]
 import { normalizeLeavingReason } from '../utils/leavingReason'
 import { runMigrations } from '../migrations'
 import { nextFreePid } from '../api/pids'
-import { rollOverRosterAtYearFlip, appendAutoGraduatedToLeavingStores, advanceSeasonPlayers, revertRosterYearFlip } from '../api/seasonRollover'
+import { rollOverRosterAtYearFlip, appendAutoGraduatedToLeavingStores, removeAutoGraduatedFromLeavingStores, advanceSeasonPlayers, revertRosterYearFlip } from '../api/seasonRollover'
 import { LAST_REGULAR_SEASON_WEEK } from '../utils/seasonCalendar'
 import { hasExhaustedEligibility } from '../utils/graduatingSeniors'
 import { isPendingRecruit } from '../utils/recruitStatus'
@@ -17226,7 +17226,10 @@ export function DynastyProvider({ children }) {
   const revertWeek = async (dynastyId) => {
     if (blockIfReadOnly(dynastyId, 'revert week')) return
     if (blockIfNotCommish(dynastyId, 'revert the week')) return
-    const dynasty = dynasties.find(d => d.id === dynastyId)
+    // A league shared with this user isn't in `dynasties`
+    const dynasty = (String(currentDynasty?.id) === String(dynastyId))
+      ? currentDynasty
+      : dynasties.find(d => d.id === dynastyId)
     if (!dynasty) return
 
     // Lock the listener so an in-flight Firestore tick can't clobber the
@@ -17884,8 +17887,16 @@ export function DynastyProvider({ children }) {
           'transferred_out', 'departure', 'entered_portal', 'transfer',
         ])
         const v2DepartureShapes = new Set(['graduated', 'pro_draft', 'transfer_out'])
+        // Only the players on the lists being cleared. Departures recorded for
+        // other teams' players were entered elsewhere and stay.
+        const clearedRows = [...getPlayersLeaving(dynasty, teamTid, year), ...getDraftResults(dynasty, teamTid, year)]
+        const clearedPids = new Set(clearedRows.map(row => row?.pid).filter(pid => pid != null).map(String))
+        const clearedNames = new Set(clearedRows.filter(row => row?.pid == null).map(row => normalizePlayerName(row?.playerName ?? row?.name)).filter(Boolean))
+        const wasCleared = (p) => clearedPids.has(String(p.pid))
+          || (clearedNames.has(normalizePlayerName(p.name)) && isPlayerOnRoster(p, teamTid, year, dynasty))
         const playersForCleanup = dynasty.players || []
         const cleanedPlayers = playersForCleanup.map(p => {
+          if (!wasCleared(p)) return p
           const mvForYear =
             p.movementByYear?.[year] || p.movementByYear?.[String(year)]
           const isAdvanceWritten = mvForYear && (
@@ -18119,23 +18130,29 @@ export function DynastyProvider({ children }) {
         // modal wrote at wk7 (year-keyed by the post-flip year).
         const trainingYear = currentYear
         let basePlayers = dynasty.players || []
-        const trainingResults = dynasty.trainingResultsByYear?.[trainingYear]
-          || dynasty.trainingResultsByYear?.[String(trainingYear)]
-          || []
-        if (Array.isArray(trainingResults) && trainingResults.length > 0) {
+        // Every controlled team keeps its own list; the per-year one is
+        // whichever team saved last (all there is on older saves).
+        const teamsWithResults = Object.entries(dynasty.teams || {})
+          .filter(([, team]) => Array.isArray(team?.byYear?.[trainingYear]?.trainingResults))
+        const lastSavedResults = dynasty.trainingResultsByYear?.[trainingYear]
+        const trainingResults = [
+          ...teamsWithResults.flatMap(([, team]) => team.byYear[trainingYear].trainingResults),
+          ...(Array.isArray(lastSavedResults) ? lastSavedResults : []),
+        ]
+        if (trainingResults.length > 0) {
+          // Rows name the player by pid; older ones only by name, matched the
+          // way the save matched them (normalizePlayerName).
+          const pastByPid = new Map()
           const pastByName = new Map()
           for (const r of trainingResults) {
-            if (!r?.playerName) continue
-            // Match the WRITER's normalization (handleTrainingResultsSave uses
-            // normalizePlayerName) so names with curly apostrophes / double
-            // spaces (e.g. De'Andre) restore correctly instead of leaving
-            // player.overall stuck at the post-training value.
-            pastByName.set(normalizePlayerName(r.playerName), r.pastOverall ?? null)
+            if (r?.pid != null) pastByPid.set(String(r.pid), r.pastOverall ?? null)
+            else if (r?.playerName) pastByName.set(normalizePlayerName(r.playerName), r.pastOverall ?? null)
           }
           basePlayers = basePlayers.map(p => {
             const norm = normalizePlayerName(p.name || '')
-            if (!pastByName.has(norm)) return p
-            const past = pastByName.get(norm)
+            const byPid = pastByPid.has(String(p.pid))
+            if (!byPid && !pastByName.has(norm)) return p
+            const past = byPid ? pastByPid.get(String(p.pid)) : pastByName.get(norm)
             const nextOverallByYear = { ...(p.overallByYear || {}) }
             delete nextOverallByYear[trainingYear]
             delete nextOverallByYear[String(trainingYear)]
@@ -18144,29 +18161,21 @@ export function DynastyProvider({ children }) {
             return restored
           })
         }
-        // Clear the training-results stores (year-keyed + tid-keyed) + recruit overalls.
+        // Clear the training-results stores (year-keyed + tid-keyed).
         if (dynasty.trainingResultsByYear) {
           additionalUpdates.trainingResultsByYear = deleteYearKeys(
             dynasty.trainingResultsByYear, trainingYear
           )
         }
-        if (teamTid && dynasty.teams?.[teamTid]?.byYear?.[trainingYear]) {
-          const existingTeams = dynasty.teams
-          const existingTeamData = existingTeams[teamTid] || {}
-          const existingByYear = existingTeamData.byYear || {}
-          const existingYearData = existingByYear[trainingYear] || {}
-          if (existingYearData.trainingResults) {
-            additionalUpdates.teams = {
-              ...(additionalUpdates.teams || existingTeams),
-              [teamTid]: {
-                ...existingTeamData,
-                byYear: {
-                  ...existingByYear,
-                  [trainingYear]: { ...existingYearData, trainingResults: null }
-                }
-              }
+        if (teamsWithResults.length > 0) {
+          const nextTeams = { ...dynasty.teams }
+          for (const [tid, team] of teamsWithResults) {
+            nextTeams[tid] = {
+              ...team,
+              byYear: { ...team.byYear, [trainingYear]: { ...team.byYear[trainingYear], trainingResults: null } },
             }
           }
+          additionalUpdates.teams = nextTeams
         }
         // NOTE: do NOT clear recruitOverallsByYear here. Recruit Overalls is a
         // Signing-Day (wk6) task keyed under the ending year S, not Training-
@@ -18204,11 +18213,13 @@ export function DynastyProvider({ children }) {
 
         // The per-player inverse lives in src/api/seasonRollover.js next to the
         // flip it undoes, so the pair is round-trip tested over a fixture.
-        const { players: updatedPlayers } = revertRosterYearFlip(dynasty, { newSeasonYear, previousSeasonYear, teamTid, teamAbbr })
+        const { players: updatedPlayers } = revertRosterYearFlip(dynasty, { newSeasonYear, previousSeasonYear })
 
         if (updatedPlayers.some((p, i) => p !== players[i])) {
           additionalUpdates.players = updatedPlayers
         }
+
+        Object.assign(additionalUpdates, removeAutoGraduatedFromLeavingStores(dynasty, previousSeasonYear))
 
         // Clear class progression marker
         additionalUpdates.classProgressionDoneForYear = null
@@ -18311,13 +18322,15 @@ export function DynastyProvider({ children }) {
     // stats may have been touched by advanceToNewSeason side effects).
     const extraYearToResync = (prevYear !== currentYear) ? prevYear : null
 
+    // Cleared entries are expressed by leaving them out, and a cloud save
+    // merges unless told a field is being replaced.
     await updateDynasty(dynastyId, {
       currentWeek: prevWeek,
       currentPhase: prevPhase,
       currentYear: prevYear,
       games: updatedGames,
       ...additionalUpdates
-    })
+    }, { replaceSeasonal: Object.keys(additionalUpdates).filter(key => !key.includes('.')) })
 
     if (yearToResync != null) {
       try {
