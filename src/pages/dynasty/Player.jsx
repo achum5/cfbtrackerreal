@@ -1016,7 +1016,8 @@ function PlayerInner() {
           yds: receiving.yds ?? receiving.yards ?? 0,
           td: receiving.td ?? receiving.touchdowns ?? 0,
           lng: receiving.lng ?? receiving.long ?? 0,
-          drops: receiving.drops ?? 0
+          drops: receiving.drops ?? 0,
+          rac: receiving.rac ?? receiving.rAC ?? 0
         } : null,
         blocking: blocking ? {
           pancakes: blocking.pancakes ?? 0,
@@ -1029,7 +1030,6 @@ function PlayerInner() {
           sacks: defensive.sacks ?? 0,
           int: defensive.int ?? 0,
           intYds: defensive.intYds ?? 0,
-          intTd: defensive.intTd ?? 0,
           pdef: defensive.pd ?? defensive.pdef ?? defensive.deflections ?? 0,
           ff: defensive.ff ?? 0,
           fr: defensive.fr ?? 0,
@@ -1488,7 +1488,7 @@ function PlayerInner() {
   const careerRushing = hasStats.rushing ? calculateCareerTotals(yearByYearStats, 'rushing', ['car', 'yds', 'td', 'lng', 'fum', 'bt', 'yac', 'twentyPlus']) : null
   const careerReceiving = hasStats.receiving ? calculateCareerTotals(yearByYearStats, 'receiving', ['rec', 'yds', 'td', 'lng', 'drops', 'rac']) : null
   const careerBlocking = hasStats.blocking ? calculateCareerTotals(yearByYearStats, 'blocking', ['sacksAllowed']) : null
-  const careerDefensive = hasStats.defensive ? calculateCareerTotals(yearByYearStats, 'defensive', ['solo', 'ast', 'tfl', 'sacks', 'int', 'intYds', 'intTd', 'pdef', 'ff', 'fr']) : null
+  const careerDefensive = hasStats.defensive ? calculateCareerTotals(yearByYearStats, 'defensive', ['solo', 'ast', 'tfl', 'sacks', 'int', 'intYds', 'td', 'pdef', 'ff', 'fr']) : null
   const careerKicking = hasStats.kicking ? calculateCareerTotals(yearByYearStats, 'kicking', ['fgm', 'fga', 'lng', 'xpm', 'xpa']) : null
   const careerPunting = hasStats.punting ? calculateCareerTotals(yearByYearStats, 'punting', ['punts', 'yds', 'lng', 'in20', 'tb']) : null
   const careerKickReturn = hasStats.kickReturn ? calculateCareerTotals(yearByYearStats, 'kickReturn', ['ret', 'yds', 'td', 'lng']) : null
@@ -2722,7 +2722,7 @@ function PlayerInner() {
                         { k: 'ff', label: 'FF', get: y => y.defensive?.ff ?? 0 },
                         { k: 'td', label: 'TD', get: y => y.defensive?.td ?? 0 },
                       ],
-                      totalRow: [totals.defense.tkl, totals.defense.tfl, totals.defense.sacks, totals.defense.int, totals.defense.ff, '-']
+                      totalRow: [totals.defense.tkl, totals.defense.tfl, totals.defense.sacks, totals.defense.int, totals.defense.ff, careerDefensive?.td ?? '-']
                     },
                     { key: 'kicking', label: 'Kicking', has: totals.hasKicking,
                       columns: [
@@ -4575,7 +4575,7 @@ function PlayerInner() {
                 // Sort by selected column
                 const defenseYears = sortStatYears(defenseYearsUnsorted, 'defense', (y, col) => {
                   const d = y.defensive
-                  const statMap = { solo: d?.solo, ast: d?.ast, tfl: d?.tfl, sck: d?.sacks, int: d?.int, intYd: d?.intYds, td: d?.intTd, pd: d?.pdef, ff: d?.ff, fr: d?.fr, av: y.av }
+                  const statMap = { solo: d?.solo, ast: d?.ast, tfl: d?.tfl, sck: d?.sacks, int: d?.int, intYd: d?.intYds, td: d?.td, pd: d?.pdef, ff: d?.ff, fr: d?.fr, av: y.av }
                   if (col === 'tot') return (d?.solo || 0) + (d?.ast || 0)
                   return statMap[col] ?? 0
                 })
@@ -4638,7 +4638,7 @@ function PlayerInner() {
                                 <td className="px-2 py-2 text-right font-semibold tabular-nums" style={{ color: 'var(--text-primary)' }}>{y.defensive.sacks}</td>
                                 <td className="px-2 py-2 text-right tabular-nums" style={{ color: 'var(--text-primary)' }}>{y.defensive.int}</td>
                                 <td className="px-2 py-2 text-right tabular-nums" style={{ color: 'var(--text-primary)' }}>{y.defensive.intYds}</td>
-                                <td className="px-2 py-2 text-right tabular-nums" style={{ color: 'var(--text-primary)' }}>{y.defensive.intTd}</td>
+                                <td className="px-2 py-2 text-right tabular-nums" style={{ color: 'var(--text-primary)' }}>{y.defensive.td}</td>
                                 <td className="px-2 py-2 text-right tabular-nums" style={{ color: 'var(--text-primary)' }}>{y.defensive.pdef}</td>
                                 <td className="px-2 py-2 text-right tabular-nums" style={{ color: 'var(--text-primary)' }}>{y.defensive.ff}</td>
                                 <td className="px-2 py-2 text-right tabular-nums" style={{ color: 'var(--text-primary)' }}>{y.defensive.fr}</td>
@@ -4663,7 +4663,7 @@ function PlayerInner() {
                           <td className="px-2 py-2 text-right font-bold" style={{ color: primaryText }}>{careerDefensive.sacks}</td>
                           <td className="px-2 py-2 text-right font-semibold" style={{ color: primaryText }}>{careerDefensive.int}</td>
                           <td className="px-2 py-2 text-right tabular-nums" style={{ color: primaryText }}>{careerDefensive.intYds}</td>
-                          <td className="px-2 py-2 text-right font-semibold" style={{ color: primaryText }}>{careerDefensive.intTd}</td>
+                          <td className="px-2 py-2 text-right font-semibold" style={{ color: primaryText }}>{careerDefensive.td}</td>
                           <td className="px-2 py-2 text-right tabular-nums" style={{ color: primaryText }}>{careerDefensive.pdef}</td>
                           <td className="px-2 py-2 text-right tabular-nums" style={{ color: primaryText }}>{careerDefensive.ff}</td>
                           <td className="px-2 py-2 text-right tabular-nums" style={{ color: primaryText }}>{careerDefensive.fr}</td>

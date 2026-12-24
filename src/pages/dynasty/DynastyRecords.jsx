@@ -351,7 +351,7 @@ export default function DynastyRecords() {
         const yearStats = playerOwnStats[yearStr] || playerOwnStats[year]
         if (!yearStats) return
 
-        const hasAnyStats = yearStats.gamesPlayed ||
+        const hasAnyStats = yearStats.gamesPlayed || yearStats.snapsPlayed ||
           yearStats.passing || yearStats.rushing || yearStats.receiving ||
           yearStats.defense || yearStats.kicking || yearStats.punting ||
           yearStats.kickReturn || yearStats.puntReturn
@@ -363,6 +363,7 @@ export default function DynastyRecords() {
           name: player.name,
           year,
           gamesPlayed: yearStats.gamesPlayed || 0,
+          snapsPlayed: yearStats.snapsPlayed || 0,
           passing: yearStats.passing || null,
           rushing: yearStats.rushing || null,
           receiving: yearStats.receiving || null,
@@ -511,6 +512,8 @@ export default function DynastyRecords() {
           punting: ps.punting,
           kickReturn: ps.kickReturn,
           puntReturn: ps.puntReturn,
+          // Linemen are scored mostly on snaps.
+          snapsPlayed: ps.snapsPlayed,
         }
 
         const seasonAv = computeSeasonAV(yearStats, positionForYear)

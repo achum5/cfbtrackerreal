@@ -178,6 +178,13 @@ function getTop3Awards(player) {
   return result
 }
 
+const tacklesOf = (season) => (Number(season.defense?.soloTkl) || 0) + (Number(season.defense?.astTkl) || 0)
+
+function puntAverage(seasons) {
+  const total = (field) => seasons.reduce((sum, ys) => sum + (Number(ys.punting?.[field]) || 0), 0)
+  return total('punts') > 0 ? total('yds') / total('punts') : 0
+}
+
 // Top 3 stats from the player's peak OVR season
 function getBestSeasonStats(player) {
   const overallByYear = player.overallByYear || {}
@@ -222,13 +229,13 @@ function getBestSeasonStats(player) {
     if (pancakes > 0) stats.push(`${pancakes} Pancakes`)
   } else if (['DT','NT','DL','DE','LEDG','REDG','EDGE','LE','RE'].includes(pos)) {
     const sacks = ys.defense?.sacks ?? 0
-    const tck   = ys.defense?.tck   ?? ys.defense?.tackles ?? 0
+    const tck   = tacklesOf(ys)
     const tfl   = ys.defense?.tfl   ?? ys.defense?.tacklesForLoss ?? 0
     if (sacks > 0) stats.push(`${sacks} Sacks`)
     if (tck   > 0) stats.push(`${tck} Tckl`)
     if (tfl   > 0) stats.push(`${tfl} TFL`)
   } else if (['LB','OLB','MLB','ILB','SAM','WILL','MIKE','LOLB','ROLB'].includes(pos)) {
-    const tck   = ys.defense?.tck   ?? ys.defense?.tackles ?? 0
+    const tck   = tacklesOf(ys)
     const sacks = ys.defense?.sacks ?? 0
     const ints  = ys.defense?.int   ?? ys.defense?.interceptions ?? 0
     if (tck   > 0) stats.push(`${tck} Tckl`)
@@ -236,7 +243,7 @@ function getBestSeasonStats(player) {
     if (ints  > 0) stats.push(`${ints} INT`)
   } else if (['CB', 'FS', 'SS', 'S', 'DB'].includes(pos)) {
     const ints = ys.defense?.int ?? ys.defense?.interceptions ?? 0
-    const tck  = ys.defense?.tck ?? ys.defense?.tackles       ?? 0
+    const tck  = tacklesOf(ys)
     const pd   = ys.defense?.pd  ?? ys.defense?.passDeflections ?? 0
     if (ints > 0) stats.push(`${ints} INT`)
     if (tck  > 0) stats.push(`${tck} Tckl`)
@@ -248,9 +255,9 @@ function getBestSeasonStats(player) {
     if (fgm > 0) stats.push(`${fgm}${fga ? `/${fga}` : ''} FG`)
     if (pts > 0) stats.push(`${pts} Pts`)
   } else if (pos === 'P') {
-    const avg      = ys.punting?.avg      ?? 0
-    const inside20 = ys.punting?.inside20 ?? 0
-    if (avg      > 0) stats.push(`${Number(avg).toFixed(1)} Avg`)
+    const avg      = puntAverage([ys])
+    const inside20 = ys.punting?.in20 ?? 0
+    if (avg      > 0) stats.push(`${avg.toFixed(1)} Avg`)
     if (inside20 > 0) stats.push(`${inside20} Inside 20`)
   }
 
@@ -271,13 +278,13 @@ function getBestReturnStats(player, returnType) {
   if (!ret) return { stats: [], year: null }
   const label = returnType === 'kickReturn' ? 'KR' : 'PR'
   const stats = []
-  const att = ret.att ?? ret.returns ?? 0
+  const att = ret.ret ?? 0
   const yds = ret.yds ?? ret.yards ?? 0
-  const avg = ret.avg ?? 0
+  const avg = att > 0 ? yds / att : 0
   const td  = ret.td  ?? ret.tds  ?? 0
   if (att > 0) stats.push(`${att} ${label}`)
   if (yds > 0) stats.push(`${yds} ${label} Yds`)
-  if (avg > 0) stats.push(`${Number(avg).toFixed(1)} ${label} Avg`)
+  if (avg > 0) stats.push(`${avg.toFixed(1)} ${label} Avg`)
   if (td  > 0) stats.push(`${td} ${label} TD`)
   return { stats: stats.slice(0, 3), year: bestYear }
 }
@@ -316,13 +323,13 @@ function getCareerStats(player) {
     if (p) stats.push(`${n(p)} Pancakes`)
   } else if (['DT', 'NT', 'DL', 'DE', 'LEDG', 'REDG', 'EDGE', 'LE', 'RE'].includes(pos)) {
     const s = sum(ys => ys.defense?.sacks)
-    const t = sum(ys => ys.defense?.tck ?? ys.defense?.tackles)
+    const t = sum(ys => tacklesOf(ys))
     const tfl = sum(ys => ys.defense?.tfl ?? ys.defense?.tacklesForLoss)
     if (s) stats.push(`${s} Sacks`)
     if (t) stats.push(`${n(t)} Tckl`)
     if (tfl) stats.push(`${tfl} TFL`)
   } else if (['LB', 'OLB', 'MLB', 'ILB', 'SAM', 'WILL', 'MIKE', 'LOLB', 'ROLB'].includes(pos)) {
-    const t = sum(ys => ys.defense?.tck ?? ys.defense?.tackles)
+    const t = sum(ys => tacklesOf(ys))
     const s = sum(ys => ys.defense?.sacks)
     const i = sum(ys => ys.defense?.int ?? ys.defense?.interceptions)
     if (t) stats.push(`${n(t)} Tckl`)
@@ -330,7 +337,7 @@ function getCareerStats(player) {
     if (i) stats.push(`${i} INT`)
   } else if (['CB', 'FS', 'SS', 'S', 'DB'].includes(pos)) {
     const i = sum(ys => ys.defense?.int ?? ys.defense?.interceptions)
-    const t = sum(ys => ys.defense?.tck ?? ys.defense?.tackles)
+    const t = sum(ys => tacklesOf(ys))
     const pd = sum(ys => ys.defense?.pd ?? ys.defense?.passDeflections)
     if (i) stats.push(`${i} INT`)
     if (t) stats.push(`${n(t)} Tckl`)
@@ -342,9 +349,8 @@ function getCareerStats(player) {
     if (fgm) stats.push(`${fgm}${fga ? `/${fga}` : ''} FG`)
     if (pts) stats.push(`${n(pts)} Pts`)
   } else if (pos === 'P') {
-    const i20 = sum(ys => ys.punting?.inside20)
-    const avgs = seasons.map(ys => Number(ys.punting?.avg || 0)).filter(v => v > 0)
-    const avg = avgs.length ? avgs.reduce((a, b) => a + b, 0) / avgs.length : 0
+    const i20 = sum(ys => ys.punting?.in20)
+    const avg = puntAverage(seasons)
     if (avg) stats.push(`${avg.toFixed(1)} Avg`)
     if (i20) stats.push(`${i20} In 20`)
   }
@@ -355,7 +361,7 @@ function getCareerReturnStats(player, returnType) {
   const seasons = Object.values(player.statsByYear || {}).filter(Boolean)
   const label = returnType === 'kickReturn' ? 'KR' : 'PR'
   const sum = (fn) => seasons.reduce((t, ys) => t + Number(fn(ys?.[returnType]) || 0), 0)
-  const att = sum(r => r?.att ?? r?.returns)
+  const att = sum(r => r?.ret)
   const yds = sum(r => r?.yds ?? r?.yards)
   const td = sum(r => r?.td ?? r?.tds)
   const stats = []
@@ -403,18 +409,18 @@ function getTopStat(player) {
     } else if (['WR','TE'].includes(pos)) {
       val = ys.receiving?.yds ?? ys.receiving?.yards ?? 0; label = `${val} rec yds`
     } else if (['DT','NT','DL','DE','LEDG','REDG','EDGE','LE','RE'].includes(pos)) {
-      const s = ys.defense?.sacks ?? 0, t = ys.defense?.tck ?? ys.defense?.tackles ?? 0
+      const s = ys.defense?.sacks ?? 0, t = tacklesOf(ys)
       val = s > 0 ? s : t; label = s > 0 ? `${s} sacks` : `${t} tckls`
     } else if (['LB','OLB','MLB','ILB','SAM','WILL','MIKE','LOLB','ROLB'].includes(pos)) {
-      const t = ys.defense?.tck ?? ys.defense?.tackles ?? 0, s = ys.defense?.sacks ?? 0
+      const t = tacklesOf(ys), s = ys.defense?.sacks ?? 0
       val = t > 0 ? t : s; label = t > 0 ? `${t} tckls` : `${s} sacks`
     } else if (['CB','FS','SS','S','DB'].includes(pos)) {
-      const i = ys.defense?.int ?? ys.defense?.interceptions ?? 0, t = ys.defense?.tck ?? ys.defense?.tackles ?? 0
+      const i = ys.defense?.int ?? ys.defense?.interceptions ?? 0, t = tacklesOf(ys)
       val = i > 0 ? i : t; label = i > 0 ? `${i} INTs` : `${t} tckls`
     } else if (pos === 'K') {
       val = ys.kicking?.fgm ?? 0; label = `${val} FGM`
     } else if (pos === 'P') {
-      val = ys.punting?.avg ?? 0; label = val > 0 ? `${Number(val).toFixed(1)} avg` : null
+      val = puntAverage([ys]); label = val > 0 ? `${val.toFixed(1)} avg` : null
     }
     if (val && val > bestVal) { bestVal = val; best = label }
   }
