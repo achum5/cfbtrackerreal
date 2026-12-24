@@ -15631,19 +15631,23 @@ export function DynastyProvider({ children }) {
 
       const gameId = existingShell?.id || (slotId ? getCFPGameId(slotId, year) : `cfp-${roundType}-${year}-${Date.now()}`)
 
+      // Keep the order of the teams on a game that already has them: its quarter
+      // scores and team details are stored by side, not by team.
+      const reversed = sameTid(existingShell?.team1Tid, team2Tid) && sameTid(existingShell?.team2Tid, team1Tid)
+
       // UNIFIED FORMAT: Use tid-based fields only
       const unifiedGame = {
         id: gameId,
         year: Number(year),
         gameType: roundType,
-        team1Tid,
-        team2Tid,
-        team1Score,
-        team2Score,
+        team1Tid: reversed ? team2Tid : team1Tid,
+        team2Tid: reversed ? team1Tid : team2Tid,
+        team1Score: reversed ? team2Score : team1Score,
+        team2Score: reversed ? team1Score : team2Score,
         homeTeamTid: null, // CFP games are neutral site
         winnerTid,
-        seed1: gameData.seed1,
-        seed2: gameData.seed2,
+        seed1: reversed ? gameData.seed2 : gameData.seed1,
+        seed2: reversed ? gameData.seed1 : gameData.seed2,
         bowlName: gameData.bowlName,
         cfpSlot: slotId, // For shell system
         cfpRound: roundType === GAME_TYPES.CFP_FIRST_ROUND ? 'first_round' :

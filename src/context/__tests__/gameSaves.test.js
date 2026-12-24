@@ -88,6 +88,14 @@ describe.each([['device', deviceDynasty], ['cloud', cloudDynasty]])('%s dynasty'
     expect(app.dynasty.games).toHaveLength(1)
   })
 
+  it('keeps a quarterfinal in the order it was entered when it is imported the other way round', async () => {
+    const quarters = { team1: { Q1: 21 }, team2: { Q1: 3 } }
+    const qf = game('cfpqf1-2030', 'CFP', 41, 49, 21, 3, { gameType: 'cfp_quarterfinal', cfpSlot: 'cfpqf1', isCFPQuarterfinal: true, seed1: 1, seed2: 9, quarters })
+    const app = openDynasty(DynastyProvider, make({ teams: teams(), games: [{ ...qf, team1Tid: 49, team2Tid: 41, seed1: 9, seed2: 1 }] }))
+    await app.call('saveCFPGames', [{ team1: 'A', team2: 'B', team1Tid: 41, team2Tid: 49, team1Score: 7, team2Score: 24, seed1: 1, seed2: 9 }], YEAR, 'cfp_quarterfinal')
+    expect(app.dynasty.games.find((g) => g.id === 'cfpqf1-2030')).toMatchObject({ team1Tid: 49, team2Tid: 41, team1Score: 24, team2Score: 7, seed1: 9, seed2: 1, winnerTid: 49, quarters })
+  })
+
   describe('saving a week of scores', () => {
     const row = (homeTid, awayTid, homeScore, awayScore, over = {}) => ({ homeTid, awayTid, homeScore, awayScore, homeRank: null, awayRank: null, neutral: false, ...over })
     const stored = (app) => (kind === 'cloud' ? [...cloud.games.values()] : app.dynasty.games)
