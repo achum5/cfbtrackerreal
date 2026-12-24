@@ -5,7 +5,7 @@ vi.mock('../AuthContext', () => ({ useAuth: () => ({ user: null, isPremium: fals
 vi.mock('../../components/ui/Toast', () => ({ useToast: () => ({ toast: { error() {}, success() {}, info() {}, warning() {} } }) }))
 
 import { DynastyProvider } from '../DynastyContext'
-import { openDynasty, pcDynasty, saveAt, played, game, bowl, oneEach, player, passing, statsFor, TID, USER, ARMY, NAVY } from './pcSyncHarness'
+import { openDynasty, pcDynasty, saveAt, played, game, bowl, bracket, oneEach, player, passing, statsFor, TID, USER, ARMY, NAVY } from './pcSyncHarness'
 
 const open = (over) => openDynasty(DynastyProvider, pcDynasty(over))
 const mine = (d) => d.games.filter(g => [g.team1Tid, g.team2Tid].includes(USER))
@@ -52,6 +52,28 @@ describe('conference championships', () => {
     }))
     const titles = d.games.filter(g => g.gameType === 'conference_championship')
     expect(titles.map(g => g.boxScore?.byTid[g.team1Tid].passing[0].yards)).toEqual([200, 200])
+  })
+})
+
+describe('the playoff bracket', () => {
+  const FIELD_2026 = [null, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+  const FIELD_2027 = [null, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+
+  it('ignores a bracket projected mid-season', async () => {
+    const { sync } = open({ currentPhase: 'postseason', currentWeek: 1 })
+    let d = await sync(saveAt([2026, 'bowl', 3], { games: bracket(FIELD_2026) }))
+    const before = d.games
+    d = await sync(saveAt([2027, 'preseason']))
+    d = await sync(saveAt([2027, 'regular', 12], { games: bracket(FIELD_2027, { finished: false }) }))
+    expect(d.games).toEqual(before)
+    expect(d.cfpSeedsByYear[2027]).toBeUndefined()
+  })
+
+  it('never replaces a result with an unplayed game', async () => {
+    const { sync } = open({ currentPhase: 'postseason', currentWeek: 1 })
+    const before = (await sync(saveAt([2026, 'bowl', 3], { games: bracket(FIELD_2026) }))).games
+    const d = await sync(saveAt([2026, 'bowl', 1], { games: bracket(FIELD_2026, { finished: false }) }))
+    expect(d.games).toEqual(before)
   })
 })
 

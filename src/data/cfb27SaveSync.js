@@ -1571,6 +1571,10 @@ export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existin
     const [lo, hi] = team1Tid < team2Tid ? [team1Tid, team2Tid] : [team2Tid, team1Tid]
     const key = cfpSlot ? `cfp:${cfpSlot}` : `bowl:${g.bowlName}:${lo}:${hi}`
     const existing = existingByKey.get(key)
+    // An unplayed row never replaces a result, and outside the postseason it can
+    // only be a projection of a bracket that isn't set yet.
+    const hasResult = existing?.isPlayed || (existing?.team1Score != null && existing?.team2Score != null)
+    if (!isPlayed && (seasonOver || hasResult)) continue
     const team1Score = isPlayed ? (existing && existing.team1Tid === team2Tid ? g.awayScore : g.homeScore) : null
     const team2Score = isPlayed ? (existing && existing.team1Tid === team2Tid ? g.homeScore : g.awayScore) : null
 
@@ -2523,15 +2527,16 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   const postseasonYear = finishedSeasonYear({
     saveYear: year, phase, trackerYear: options.trackerYear ?? year, trackerPhase: dynasty.currentPhase, games: dynasty.games,
   })
-  const postseasonGames = buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, dynasty.games || [], postseasonYear, {
-    seasonOver: phase !== 'postseason' && phase !== 'conference_championship',
-  })
+  const seasonOver = phase !== 'postseason' && phase !== 'conference_championship'
+  const postseasonGames = buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, dynasty.games || [], postseasonYear, { seasonOver })
 
   // Real CFP seed list + bowl-host config, mirroring CFPSeedsModal's exact
   // save shape — null until the bracket is actually locked (see
   // deriveCFPSeeds's header comment), in which case cfpSeedsUpdate below
   // stays null and the existing dynasty.cfpSeedsByYear (if any) is untouched.
-  const cfpSeeds = deriveCFPSeeds(parsed, rawTeamIdMap)
+  // Outside the postseason, a bracket nobody has played is only a projection.
+  const bracketPlayed = (parsed.games || []).some((g) => g.isPlayoffBowl && g.status !== 'Unplayed')
+  const cfpSeeds = !seasonOver || bracketPlayed ? deriveCFPSeeds(parsed, rawTeamIdMap) : null
 
   // Season-end honors — National All-Americans, All-Conference teams, and
   // named individual awards (Heisman, Maxwell, etc.), all sourced from the
