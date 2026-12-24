@@ -34,7 +34,7 @@ import ImageUpload from '../../components/ImageUpload'
 import PasteEntrySteps from '../../components/ui/PasteEntrySteps'
 import { IMAGE_AI_TOOLS } from '../../data/aiTools'
 import { buildScoreGraphicPrompt } from '../../utils/scoreGraphicPrompt'
-import { GRAPHIC_SIDES } from '../../utils/scoreGraphics'
+import { GRAPHIC_SIDES, getShownSide, getEditableGraphics, buildScoreGraphicFields } from '../../utils/scoreGraphics'
 import { matchAndRankPlayers } from '../../utils/playerTagSearch'
 
 // Map abbreviations to mascot names for logo lookup
@@ -342,7 +342,6 @@ export default function GameEdit() {
     natlDefensePOW: '',     // National Defensive Player of the Week
     photos: [],             // Array of ImgBB-hosted photo URLs for this game
     photoTags: {},          // { [photoUrl]: [pid, ...] } — players tagged in each photo
-    scoreGraphic: '',       // legacy: single score-graphic URL (mirrors the shown slot)
     scoreGraphics: {},      // { team1?, neutral?, team2? } — up to three score graphics
     scoreGraphicShown: '',  // which slot the game overview displays
   })
@@ -712,21 +711,6 @@ export default function GameEdit() {
     ...((formData.photos || []).map(u => ({ url: u, isGraphic: false }))),
   ].filter((x, i, arr) => x.url && arr.findIndex(y => y.url === x.url) === i)
 
-  // Build the persisted score-graphic fields from the three-slot editor state:
-  // the slot map (non-empty slots only), the resolved "shown in overview" side,
-  // and a legacy `scoreGraphic` mirror = the shown URL so older readers (game
-  // overview, lightbox, photo gallery) keep working without per-slot awareness.
-  const buildScoreGraphicsSave = () => {
-    const src = formData.scoreGraphics || {}
-    const graphics = {}
-    for (const s of GRAPHIC_SIDES) if (src[s]) graphics[s] = src[s]
-    const sides = GRAPHIC_SIDES.filter(s => graphics[s])
-    const shownSide = (formData.scoreGraphicShown && graphics[formData.scoreGraphicShown])
-      ? formData.scoreGraphicShown
-      : (sides[0] || '')
-    const shownUrl = shownSide ? graphics[shownSide] : (formData.scoreGraphic || '')
-    return { graphics, hasGraphics: sides.length > 0, shownSide, shownUrl }
-  }
   // gameType is editable — the user picks "Regular Season" or
   // "Conference Championship" via the classification dropdown in the
   // form. Bowl/CFP types stay in the dropdown for display but the picker
@@ -1380,14 +1364,8 @@ export default function GameEdit() {
             : [''], // Default empty input
         photos: Array.isArray(existingGame.photos) ? existingGame.photos.filter(Boolean) : [],
         photoTags: (existingGame.photoTags && typeof existingGame.photoTags === 'object') ? existingGame.photoTags : {},
-        scoreGraphic: existingGame.scoreGraphic || '',
-        // Three-slot score graphics. Migrate a legacy single graphic into the
-        // neutral slot so it stays visible in the overview after re-save.
-        scoreGraphics: (existingGame.scoreGraphics && typeof existingGame.scoreGraphics === 'object')
-          ? { ...existingGame.scoreGraphics }
-          : (existingGame.scoreGraphic ? { neutral: existingGame.scoreGraphic } : {}),
-        scoreGraphicShown: existingGame.scoreGraphicShown
-          || (existingGame.scoreGraphics ? '' : (existingGame.scoreGraphic ? 'neutral' : '')),
+        scoreGraphics: getEditableGraphics(existingGame),
+        scoreGraphicShown: getShownSide(existingGame) || '',
       })
       // Restore the saved auto-fill choice so a manually-entered record
       // (auto-fill OFF) stays OFF on reopen and isn't recomputed/overwritten.
@@ -1690,11 +1668,8 @@ export default function GameEdit() {
         // Preserve cfpSlot for CFP games (critical for winner propagation)
         ...(existingGame?.cfpSlot && { cfpSlot: existingGame.cfpSlot }),
         ...(existingGame?.cfpRound && { cfpRound: existingGame.cfpRound }),
-        // Save links as array (filter out empty entries)
-        ...(() => {
-          const validLinks = formData.links.filter(l => l.trim())
-          return validLinks.length > 0 ? { links: validLinks } : {}
-        })(),
+        // Always written, so removing the last link sticks.
+        links: formData.links.filter(l => l.trim()),
         // Photos — array of ImgBB-hosted URLs uploaded via the Photos
         // section. Always persisted (even if empty) so deletes stick.
         photos: Array.isArray(formData.photos) ? formData.photos.filter(Boolean) : [],
@@ -1703,14 +1678,7 @@ export default function GameEdit() {
         photoTags: prunePhotoTags(formData.photoTags, [...(formData.photos || []), ...GRAPHIC_SIDES.map(s => formData.scoreGraphics?.[s])].filter(Boolean)),
         // Score graphics — up to three (team1 / neutral / team2). `scoreGraphic`
         // mirrors the slot shown in the overview so legacy readers keep working.
-        ...(() => {
-          const { graphics, hasGraphics, shownSide, shownUrl } = buildScoreGraphicsSave()
-          return {
-            ...(hasGraphics ? { scoreGraphics: graphics } : {}),
-            ...(shownSide ? { scoreGraphicShown: shownSide } : {}),
-            ...(shownUrl ? { scoreGraphic: shownUrl } : {}),
-          }
-        })(),
+        ...buildScoreGraphicFields(formData.scoreGraphics, formData.scoreGraphicShown),
       }
 
       // Update or add game - build updated games array for CFP propagation and record calc
@@ -1925,11 +1893,8 @@ export default function GameEdit() {
         // Preserve cfpSlot for CFP games (critical for winner propagation)
         ...(existingGame?.cfpSlot && { cfpSlot: existingGame.cfpSlot }),
         ...(existingGame?.cfpRound && { cfpRound: existingGame.cfpRound }),
-        // Save links as array (filter out empty entries)
-        ...(() => {
-          const validLinks = formData.links.filter(l => l.trim())
-          return validLinks.length > 0 ? { links: validLinks } : {}
-        })(),
+        // Always written, so removing the last link sticks.
+        links: formData.links.filter(l => l.trim()),
         // Photos — array of ImgBB-hosted URLs uploaded via the Photos
         // section. Always persisted (even if empty) so deletes stick.
         photos: Array.isArray(formData.photos) ? formData.photos.filter(Boolean) : [],
@@ -1938,14 +1903,7 @@ export default function GameEdit() {
         photoTags: prunePhotoTags(formData.photoTags, [...(formData.photos || []), ...GRAPHIC_SIDES.map(s => formData.scoreGraphics?.[s])].filter(Boolean)),
         // Score graphics — up to three (team1 / neutral / team2). `scoreGraphic`
         // mirrors the slot shown in the overview so legacy readers keep working.
-        ...(() => {
-          const { graphics, hasGraphics, shownSide, shownUrl } = buildScoreGraphicsSave()
-          return {
-            ...(hasGraphics ? { scoreGraphics: graphics } : {}),
-            ...(shownSide ? { scoreGraphicShown: shownSide } : {}),
-            ...(shownUrl ? { scoreGraphic: shownUrl } : {}),
-          }
-        })(),
+        ...buildScoreGraphicFields(formData.scoreGraphics, formData.scoreGraphicShown),
       }
 
       // Update or add game - build updated games array for CFP propagation and record calc
