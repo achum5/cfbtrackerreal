@@ -14,8 +14,8 @@ import { buildWeekRecapPrompt } from '../recapPrompts'
 // null-null — so it evaluated to `false`, i.e. a LOSS.
 
 const teams = {
-  1: { abbr: 'ALA', name: 'Alabama Crimson Tide' },
-  2: { abbr: 'UGA', name: 'Georgia Bulldogs' },
+  1001: { abbr: 'ALA', name: 'Alabama Crimson Tide' },
+  1002: { abbr: 'UGA', name: 'Georgia Bulldogs' },
 }
 
 // A ranked snapshot has to exist for the records section to render at all,
@@ -23,15 +23,15 @@ const teams = {
 const rankings = Array.from({ length: 25 }, (_, i) => ({
   rank: i + 1,
   team: i === 0 ? 'ALA' : 'UGA',
-  tid: i === 0 ? 1 : 2,
+  tid: i === 0 ? 1001 : 1002,
 }))
 
 const playedWin = (week) => ({
   year: 2026, week,
-  team1Tid: 1, team2Tid: 2,
+  team1Tid: 1001, team2Tid: 1002,
   team1: 'ALA', team2: 'UGA',
   team1Score: 30, team2Score: 10,
-  homeTeamTid: 1,
+  homeTeamTid: 1001,
   isPlayed: true,
   gameType: 'regular',
 })
@@ -52,10 +52,10 @@ describe('week recap prompt — unplayed games', () => {
   it('does not count an unplayed 0-0 slot as a loss', () => {
     const withPractice = buildDynasty([{
       year: 2026, week: 0,
-      team1Tid: 1, team2Tid: null,
+      team1Tid: 1001, team2Tid: null,
       team1: 'ALA', team2: 'Practice',
       team1Score: 0, team2Score: 0,
-      homeTeamTid: 1,
+      homeTeamTid: 1001,
       isPlayed: false,
       gameType: 'regular',
     }])
@@ -71,10 +71,10 @@ describe('week recap prompt — unplayed games', () => {
     const clean = buildWeekRecapPrompt(buildDynasty(), 2026, 3)
     const withUnplayed = buildWeekRecapPrompt(buildDynasty([{
       year: 2026, week: 0,
-      team1Tid: 1, team2Tid: 2,
+      team1Tid: 1001, team2Tid: 1002,
       team1: 'ALA', team2: 'UGA',
       team1Score: 0, team2Score: 0,
-      homeTeamTid: 1,
+      homeTeamTid: 1001,
       isPlayed: false,
       gameType: 'regular',
     }]), 2026, 3)
@@ -89,10 +89,10 @@ describe('week recap prompt — unplayed games', () => {
   it('does not list an unplayed game among the week\'s results', () => {
     const prompt = buildWeekRecapPrompt(buildDynasty([{
       year: 2026, week: 3,
-      team1Tid: 1, team2Tid: 2,
+      team1Tid: 1001, team2Tid: 1002,
       team1: 'ALA', team2: 'UGA',
       team1Score: 0, team2Score: 0,
-      homeTeamTid: 1,
+      homeTeamTid: 1001,
       isPlayed: false,
       gameType: 'regular',
     }]), 2026, 3)
@@ -109,7 +109,7 @@ describe('week recap prompt — unplayed games', () => {
       teams,
       currentYear: 2026,
       games: [
-        { year: 2026, week: 1, team1Tid: 1, team2Tid: 2, team1: 'ALA', team2: 'UGA', team1Score: 21, team2Score: 7, homeTeamTid: 1, gameType: 'regular' },
+        { year: 2026, week: 1, team1Tid: 1001, team2Tid: 1002, team1: 'ALA', team2: 'UGA', team1Score: 21, team2Score: 7, homeTeamTid: 1001, gameType: 'regular' },
       ],
       rankingsByWeek: { 2026: { 1: rankings, 2: rankings } },
     }
@@ -127,10 +127,10 @@ describe('week recap prompt — unplayed games', () => {
   it('counts a scored game whose isPlayed flag is still false (user-entered game)', () => {
     const withScoredFlagFalse = buildDynasty([{
       year: 2026, week: 4,
-      team1Tid: 1, team2Tid: 2,
+      team1Tid: 1001, team2Tid: 1002,
       team1: 'ALA', team2: 'UGA',
       team1Score: 24, team2Score: 17,
-      homeTeamTid: 1,
+      homeTeamTid: 1001,
       isPlayed: false,
       gameType: 'regular',
     }])
@@ -145,10 +145,10 @@ describe('week recap prompt — unplayed games', () => {
   it('counts a real scoreless tie as neither a win nor a loss', () => {
     const tie = buildDynasty([{
       year: 2026, week: 4,
-      team1Tid: 1, team2Tid: 2,
+      team1Tid: 1001, team2Tid: 1002,
       team1: 'ALA', team2: 'UGA',
       team1Score: 0, team2Score: 0,
-      homeTeamTid: 1,
+      homeTeamTid: 1001,
       isPlayed: true,
       gameType: 'regular',
     }])
