@@ -99,7 +99,6 @@ export default function PlayerStatsPasteGrid({
     const g = toGrid(parseUnifiedBoxScoreRows(splitTsv(text)))
     setRawText(text)
     setGrid(g)
-    return countRows(g)
   }
 
   const editCell = (sectionKey, rowIdx, fieldKey, value) => {
@@ -130,8 +129,14 @@ export default function PlayerStatsPasteGrid({
         toast.error('Clipboard came back empty. Paste the AI reply into the text box below.')
         return
       }
-      const rows = applyRawText(text)
-      if (rows === 0) {
+      const pastedKeys = new Set()
+      const pasted = toGrid(parseUnifiedBoxScoreRows(splitTsv(text), pastedKeys))
+      if (countRows(pasted) > 0) {
+        // Categories the paste doesn't have at all stay as they are.
+        const kept = sections.filter((s) => !pastedKeys.has(s.key))
+        syncFromGrid({ ...pasted, ...Object.fromEntries(kept.map((s) => [s.key, grid[s.key]])) })
+      } else {
+        applyRawText(text)
         // Clipboard had text but nothing parsed — don't fail silently (the grid
         // would just look blank). Surface the raw text so the user can fix it.
         setShowRaw(true)
