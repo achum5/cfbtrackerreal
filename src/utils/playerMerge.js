@@ -40,6 +40,50 @@ export function findDuplicatePlayerGroups(players = []) {
   return groups
 }
 
+/** Two of these players were on different teams in the same season, so they can't be one person. */
+export function playedForDifferentTeams(players) {
+  const teamIn = {}
+  for (const p of players) {
+    for (const [year, tid] of Object.entries(p?.teamsByYear || {})) {
+      if (tid == null || tid === '') continue
+      if (teamIn[year] != null && teamIn[year] !== String(tid)) return true
+      teamIn[year] = String(tid)
+    }
+  }
+  return false
+}
+
+/**
+ * The updates that move photo tags and commit graphics from removed players to
+ * the ones a merge kept. `keptPidByRemoved` is a Map of String(pid) -> pid.
+ */
+export function repointMergedPlayers(dynasty, keptPidByRemoved) {
+  const updates = {}
+  const isRemoved = (pid) => keptPidByRemoved.has(String(pid))
+
+  const games = (dynasty.games || []).map(game => {
+    const tags = game?.photoTags
+    if (!tags || !Object.values(tags).some(pids => Array.isArray(pids) && pids.some(isRemoved))) return game
+    const photoTags = {}
+    for (const [url, pids] of Object.entries(tags)) {
+      photoTags[url] = Array.isArray(pids)
+        ? [...new Map(pids.map(pid => keptPidByRemoved.get(String(pid)) ?? pid).map(pid => [String(pid), pid])).values()]
+        : pids
+    }
+    return { ...game, photoTags }
+  })
+  if (games.some((game, i) => game !== dynasty.games[i])) updates.games = games
+
+  const graphics = dynasty.commitGraphics || {}
+  if (Object.keys(graphics).some(isRemoved)) {
+    updates.commitGraphics = Object.fromEntries(Object.entries(graphics).filter(([pid]) => !isRemoved(pid)))
+    for (const [pid, url] of Object.entries(graphics)) {
+      if (isRemoved(pid)) updates.commitGraphics[keptPidByRemoved.get(pid)] ??= url
+    }
+  }
+  return updates
+}
+
 // Append `extra` entries to `base` unless one with the same key is already
 // there. Never reorders or rewrites the primary's own entries.
 function unionBy(base = [], extra = [], keyOf) {

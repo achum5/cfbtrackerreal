@@ -14,7 +14,7 @@ import { swapBoxScoreTeams, hasAnyPlayerStats, hasAnyTeamStats } from '../../uti
 import TeambuilderEditModal from '../../components/TeambuilderEditModal'
 import { SEED_TO_SLOT, getCFPGameId, DEFAULT_BOWL_CONFIG, getBowlForSlot } from '../../data/cfpConstants'
 import { findMatchingPlayer, normalizePlayerName } from '../../utils/playerMatching'
-import { findDuplicatePlayerGroups, mergeDuplicatePlayers } from '../../utils/playerMerge'
+import { findDuplicatePlayerGroups, mergeDuplicatePlayers, playedForDifferentTeams, repointMergedPlayers } from '../../utils/playerMerge'
 import { migrateDynastyToV2 } from '../../data/migrateDynastyV2'
 import { buildIntegrityReport, formatIntegrityReport } from '../../utils/integrityReport'
 import { syncDerivedFieldsFromV2 } from '../../data/rosterModel'
@@ -2432,13 +2432,15 @@ export default function DangerZone() {
         return
       }
 
-      // Show confirmation UI with all groups selected by default
+      // Pre-select only groups that can be one person.
+      const preselected = groups.map((_, idx) => idx).filter(idx => !playedForDifferentTeams(groups[idx].players))
+      const unticked = groups.length - preselected.length
       setDuplicateGroups(groups)
-      setSelectedMergeGroups(new Set(groups.map((_, idx) => idx)))
+      setSelectedMergeGroups(new Set(preselected))
       // Keep a visible status by the button too — the review panel is at the
       // bottom of the page, and clearing the status here made a successful
       // detection indistinguishable from a silent failure.
-      setDuplicateMergeStatus({ success: true, message: `Found ${groups.length} possible duplicate group${groups.length === 1 ? '' : 's'} — review below to merge.` })
+      setDuplicateMergeStatus({ success: true, message: `Found ${groups.length} possible duplicate group${groups.length === 1 ? '' : 's'} — review below to merge.${unticked ? ` ${unticked} not ticked because the players were on different teams in the same season.` : ''}` })
     } catch (error) {
       console.error('[Duplicate Detect] Error:', error)
       setDuplicateMergeStatus({ success: false, message: 'Detection failed: ' + error.message })
@@ -2457,7 +2459,7 @@ export default function DangerZone() {
       const players = currentDynasty.players || []
 
       let mergedCount = 0
-      const pidsToRemove = new Set()
+      const keptPidByRemoved = new Map()
       const mergedPlayers = []
 
       // Only process selected groups
@@ -2475,26 +2477,26 @@ export default function DangerZone() {
         // Merge all duplicates into primary — honors and every per-season
         // map included (see utils/playerMerge.js).
         const merged = mergeDuplicatePlayers(primary, duplicates)
-        duplicates.forEach(dup => pidsToRemove.add(dup.pid))
+        duplicates.forEach(dup => keptPidByRemoved.set(String(dup.pid), primary.pid))
 
         mergedPlayers.push(merged)
         mergedCount++
       })
 
       // Build final players array
-      const nonDuplicatePlayers = players.filter(p => !pidsToRemove.has(p.pid))
+      const nonDuplicatePlayers = players.filter(p => !keptPidByRemoved.has(String(p.pid)))
       const finalPlayers = nonDuplicatePlayers.map(p => {
         const merged = mergedPlayers.find(m => m.pid === p.pid)
         return merged || p
       })
 
-      console.log(`[Duplicate Merge] Final: ${finalPlayers.length} players (removed ${pidsToRemove.size} duplicates)`)
+      console.log(`[Duplicate Merge] Final: ${finalPlayers.length} players (removed ${keptPidByRemoved.size} duplicates)`)
 
-      await updateDynasty(currentDynasty.id, { players: finalPlayers })
+      await updateDynasty(currentDynasty.id, { players: finalPlayers, ...repointMergedPlayers(currentDynasty, keptPidByRemoved) })
 
       setDuplicateMergeStatus({
         success: true,
-        message: `Merged ${mergedCount} duplicate player groups (removed ${pidsToRemove.size} duplicate entries).`
+        message: `Merged ${mergedCount} duplicate player groups (removed ${keptPidByRemoved.size} duplicate entries).`
       })
       setDuplicateGroups(null)
       setSelectedMergeGroups(new Set())
