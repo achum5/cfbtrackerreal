@@ -192,13 +192,16 @@ function isSenior(klass) {
 // same assetName still reported him on a roster — advancing his class to "Sr"
 // for 2027 as if he'd never left.
 // "Graduated" is also what earlier syncs stored whenever the save gave no
-// reason, so it only holds for a senior, and not once a later season has him
-// on a team.
-function hasTerminalDeparture(player, year) {
+// reason, so it only holds for a senior whose last season is the one the save
+// just finished. After that a team listing him, by name, means he's still
+// playing.
+function hasTerminalDeparture(player, { year, finishedYear, name }) {
   return Object.entries(player.movementByYear || {}).some(([y, m]) => {
     if (m?.type !== 'departure') return false
     if (m.departure === 'pro_draft') return true
-    return m.departure === 'graduated' && Number(y) >= year && isSenior(player.classByYear?.[y] || player.year)
+    if (m.departure !== 'graduated') return false
+    if ((player.name || '').toLowerCase().trim() !== name.toLowerCase().trim()) return true
+    return finishedYear >= year && Number(y) >= year && isSenior(player.classByYear?.[y] || player.year)
   })
 }
 
@@ -496,7 +499,7 @@ export function reconcilePlayers(rows, existingPlayers, { year, finishedYear = y
         // "matched" above (the departures pass below must never mistake an
         // already-departed player for newly missing), but nothing about
         // their tracked data moves again.
-        if (hasTerminalDeparture(existing, year)) continue
+        if (hasTerminalDeparture(existing, { year, finishedYear, name })) continue
         mapped.pid = existing.pid
         mapped.id = `player-${existing.pid}`
         const lastStint = getLastKnownStint(existing, year)

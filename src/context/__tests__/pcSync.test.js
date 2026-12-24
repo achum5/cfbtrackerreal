@@ -294,7 +294,8 @@ describe('players an earlier sync marked graduated', () => {
     teamsByYear: { 2026: USER }, classByYear: { 2026: klass }, movementByYear: { 2026: { type: 'departure', departure: 'graduated', toTid: null } },
   })
   const syncWith = async (klass, when) => {
-    const { sync } = open({ currentPhase: 'offseason', currentWeek: 5, players: [stored(klass)] })
+    const games = [{ id: 'g', year: 2026, week: 1, gameType: 'regular', isPlayed: true, team1Tid: USER, team2Tid: TID[1], team1Score: 1, team2Score: 0 }]
+    const { sync } = open({ currentPhase: 'offseason', currentWeek: 5, players: [stored(klass)], games })
     const d = await sync(saveAt(when, { players: [...oneEach(), player(0, 'Still', 'Here', { ovr: 85, year: 'Senior' })] }))
     return d.players.find(p => p.pid === 900)
   }
@@ -303,8 +304,15 @@ describe('players an earlier sync marked graduated', () => {
     expect(await syncWith('Jr', [2027, 'regular', 2])).toMatchObject({ overall: 85, teamsByYear: { 2026: USER, 2027: USER }, movementByYear: {} })
   })
 
-  it('stay graduated in the season a senior left', async () => {
+  it('stay graduated while the save is still in the season a senior left', async () => {
     expect(await syncWith('Sr', [2026, 'offseason', 5])).toMatchObject({ overall: 70, movementByYear: { 2026: { departure: 'graduated' } } })
+  })
+
+  it('are not turned into a new player who shares their id in the save', async () => {
+    const { sync } = open({ currentPhase: 'offseason', currentWeek: 5, players: [stored('Sr')] })
+    const newcomer = player(0, 'Brand', 'New', { asset_name: stored('Sr').cfb27AssetName, year: 'Freshman' })
+    const d = await sync(saveAt([2027, 'regular', 2], { players: [...oneEach(), newcomer] }))
+    expect(d.players.find(p => p.pid === 900)).toMatchObject({ name: 'Still Here', teamsByYear: { 2026: USER } })
   })
 
   it('stay drafted whatever a leftover row says', async () => {
