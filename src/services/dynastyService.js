@@ -341,7 +341,7 @@ export function subscribeToSharedDynasties(userId, callback) {
         const { id: _, ...cleanData } = data
         return { id: doc.id, ...cleanData }
       })
-      callback(dynasties)
+      callback(dynasties, { fromCache: snapshot.metadata.fromCache })
     },
     'shared-dynasties'
   )

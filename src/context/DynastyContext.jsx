@@ -22509,7 +22509,7 @@ export function DynastyProvider({ children }) {
       setSharedDynasties([])
       return
     }
-    const unsub = subscribeToSharedDynasties(user.uid, (leagues) => {
+    const unsub = subscribeToSharedDynasties(user.uid, (leagues, { fromCache = false } = {}) => {
       // Drain the write-echo skip counter here too. updateDynasty sets it to
       // 3 on EVERY cloud write, but only the OWNER listener decremented it —
       // a shared write never fires that listener for the writer, so a
@@ -22582,6 +22582,7 @@ export function DynastyProvider({ children }) {
         }
       } else if (openId
                  && !openFresh
+                 && !fromCache // offline: missing here doesn't mean it's gone
                  && skipListenerUpdatesCountRef.current === 0
                  && !phaseTransitionInProgressRef.current) {
         // The open dynasty is a SHARED one that just disappeared from our
