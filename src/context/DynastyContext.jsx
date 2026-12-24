@@ -153,7 +153,7 @@ import { shapeTargetForDatabase } from '../utils/recruitAttributes'
 import { settleOrProceed } from '../utils/firestoreWriteGuard'
 import { describeInvalidFirestoreValues, findInvalidFirestoreValues } from '../utils/firestorePayloadAudit'
 import { withTimeout } from '../utils/withTimeout'
-import { isStoredInCloud, lastChangedAt } from '../utils/dynastyStorage'
+import { isStoredInCloud, lastChangedAt, mergeDynastyLists, separateFromCloud } from '../utils/dynastyStorage'
 import { normalizeEditionKey, DEFAULT_EDITION, isPcAutoDynasty, getEditionKey } from '../editions'
 import { getSyncStamp, setSyncStamp } from '../utils/subcollectionSyncStamp'
 import { SYNC_PHASES, getPhaseDurations, recordPhaseDuration } from '../utils/syncPhaseTiming'
@@ -8746,7 +8746,7 @@ export function DynastyProvider({ children }) {
   // every migration in here is safe to re-run every load EXCEPT ones whose
   // transform lacks a fixed point (see the recruitingWeekShifts comment
   // below). recruitingWeekShifts is an out-param: pass an array and this
-  // pushes { id, updates } for every dynasty that needs those updates
+  // pushes { id, dynasty, updates } for every dynasty that needs those updates
   // persisted so the migration truly runs once — callers are responsible
   // for actually firing updateDynasty with them.
   const applyMigrations = (dynastyList, recruitingWeekShifts = []) => {
@@ -9083,7 +9083,7 @@ export function DynastyProvider({ children }) {
         if (migrated.id) {
           recruitingWeekShifts.push({
             id: migrated.id,
-            storageType: migrated.storageType,
+            dynasty: migrated,
             updates: {
               _recruitingWeekExpandV1: true,
               ...(weekShifted ? { currentWeek: migrated.currentWeek } : {}),
@@ -9458,7 +9458,7 @@ export function DynastyProvider({ children }) {
           migrated = versioned
           if (migrated.id && !schemaWriteScheduledRef.current.has(migrated.id)) {
             schemaWriteScheduledRef.current.add(migrated.id)
-            recruitingWeekShifts.push({ id: migrated.id, storageType: migrated.storageType, updates })
+            recruitingWeekShifts.push({ id: migrated.id, dynasty: migrated, updates })
             console.warn(`[migrations] ${migrated.id}: applied ${applied.join(', ')} -> schemaVersion ${updates.schemaVersion}`)
           }
         }
@@ -9468,18 +9468,20 @@ export function DynastyProvider({ children }) {
     })
   }
 
-  // Persist the { id, updates } entries applyMigrations collected via its
+  // Persist the { id, dynasty, updates } entries applyMigrations collected via its
   // recruitingWeekShifts out-param. Fire-and-forget, matching the other
   // migration-persistence calls in this file (e.g. migrateTeamFutureToSubcollection
   // above) — the in-memory dynasty is already correct for this render either
   // way; this just makes sure the NEXT load doesn't re-evaluate the shift
   // against a value that's since moved on.
-  // Also carries src/migrations' { id, updates } entries (schemaVersion and
+  // Also carries src/migrations' entries (schemaVersion and
   // whatever the applied steps changed) — same fire-and-forget contract.
   const persistRecruitingWeekShifts = (shifts) => {
-    for (const { id, storageType, updates } of shifts) {
+    for (const { id, dynasty, updates } of shifts) {
       // Device dynasties are stored whole, flags included, by the save effect.
-      if (storageType === 'local') continue
+      if (dynasty.storageType === 'local') continue
+      // An owner without premium can't write to it, and didn't ask to.
+      if (dynasty.userId === user?.uid && !isPremium) continue
       updateDynasty(id, updates).catch(err => {
         console.warn(`[migration persist] failed for ${id}:`, err?.code || err?.message || err)
       })
@@ -9519,8 +9521,9 @@ export function DynastyProvider({ children }) {
           if (!late?.length) return
           const lateMigrated = applyMigrations(late)
           setDynasties((prev) => {
-            const shown = new Set(prev.map(d => String(d.id)))
-            return [...lateMigrated.filter(d => !shown.has(String(d.id))), ...prev]
+            const shown = prev.filter(d => d.storageType === 'local')
+            const missing = lateMigrated.filter(d => !shown.some(s => s.id === d.id))
+            return mergeDynastyLists([...missing, ...shown], prev.filter(d => d.storageType === 'cloud'), { isPremium })
           })
         })
       }
@@ -10046,33 +10049,21 @@ export function DynastyProvider({ children }) {
 
       // Reload local dynasties to get fresh data. If they can't be read right
       // now, keep the ones already on screen.
-      const freshLocalDynasties = await loadLocalDynasties()
+      let freshLocalDynasties = await loadLocalDynasties()
         || dynastiesStateRef.current.filter(d => d.storageType === 'local')
 
       // NOTE: Auto-migration for non-premium users is DISABLED.
       // Previously this would copy cloud dynasties to local and DELETE from Firestore,
       // which was too aggressive and caused data loss. Now we just show both.
       // Users can manually migrate through the Storage Switch Modal if needed.
-      const dynastiesToUse = cloudDynastiesWithSubcollections
-
-      // Combine local and cloud dynasties with deduplication
-      // dynastiesToUse is either: cloud dynasties (premium) or converted-to-local dynasties (non-premium)
-      //
-      // Id-collision rule: a local and a cloud copy share an id ONLY after a
-      // cloud→local export that kept the cloud copy (downgrade / beta-lapse
-      // auto-export, deleteFromCloud:false). For a PREMIUM user the cloud copy
-      // is the live one — cloud wins. For a NON-premium user the cloud copy is
-      // read-only; letting it shadow the freshly-exported LOCAL copy would
-      // defeat the entire point of the export (the user's editable copy
-      // becomes invisible). So on collision: premium → cloud wins, free →
-      // local wins.
-      const localIds = new Set(freshLocalDynasties.map(d => String(d.id)))
-      const cloudToUse = isPremium
-        ? dynastiesToUse
-        : dynastiesToUse.filter(d => !localIds.has(String(d.id)))
-      const usedIds = new Set(cloudToUse.map(d => d.id))
-      const uniqueLocalDynasties = freshLocalDynasties.filter(d => !usedIds.has(d.id))
-      const allDynasties = [...uniqueLocalDynasties, ...cloudToUse]
+      const separate = (list) => separateFromCloud(list, cloudDynastiesWithSubcollections, { isPremium })
+      if (separate(freshLocalDynasties) !== freshLocalDynasties) {
+        freshLocalDynasties = await indexedDBStorage.changeDynasties(separate).catch(err => {
+          console.error('Could not separate a device copy from its cloud dynasty:', err)
+          return freshLocalDynasties
+        })
+      }
+      const allDynasties = mergeDynastyLists(freshLocalDynasties, cloudDynastiesWithSubcollections, { isPremium })
 
       // Apply all migrations
       const recruitingWeekShiftsHere = []
@@ -10107,8 +10098,11 @@ export function DynastyProvider({ children }) {
           // editors[]), it lives in sharedDynasties state instead.
           // Don't clobber currentDynasty in that case — only nuke it
           // if it's genuinely gone (deleted, or access revoked).
+          // A cloud dynasty that a device copy stands in for isn't listed
+          // either, but the one being looked at stays open.
           const isOwnedByUser = prevCurrent.userId === user?.uid
-          return isOwnedByUser ? null : prevCurrent
+          const stillInCloud = cloudDynastiesWithSubcollections.some(d => d.id === prevCurrent.id)
+          return isOwnedByUser && !stillInCloud ? null : prevCurrent
         }
         return reconcileWithRecentWrites(updated, prevCurrent)
       })
@@ -10278,65 +10272,49 @@ export function DynastyProvider({ children }) {
     })
   }, [dynasties, loading])
 
+  // Copy the user's cloud dynasties to this device, for when premium ends.
+  // Returns whether they are all here now. The cloud ones stay as a soft
+  // backup: if part of this fails (network, permissions, bug) the source is
+  // still there, and the user can re-subscribe and get back to it.
+  const copyCloudDynastiesToDevice = async (whatEnded) => {
+    try {
+      const { migratedCount, failedCount } = await storageService.migrateToLocal({ deleteFromCloud: false })
+      const onDevice = applyMigrations(await indexedDBStorage.readDynasties())
+      setDynasties(prev => mergeDynastyLists(onDevice, prev.filter(d => d.storageType === 'cloud'), { isPremium: false }))
+      if (migratedCount > 0) {
+        toast.info(`${whatEnded} — ${migratedCount} cloud ${migratedCount === 1 ? 'dynasty' : 'dynasties'} copied to this device.`)
+      }
+      if (failedCount === 0) return true
+    } catch (err) {
+      console.error('[DynastyContext] copying cloud dynasties to this device failed:', err)
+    }
+    toast.error('Some cloud dynasties could not be copied to this device. They are still in the cloud. We will try again next time you open the app.')
+    return false
+  }
+
   // When the user's premium subscription ends (cancel, refund, dispute,
   // customer deletion), the webhook flips tier→free and sets
   // pendingDowngrade: true on the user doc. We pick that up here and
   // copy all of the user's cloud dynasties into local storage, so they
-  // don't lose access to their data. Cloud copies are removed after
-  // the local copy succeeds; Firestore rules still allow read of
+  // don't lose access to their data. Firestore rules still allow read of
   // owned dynasties even when not premium so this migration works.
   //
   // Guarded by a ref so concurrent re-renders don't try to migrate twice.
-  const migratingDowngradeRef = useRef(false)
+  const downgradedUidRef = useRef(null)
   useEffect(() => {
-    if (!user || !subscription?.pendingDowngrade) return
-    if (migratingDowngradeRef.current) return
-    migratingDowngradeRef.current = true
+    if (!user || isPremium || !subscription?.pendingDowngrade) return
+    if (downgradedUidRef.current === user.uid) return
+    downgradedUidRef.current = user.uid
 
-    let cancelled = false
     ;(async () => {
-      try {
-        // deleteFromCloud: false — keep cloud copies as a soft backup.
-        // If the migrate-to-local step fails partway (network, permissions,
-        // bug), we want the source data preserved in Firestore. User can
-        // re-subscribe and get back to the original cloud dynasties later,
-        // and we still have an escape hatch for recovery.
-        const result = await storageService.migrateToLocal({ deleteFromCloud: false })
-        if (cancelled) return
-
-        // Reload all dynasties so the UI reflects the migrated copies.
-        // Dedup: the export keeps the cloud copy (deleteFromCloud:false) and
-        // the local copy keeps the SAME id, so the raw concat holds both —
-        // rendering two cards per dynasty (one read-only). Apply the same
-        // local-wins-for-free-users rule the listener merge uses.
-        const all = await storageService.getDynasties()
-        const localIds = new Set(all.filter(d => d.storageType !== 'cloud').map(d => String(d.id)))
-        const deduped = all.filter(d => d.storageType !== 'cloud' || !localIds.has(String(d.id)))
-        if (!cancelled) setDynasties(deduped)
-
-        if (result?.migratedCount > 0) {
-          toast.info(
-            `Premium ended — ${result.migratedCount} cloud ${result.migratedCount === 1 ? 'dynasty' : 'dynasties'} copied to this device.`
-          )
-        }
-      } catch (err) {
-        console.error('[DynastyContext] auto-export on downgrade failed:', err)
-        // Don't clear the flag if migration failed — leave it so we
-        // retry on the next session.
-        migratingDowngradeRef.current = false
-        return
-      }
-
-      // Clear the flag only after migration succeeded.
+      if (!await copyCloudDynastiesToDevice('Premium ended')) return // flag stays set → retried next session
       try {
         await updateDoc(doc(db, 'users', user.uid), { pendingDowngrade: false })
       } catch (err) {
         console.error('Failed to clear pendingDowngrade flag:', err)
       }
     })()
-
-    return () => { cancelled = true }
-  }, [user, subscription?.pendingDowngrade, toast])
+  }, [user, isPremium, subscription?.pendingDowngrade])
 
   // Beta-grant lapse → same cloud→local rescue as a real cancellation.
   //
@@ -10352,7 +10330,7 @@ export function DynastyProvider({ children }) {
   // exactly right: each device needs its own local copy, and migrateToLocal
   // keeps the cloud copies (deleteFromCloud:false) so other devices — and a
   // future re-subscribe — still have the source data.
-  const migratingLapseRef = useRef(false)
+  const lapsedUidRef = useRef(null)
   useEffect(() => {
     if (!user || !subscription) return
     // Only beta/dev grants that have lapsed but were never downgraded.
@@ -10365,37 +10343,14 @@ export function DynastyProvider({ children }) {
 
     const guardKey = `betaLapseMigrated:${user.uid}:${endMs}`
     try { if (localStorage.getItem(guardKey) === '1') return } catch { /* ignore */ }
-    if (migratingLapseRef.current) return
-    migratingLapseRef.current = true
+    if (lapsedUidRef.current === user.uid) return
+    lapsedUidRef.current = user.uid
 
-    let cancelled = false
-    ;(async () => {
-      try {
-        // Match the cancellation path exactly: keep cloud copies as a soft
-        // backup so a re-subscribe (or another device) still has the source.
-        const result = await storageService.migrateToLocal({ deleteFromCloud: false })
-        if (cancelled) return
-        // Same local-wins dedup as the cancellation path above — the export
-        // leaves a cloud copy with the SAME id as the new local copy.
-        const all = await storageService.getDynasties()
-        const localIds = new Set(all.filter(d => d.storageType !== 'cloud').map(d => String(d.id)))
-        const deduped = all.filter(d => d.storageType !== 'cloud' || !localIds.has(String(d.id)))
-        if (!cancelled) setDynasties(deduped)
-        if (result?.migratedCount > 0) {
-          toast.info(
-            `Your free premium ended — ${result.migratedCount} cloud ${result.migratedCount === 1 ? 'dynasty' : 'dynasties'} copied to this device.`
-          )
-        }
-        try { localStorage.setItem(guardKey, '1') } catch { /* ignore */ }
-      } catch (err) {
-        console.error('[DynastyContext] beta-lapse auto-export failed:', err)
-        // Leave the guard unset so we retry next session.
-        migratingLapseRef.current = false
-      }
-    })()
-
-    return () => { cancelled = true }
-  }, [user, subscription, isPremium, toast])
+    copyCloudDynastiesToDevice('Your free premium ended').then(allCopied => {
+      if (!allCopied) return // guard stays unset → retried next session
+      try { localStorage.setItem(guardKey, '1') } catch { /* ignore */ }
+    })
+  }, [user, subscription, isPremium])
 
   // Defensive read-only guard for mutation functions. The Firestore
   // rules already reject writes from non-premium users on cloud
@@ -20989,6 +20944,11 @@ export function DynastyProvider({ children }) {
 
     // IMPORTANT: Set storageType to 'local' for imported dynasties
     cleanDynastyData.storageType = 'local'
+
+    // The import is a dynasty of its own, not a stand-in for the cloud one the
+    // exported copy came from.
+    delete cleanDynastyData.copiedFromCloudId
+    delete cleanDynastyData.copiedFromCloudAt
 
     // CRITICAL: Reset roster migration flag to ensure teamsByYear entries are properly
     // populated for all players. Without this, players may not appear on the roster

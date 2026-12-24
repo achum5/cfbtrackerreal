@@ -234,13 +234,13 @@ function sanitizeForFirestore(obj) {
 }
 
 // Get all dynasties for a specific user
-export async function getUserDynasties(userId) {
+export async function getUserDynasties(userId, { serverFirst = false } = {}) {
   try {
     const q = query(
       collection(db, DYNASTIES_COLLECTION),
       where('userId', '==', userId)
     )
-    const snapshot = await getDocs(q)
+    const snapshot = await (serverFirst ? getDocsFromServer(q) : getDocs(q))
     return snapshot.docs.map(doc => {
       const data = doc.data()
       // Remove any 'id' field from data to avoid conflicts with Firestore doc ID

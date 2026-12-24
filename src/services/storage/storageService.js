@@ -21,6 +21,7 @@ import { firebaseStorage } from './firebaseStorage';
 import {
   createDynasty as createDynastyInFirestore,
   updateDynasty as updateDynastyInFirestore,
+  getUserDynasties,
   getPlayersSubcollection,
   getGamesSubcollection,
   savePlayersToSubcollection,
@@ -41,6 +42,7 @@ import {
   writeSeasonalUpdate,
   getSeasonsSubcollection
 } from '../seasonSubcollection';
+import { addFromCloud, hasDeviceCopy } from '../../utils/dynastyStorage';
 
 // Storage type constants (per dynasty)
 export const STORAGE_TYPE = {
@@ -369,6 +371,9 @@ export const storageService = {
         // Recruiting Database recruit list -> its own subcollection too, same
         // 1MB-main-doc reasoning as players/games/weekRecaps.
         recruitingDatabasePlayers,
+        // Only mean something on this device.
+        copiedFromCloudId: _copiedFromCloudId,
+        copiedFromCloudAt: _copiedFromCloudAt,
         ...rest
       } = dynasty;
 
@@ -839,9 +844,10 @@ export const storageService = {
    * @param {string} dynastyId
    * @param {Object} options
    * @param {boolean} [options.deleteFromCloud=true] — when false, the
-   *   cloud copy is left in place as a backup. Cancel-time auto-export
-   *   uses this so a user who lapses but later re-subscribes (or who
-   *   simply needs to recover) hasn't lost their cloud data.
+   *   cloud copy is left in place as a backup, and the local one gets its
+   *   own id. Cancel-time auto-export uses this so a user who lapses but
+   *   later re-subscribes (or who simply needs to recover) hasn't lost
+   *   their cloud data.
    * @returns {Promise<{success: boolean, dynasty?: Object, players?: number, games?: number}>}
    */
   async migrateDynastyToLocal(dynastyId, options = {}) {
@@ -929,17 +935,9 @@ export const storageService = {
         storageType: STORAGE_TYPE.LOCAL,
         _subcollectionsMigrated: undefined, // local format doesn't use this flag
       };
-      // UPSERT, not blind create: the local copy keeps the cloud id, and
-      // createDynasty just pushes onto the list with no id dedupe. A retried
-      // downgrade auto-export (partial failure → pendingDowngrade re-runs the
-      // whole loop next session) or a repeat manual switch would otherwise
-      // create a SECOND local record with the same id — after which every
-      // id-keyed read/update/delete silently operates on whichever copy
-      // happens to be first, leaving the other as a stale ghost.
-      const existingLocal = await indexedDBStorage.getDynasty(dynastyId);
-      const localDynasty = existingLocal
-        ? await indexedDBStorage.updateDynasty(dynastyId, localPayload)
-        : await indexedDBStorage.createDynasty(localPayload);
+      await indexedDBStorage.changeDynasties(
+        list => addFromCloud(list, localPayload, { cloudStays: !deleteFromCloud })
+      );
 
       // Only delete cloud copy after local save succeeded AND caller
       // explicitly opted in. NOTE: deleteDynasty currently deletes only
@@ -951,7 +949,7 @@ export const storageService = {
       }
 
       log(`Migrated dynasty ${dynastyId} to local (players=${players.length}, games=${games.length}, deletedCloud=${deleteFromCloud})`);
-      return { success: true, dynasty: localDynasty, players: players.length, games: games.length };
+      return { success: true, dynasty: localPayload, players: players.length, games: games.length };
     } catch (error) {
       console.error('[Storage] Migration to local failed:', error);
       return { success: false, error: error.message };
@@ -1055,25 +1053,27 @@ export const storageService = {
    * @param {boolean} [options.deleteFromCloud=true] — pass false to
    *   preserve the cloud copies as a backup. The cancel flow uses
    *   false so a lapsed user doesn't lose Firestore data on the way
-   *   back to local.
+   *   back to local. Dynasties this device already has are skipped.
+   * @returns {Promise<{migratedCount: number, failedCount: number}>}
+   *   Throws when the list of cloud dynasties can't be read.
    */
   async migrateToLocal(options = {}) {
     const { deleteFromCloud = true } = options;
-    try {
-      const cloudDynasties = await firebaseStorage.getDynasties();
-      let migratedCount = 0;
+    // From the server: offline, the cache can answer with an empty list.
+    const cloudDynasties = (await getUserDynasties(this._userId, { serverFirst: true }))
+      .filter(d => !d._deleting);
+    const onDevice = await indexedDBStorage.readDynasties();
+    let migratedCount = 0;
+    let failedCount = 0;
 
-      for (const dynasty of cloudDynasties) {
-        const result = await this.migrateDynastyToLocal(dynasty.id, { deleteFromCloud });
-        if (result.success) {
-          migratedCount++;
-        }
-      }
-
-      return { success: true, migratedCount };
-    } catch (error) {
-      return { success: false, migratedCount: 0 };
+    for (const dynasty of cloudDynasties) {
+      if (!deleteFromCloud && hasDeviceCopy(onDevice, dynasty)) continue;
+      const result = await this.migrateDynastyToLocal(dynasty.id, { deleteFromCloud });
+      if (result.success) migratedCount++;
+      else failedCount++;
     }
+
+    return { migratedCount, failedCount };
   },
 
   // ============================================================================

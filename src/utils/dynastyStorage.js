@@ -24,51 +24,69 @@ export function lastChangedAt(dynasty) {
 // The cloud dynasty a device one was copied from. Older copies kept its id.
 const cloudIdOf = (deviceDynasty) => String(deviceDynasty.copiedFromCloudId || deviceDynasty.id)
 
-/** The copies of one cloud dynasty among the dynasties on this device. */
-export const deviceCopiesOf = (cloudId, deviceList) =>
-  deviceList.filter(d => cloudIdOf(d) === String(cloudId))
+/** Whether the device already holds this version of a cloud dynasty, or a newer one. */
+export const hasDeviceCopy = (deviceList, cloud) => deviceList.some(d =>
+  cloudIdOf(d) === String(cloud.id) && lastChangedAt(d) >= lastChangedAt(cloud))
 
-/** A copy nobody has edited since it was made. */
-export const isUntouchedCopy = (d) => !!d.copiedFromCloudId && d.copiedFromCloudAt === lastChangedAt(d)
-
-/** An id for a new device dynasty that nothing in the list uses yet. */
-export function newDeviceId(deviceList) {
+// An id that nothing in the list uses yet.
+function newDeviceId(deviceList) {
   const used = new Set(deviceList.map(d => String(d.id)))
   let id = Date.now()
   while (used.has(String(id))) id++
   return String(id)
 }
 
-/**
- * Device dynasties that share an id with an older cloud dynasty while the cloud
- * one is usable. Both have to be listed, so these need an id of their own.
- */
-export function deviceCopiesNeedingOwnId(deviceList, cloudList, { isPremium }) {
-  if (!isPremium) return []
-  const cloudById = new Map(cloudList.map(d => [String(d.id), d]))
-  return deviceList.filter(d => {
-    const cloud = cloudById.get(String(d.id))
-    return cloud && lastChangedAt(d) > lastChangedAt(cloud)
-  })
-}
-
-/** Give one device dynasty its own id, and remember the cloud dynasty it came from. */
-export const withOwnId = (deviceList, dynasty) => deviceList.map(d => (
+const withOwnId = (deviceList, dynasty) => deviceList.map(d => (
   d === dynasty ? { ...d, id: newDeviceId(deviceList), copiedFromCloudId: cloudIdOf(d) } : d
 ))
 
 /**
+ * Add a cloud dynasty to the device list. A copy (cloudStays) gets its own id,
+ * so it can be listed next to the cloud one. A dynasty already on the device is
+ * only replaced when that loses nothing: it is the same version, or an earlier
+ * copy that nobody has edited.
+ */
+export function addFromCloud(deviceList, dynasty, { cloudStays }) {
+  if (cloudStays) {
+    const untouched = deviceList.find(d =>
+      d.copiedFromCloudId === dynasty.id && d.copiedFromCloudAt === lastChangedAt(d))
+    const copy = {
+      ...dynasty,
+      id: untouched?.id || newDeviceId(deviceList),
+      copiedFromCloudId: dynasty.id,
+      copiedFromCloudAt: lastChangedAt(dynasty),
+    }
+    return untouched ? deviceList.map(d => (d === untouched ? copy : d)) : [...deviceList, copy]
+  }
+  const sameId = deviceList.find(d => String(d.id) === String(dynasty.id))
+  if (!sameId) return [...deviceList, dynasty]
+  if (lastChangedAt(sameId) === lastChangedAt(dynasty)) return deviceList.map(d => (d === sameId ? dynasty : d))
+  return [...withOwnId(deviceList, sameId), dynasty]
+}
+
+/**
+ * Give an id of its own to each device dynasty that shares one with an older
+ * cloud dynasty the user can also use, so that both can be listed.
+ */
+export function separateFromCloud(deviceList, cloudList, { isPremium }) {
+  if (!isPremium) return deviceList
+  const cloudById = new Map(cloudList.map(d => [String(d.id), d]))
+  return deviceList
+    .filter(d => cloudById.has(String(d.id)) && lastChangedAt(d) > lastChangedAt(cloudById.get(String(d.id))))
+    .reduce(withOwnId, deviceList)
+}
+
+/**
  * One list from the dynasties on this device and those in the cloud.
- * Without premium the cloud one is read-only, so an up-to-date device copy
- * stands in for it. With premium the cloud one wins when the ids are the same.
+ * With premium the cloud one wins when both have the same id. Without it the
+ * cloud one is read-only, so an up-to-date copy on the device stands in for it.
  */
 export function mergeDynastyLists(deviceList, cloudList, { isPremium }) {
+  const ids = (list) => new Set(list.map(d => String(d.id)))
   if (isPremium) {
-    const cloudIds = new Set(cloudList.map(d => String(d.id)))
+    const cloudIds = ids(cloudList)
     return [...deviceList.filter(d => !cloudIds.has(String(d.id))), ...cloudList]
   }
-  const deviceIds = new Set(deviceList.map(d => String(d.id)))
-  const standsIn = (cloud) => deviceIds.has(String(cloud.id))
-    || deviceCopiesOf(cloud.id, deviceList).some(d => lastChangedAt(d) >= lastChangedAt(cloud))
-  return [...deviceList, ...cloudList.filter(d => !standsIn(d))]
+  const deviceIds = ids(deviceList)
+  return [...deviceList, ...cloudList.filter(d => !deviceIds.has(String(d.id)) && !hasDeviceCopy(deviceList, d))]
 }
