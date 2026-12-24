@@ -36,6 +36,18 @@ describe('buildPlayersLeavingSave', () => {
     expect(updates.players.find(p => p.pid === 3).movementByYear[2027]).toBeUndefined()
   })
 
+  it('leaves the departures of another team\'s list alone', () => {
+    const ECU = 28
+    const theirs = [{ pid: 3, playerName: 'Was Leaving', reason: 'Playing Time' }]
+    const d = {
+      ...dynasty,
+      teams: { ...dynasty.teams, [ECU]: { tid: ECU, abbr: 'ECU', byYear: { 2027: { playersLeaving: theirs } } } },
+      playersLeavingByTeamYear: { [ECU]: { 2027: theirs } },
+    }
+    const { updates } = buildPlayersLeavingSave(d, [{ playerName: 'Grad Senior', reason: 'Graduating' }])
+    expect(updates.players.find(p => p.pid === 3)).toBe(dynasty.players[2])
+  })
+
   it('reports rows that match no roster player and stores them with a null pid', () => {
     const { updates, unmatchedRows } = buildPlayersLeavingSave(dynasty, [{ playerName: 'Ghost Name', reason: 'Graduating' }])
     expect(unmatchedRows).toEqual(['Ghost Name'])

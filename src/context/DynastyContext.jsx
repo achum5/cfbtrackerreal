@@ -123,6 +123,7 @@ import {
   setPendingUserTeam,
   clearPendingUserTeam,
   applyPendingUserTeam,
+  withOwnTeamFlag,
   hasPendingJob,
   getPendingJobInfo,
   addCareerEntry,
@@ -5678,23 +5679,17 @@ export function getTeamRatingsForYear(dynasty, tidOrAbbr, year) {
   const currentTid = getCurrentTeamTid(dynasty)
   const currentYear = Number(dynasty.currentYear)
 
-  // PRIORITY 1: For current user team and current year, use dynasty.teamRatings
-  // This ensures we always get the LATEST ratings if user updates them mid-season
-  if (tid === currentTid && yearNum === currentYear && dynasty.teamRatings) {
-    const tr = dynasty.teamRatings
-    if (tr.overall || tr.offense || tr.defense) {
-      return tr
-    }
-  }
+  const hasRatings = (r) => !!(r && (r.overall || r.offense || r.defense))
 
-  // PRIORITY 2: Try NEW tid-based byYear structure (for past years or other teams)
-  if (tid && dynasty.teams?.[tid]?.byYear?.[yearNum]?.teamRatings) {
-    return dynasty.teams[tid].byYear[yearNum].teamRatings
-  }
+  // PRIORITY 1: the team's own season
+  const ownRatings = tid ? dynasty.teams?.[tid]?.byYear?.[yearNum]?.teamRatings : null
+  if (hasRatings(ownRatings)) return ownRatings
 
-  // Try with string year key
-  if (tid && dynasty.teams?.[tid]?.byYear?.[String(yearNum)]?.teamRatings) {
-    return dynasty.teams[tid].byYear[String(yearNum)].teamRatings
+  // PRIORITY 2: dynasty.teamRatings, which holds only the dynasty's own team
+  // (the one dynasty.teamName names) — not a second team the user has open.
+  if (tid === currentTid && yearNum === currentYear && hasRatings(dynasty.teamRatings)) {
+    const named = Object.entries(dynasty.teams || {}).find(([, t]) => t?.name && t.name === dynasty.teamName)
+    if (!named || Number(named[0]) === Number(tid)) return dynasty.teamRatings
   }
 
   // PRIORITY 3: Try legacy teamRatingsByTeamYear (drift-aware via tid)
@@ -5784,6 +5779,12 @@ export function getCurrentCoachingStaff(dynasty, uid = null) {
 
   // No team-year base, but the per-uid override might still have content.
   return merge(null) || defaultStaff
+}
+
+/** The staff saved for the dynasty's own team in `year`, or null when nobody is named. */
+function getOwnSeasonStaff(dynasty, year) {
+  const staff = dynasty.teams?.[getCurrentTeamTid(dynasty)]?.byYear?.[year]?.coachingStaff
+  return staff?.hcName || staff?.ocName || staff?.dcName ? staff : null
 }
 
 /**
@@ -7346,6 +7347,17 @@ export function createMovement(year, type, from, to, reason = null, extra = {}) 
   }
 }
 
+// The one-list-per-season stores hold whichever team was saved last, so they
+// only stand in for `tid` when no other team has a list of its own.
+function yearOnlyFallback(dynasty, tid, year, { byYear, byTeamYear, teamField }) {
+  const isOtherTeam = (key) => /^\d+$/.test(key) && Number(key) !== Number(tid)
+  const otherTeamHasList = tid != null && (
+    Object.entries(dynasty.teams || {}).some(([key, team]) => isOtherTeam(key) && team?.byYear?.[year]?.[teamField] != null) ||
+    Object.entries(dynasty[byTeamYear] || {}).some(([key, years]) => isOtherTeam(key) && years?.[year] != null)
+  )
+  return otherTeamHasList ? null : dynasty[byYear]?.[year]
+}
+
 /**
  * Get players with pending departures for a given team and year
  * Checks tid-based byYear first, then team-centric, then year-only for backward compatibility
@@ -7372,7 +7384,9 @@ export function getPlayersLeaving(dynasty, tidOrAbbr, year) {
   if (teamYear) return teamYear
 
   // Fall back to year-only structure (legacy format)
-  return dynasty.playersLeavingByYear?.[year] || dynasty.playersLeavingByYear?.[String(year)] || []
+  return yearOnlyFallback(dynasty, tid, year, {
+    byYear: 'playersLeavingByYear', byTeamYear: 'playersLeavingByTeamYear', teamField: 'playersLeaving',
+  }) || []
 }
 
 /**
@@ -7493,8 +7507,9 @@ export function getTrainingResults(dynasty, tidOrAbbr, year) {
   if (teamYear) return teamYear
 
   // Fall back to year-only structure (legacy format)
-  return dynasty.trainingResultsByYear?.[year] ||
-         dynasty.trainingResultsByYear?.[String(year)] || {}
+  return yearOnlyFallback(dynasty, tid, year, {
+    byYear: 'trainingResultsByYear', byTeamYear: 'trainingResultsByTeamYear', teamField: 'trainingResults',
+  }) || {}
 }
 
 /**
@@ -7515,8 +7530,9 @@ export function getPortalTransferClass(dynasty, teamAbbr, year) {
   if (teamYear) return teamYear
 
   // Fall back to year-only structure (legacy format)
-  return dynasty.portalTransferClassByYear?.[year] ||
-         dynasty.portalTransferClassByYear?.[String(year)] || {}
+  return yearOnlyFallback(dynasty, tid, year, {
+    byYear: 'portalTransferClassByYear', byTeamYear: 'portalTransferClassByTeamYear', teamField: 'portalTransferClass',
+  }) || {}
 }
 
 /**
@@ -7537,8 +7553,9 @@ export function getFringeCaseClass(dynasty, teamAbbr, year) {
   if (teamYear) return teamYear
 
   // Fall back to year-only structure (legacy format)
-  return dynasty.fringeCaseClassByYear?.[year] ||
-         dynasty.fringeCaseClassByYear?.[String(year)] || {}
+  return yearOnlyFallback(dynasty, tid, year, {
+    byYear: 'fringeCaseClassByYear', byTeamYear: 'fringeCaseClassByTeamYear', teamField: 'fringeCaseClass',
+  }) || {}
 }
 
 /**
@@ -9324,6 +9341,13 @@ export function DynastyProvider({ children }) {
       // the on-open auto-persist block, so merely viewing a years-deep save
       // never writes to it. Legacy maps are preserved untouched for fallback.
       migrated = migrateDynastyToCoaches(migrated)
+
+      // Saves made while a second controlled team was open used to move the
+      // own-team flag there, and the season advance follows that flag.
+      {
+        const teams = withOwnTeamFlag(migrated.teams, migrated)
+        if (teams !== migrated.teams) migrated = { ...migrated, teams }
+      }
 
       // Self-heal for a save the flip already got wrong: align the owner's
       // coach with the season record and re-derive the member index the
@@ -11954,6 +11978,15 @@ export function DynastyProvider({ children }) {
     // BULLETPROOF: If updating players array, remove any duplicates by PID
     // This prevents duplicate players from ever being saved
     let sanitizedUpdates = { ...updates }
+    // A save made while another controlled team is open must not move the
+    // dynasty to that team. A job change does, and says so with currentTid.
+    if (!('currentTid' in sanitizedUpdates)) {
+      for (const key of Object.keys(sanitizedUpdates)) {
+        const team = key.match(/^teams\.(\d+)$/)
+        if (key === 'teams') sanitizedUpdates.teams = withOwnTeamFlag(sanitizedUpdates.teams, dynasty)
+        else if (team) sanitizedUpdates[key] = withOwnTeamFlag({ [team[1]]: sanitizedUpdates[key] }, dynasty)[team[1]]
+      }
+    }
     if (sanitizedUpdates.players && Array.isArray(sanitizedUpdates.players)) {
       const seenPIDs = new Set()
       const seenNames = new Set()
@@ -16106,7 +16139,8 @@ export function DynastyProvider({ children }) {
       // This preserves them for historical display even if they're fired in CC week
       // Also includes the user's position so their name shows in historical views
       const currentTeamAbbr = getCurrentTeamAbbr(dynasty) || dynasty.teamName
-      const currentStaff = dynasty.coachingStaff || getCurrentCoachingStaff(dynasty)
+      const currentStaff = getOwnSeasonStaff(dynasty, dynasty.currentYear)
+        || dynasty.coachingStaff || getCurrentCoachingStaff(dynasty)
 
       // Build complete staff including user's position. Single source of
       // truth for the owner's name — getCoachNameForUid pulls memberLabels
@@ -16995,7 +17029,15 @@ export function DynastyProvider({ children }) {
     const isFirstYearOnTeam = previousYearTeam !== teamAbbr
 
     // Get current coaching staff and apply any pending hires from offseason
-    let currentCoachingStaff = { ...dynasty.coachingStaff } || { hcName: null, ocName: null, dcName: null }
+    // The staff the team had last season, minus anyone fired after it (a
+    // firing is only recorded with the conference championship answers).
+    const lastSeasonStaff = isFirstYearOnTeam ? null : getOwnSeasonStaff(dynasty, previousSeasonYear)
+    const currentCoachingStaff = { ...(lastSeasonStaff || dynasty.coachingStaff) }
+    if (lastSeasonStaff) {
+      const fired = dynasty.conferenceChampionshipDataByYear?.[previousSeasonYear]
+      if (fired?.firedOCName && fired.firedOCName === currentCoachingStaff.ocName) currentCoachingStaff.ocName = null
+      if (fired?.firedDCName && fired.firedDCName === currentCoachingStaff.dcName) currentCoachingStaff.dcName = null
+    }
     const pendingHires = dynasty.pendingCoordinatorHires
     if (pendingHires) {
       if (pendingHires.filledOC && pendingHires.newOCName) {
@@ -19092,6 +19134,8 @@ export function DynastyProvider({ children }) {
     const tid = activeUserTid || getCurrentTeamTid(dynasty)
     const teamAbbr = (tid ? getAbbrFromTid(dynasty.teams, tid) : null) || getCurrentTeamAbbr(dynasty) || dynasty.teamName
     const year = dynasty.currentYear
+    // The dynasty-level copies belong to its own team; see saveSchedule.
+    const isOwnTeam = Number(tid) === Number(getCurrentTeamTid(dynasty))
 
     // Build team-centric preseason setup storage (old structure)
     const existingPreseasonSetupByTeamYear = dynasty.preseasonSetupByTeamYear || {}
@@ -19139,7 +19183,7 @@ export function DynastyProvider({ children }) {
             ...(tid ? { [tid]: { ...(existingTeamRatingsByTeamYear[tid] || {}), [year]: ratings } } : {})
           },
           // Also update legacy for backwards compatibility
-          teamRatings: ratings,
+          ...(isOwnTeam ? { teamRatings: ratings } : {}),
           preseasonSetupByTeamYear: {
             ...existingPreseasonSetupByTeamYear,
             [teamAbbr]: {
@@ -19159,10 +19203,7 @@ export function DynastyProvider({ children }) {
               }
             } : {})
           },
-          preseasonSetup: {
-            ...dynasty.preseasonSetup,
-            teamRatingsEntered: true
-          }
+          ...(isOwnTeam ? { preseasonSetup: { ...dynasty.preseasonSetup, teamRatingsEntered: true } } : {})
         }
       : {
           // Firestore: use dot notation for nested updates
@@ -19172,8 +19213,7 @@ export function DynastyProvider({ children }) {
           // Old structures — dual-write tid + abbr keys (rename-safe)
           ...buildByTeamYearUpdates('teamRatingsByTeamYear', dynasty, tid, year, ratings),
           ...buildByTeamYearUpdates('preseasonSetupByTeamYear', dynasty, tid, `${year}.teamRatingsEntered`, true),
-          teamRatings: ratings,
-          'preseasonSetup.teamRatingsEntered': true
+          ...(isOwnTeam ? { teamRatings: ratings, 'preseasonSetup.teamRatingsEntered': true } : {})
         }
 
     await updateDynasty(dynastyId, teamRatingsUpdates)
@@ -19429,6 +19469,8 @@ export function DynastyProvider({ children }) {
     const tid = activeUserTid || getCurrentTeamTid(dynasty)
     const teamAbbr = (tid ? getAbbrFromTid(dynasty.teams, tid) : null) || getCurrentTeamAbbr(dynasty) || dynasty.teamName
     const year = dynasty.currentYear
+    // The dynasty-level copies belong to its own team; see saveSchedule.
+    const isOwnTeam = Number(tid) === Number(getCurrentTeamTid(dynasty))
 
     // Build team-centric preseason setup storage (old structure)
     const existingPreseasonSetupByTeamYear = dynasty.preseasonSetupByTeamYear || {}
@@ -19482,7 +19524,7 @@ export function DynastyProvider({ children }) {
             ...(tid ? { [tid]: { ...(existingCoachingStaffByTeamYear[tid] || {}), [year]: staff } } : {})
           },
           // Also update legacy for backwards compatibility
-          coachingStaff: staff,
+          ...(isOwnTeam ? { coachingStaff: staff } : {}),
           preseasonSetupByTeamYear: {
             ...existingPreseasonSetupByTeamYear,
             [teamAbbr]: {
@@ -19502,10 +19544,7 @@ export function DynastyProvider({ children }) {
               }
             } : {})
           },
-          preseasonSetup: {
-            ...dynasty.preseasonSetup,
-            coachingStaffEntered: true
-          }
+          ...(isOwnTeam ? { preseasonSetup: { ...dynasty.preseasonSetup, coachingStaffEntered: true } } : {})
         }
       : {
           // Firestore: full coaches map (matches every other coach write path)
@@ -19517,8 +19556,7 @@ export function DynastyProvider({ children }) {
           // Old structures — dual-write tid + abbr keys (rename-safe)
           ...buildByTeamYearUpdates('coachingStaffByTeamYear', dynasty, tid, year, staff),
           ...buildByTeamYearUpdates('preseasonSetupByTeamYear', dynasty, tid, `${year}.coachingStaffEntered`, true),
-          coachingStaff: staff,
-          'preseasonSetup.coachingStaffEntered': true
+          ...(isOwnTeam ? { coachingStaff: staff, 'preseasonSetup.coachingStaffEntered': true } : {})
         }
 
     await updateDynasty(dynastyId, coachingStaffUpdates)

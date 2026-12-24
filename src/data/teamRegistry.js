@@ -2479,6 +2479,34 @@ export function setPendingUserTeam(teams, tid, position) {
 }
 
 /**
+ * `teams` with the 'currentUser' flag on the dynasty's own team and nowhere
+ * else. A page showing another team the user controls works on a copy of the
+ * dynasty with that flag moved; anything it saves would carry the move along.
+ *
+ * currentTid names the own team when dynasty.teamName agrees with it. Older
+ * saves can have a currentTid that lagged behind a job change, so without that
+ * agreement the teams already flagged on `dynasty` keep the flag.
+ * Returns the same object when nothing needs to change.
+ */
+export function withOwnTeamFlag(teams, dynasty) {
+  if (!teams || !dynasty?.teams) return teams
+  const currentName = dynasty.teams[dynasty.currentTid]?.name
+  const own = currentName && currentName === dynasty.teamName
+    ? [String(dynasty.currentTid)]
+    : Object.keys(dynasty.teams).filter(tid => dynasty.teams[tid]?.userId === 'currentUser')
+  if (own.length === 0) return teams
+
+  let next = teams
+  for (const [tid, team] of Object.entries(teams)) {
+    const isOwn = own.includes(tid)
+    if (!team || isOwn === (team.userId === 'currentUser')) continue
+    if (next === teams) next = { ...teams }
+    next[tid] = { ...team, userId: isOwn ? 'currentUser' : null }
+  }
+  return next
+}
+
+/**
  * Clear pending user team (e.g., when user cancels job change).
  * Returns updated teams object (does NOT mutate).
  *

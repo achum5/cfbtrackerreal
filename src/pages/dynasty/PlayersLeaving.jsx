@@ -1,5 +1,5 @@
 import { useParams, useNavigate, Link } from 'react-router-dom'
-import { useDynasty } from '../../context/DynastyContext'
+import { useDynasty, getPlayersLeaving } from '../../context/DynastyContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { getUserTeamTid } from '../../data/teamRegistry'
 import { PageHero, Card, EmptyState, TitleWithYear, Badge } from '../../components/ui'
@@ -102,7 +102,7 @@ export default function PlayersLeaving() {
   // in confirmedLeavers so a player who's both projected AND already
   // resolved this sync doesn't show up twice.
   const confirmedPids = new Set(confirmedLeavers.map((p) => p.pid))
-  const pendingLeavers = (currentDynasty.playersLeavingByYear?.[displayYear] || [])
+  const pendingLeavers = getPlayersLeaving(currentDynasty, userTid, displayYear)
     .filter((entry) => entry.pid != null && !confirmedPids.has(entry.pid))
     .map((entry) => {
       const player = (currentDynasty.players || []).find((p) => p.pid === entry.pid)

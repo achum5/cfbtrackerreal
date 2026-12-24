@@ -4,7 +4,7 @@ import { LAST_REGULAR_SEASON_WEEK, CONF_CHAMP_WEEK_SLOT, regularSeasonWeekOption
 import { preserveHeismanVideo, stripVideoUrl } from '../../utils/heismanVideo'
 import { saveWeeklyGamesChanges } from '../../services/dynastyService'
 import { Link, useParams, useNavigate, useLocation } from 'react-router-dom'
-import { useDynasty, getCurrentSchedule, getScheduleWithGameData, getCurrentRoster, getCurrentPreseasonSetup, getCurrentTeamRatings, getCurrentCoachingStaff, getCurrentGoogleSheet, findCurrentTeamGame, getCurrentTeamGames, GAME_TYPES, getGamesByType, getCurrentCustomConferences, MOVEMENT_TYPES, createMovement, getUserGamePerspective, isTeamInGame, getTeamGamePerspective, isFirstYearOnTeam, getCurrentTeamRecord, getTeamRecord, getCurrentTeamRanking, getTeamRanking, getEncourageTransfers, getRecruitingCommitments, buildRecruitingCommitmentUpdate, getConferenceChampionshipData, createOrUpdateCFPGameShells, createOrUpdateBowlGameShell, getUserCFPGameStatus, getCFPRoundDisplayName, propagateCFPWinner, findUserCFPGameShell, isPlayerOnRoster, getPlayerClassForYear, lookupByTeamYear, getTeamConferenceForDynasty, CLASS_PROGRESSION, replacePoll, RANK_SLOT } from '../../context/DynastyContext'
+import { useDynasty, getCurrentSchedule, getScheduleWithGameData, getCurrentRoster, getCurrentPreseasonSetup, getCurrentTeamRatings, getCurrentCoachingStaff, getCurrentGoogleSheet, findCurrentTeamGame, getCurrentTeamGames, GAME_TYPES, getGamesByType, getCurrentCustomConferences, MOVEMENT_TYPES, createMovement, getUserGamePerspective, isTeamInGame, getTeamGamePerspective, isFirstYearOnTeam, getCurrentTeamRecord, getTeamRecord, getCurrentTeamRanking, getTeamRanking, getEncourageTransfers, getPlayersLeaving, getTrainingResults, getPortalTransferClass, getFringeCaseClass, getRecruitingCommitments, buildRecruitingCommitmentUpdate, getConferenceChampionshipData, createOrUpdateCFPGameShells, createOrUpdateBowlGameShell, getUserCFPGameStatus, getCFPRoundDisplayName, propagateCFPWinner, findUserCFPGameShell, isPlayerOnRoster, getPlayerClassForYear, lookupByTeamYear, getTeamConferenceForDynasty, CLASS_PROGRESSION, replacePoll, RANK_SLOT } from '../../context/DynastyContext'
 import { useAuth } from '../../context/AuthContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { useTeamColors } from '../../hooks/useTeamColors'
@@ -1936,7 +1936,7 @@ function Dashboard() {
     const allPlayersMap = new Map()
 
     // Get players leaving this year (from playersLeavingByYear)
-    const playersLeavingThisYear = currentDynasty.playersLeavingByYear?.[year] || []
+    const playersLeavingThisYear = getPlayersLeaving(currentDynasty, teamTid, year)
     const leavingPids = new Set(playersLeavingThisYear.map(p => p.pid).filter(Boolean))
 
     existingPlayers.forEach(p => {
@@ -2067,7 +2067,7 @@ function Dashboard() {
     const leftPlayersMap = new Map()
     const pendingDepartureMap = new Map()
     // Get players leaving this year (from playersLeavingByYear)
-    const playersLeavingList = currentDynasty.playersLeavingByYear?.[year] || []
+    const playersLeavingList = getPlayersLeaving(currentDynasty, teamTid, year)
     const leavingPlayerPids = new Set(playersLeavingList.map(p => p.pid).filter(Boolean))
 
     existingPlayers.forEach(p => {
@@ -6544,8 +6544,8 @@ function Dashboard() {
               const currentTeamTid = getUserTeamTid(currentDynasty)
               const switchedTeams = previousTeamTid && currentTeamTid && previousTeamTid !== currentTeamTid
 
-              const hasPlayersLeavingData = currentDynasty?.playersLeavingByYear?.[currentDynasty.currentYear]?.length > 0
-              const playersLeavingCount = currentDynasty?.playersLeavingByYear?.[currentDynasty.currentYear]?.length || 0
+              const playersLeavingCount = getPlayersLeaving(currentDynasty, getUserTeamTid(currentDynasty), currentDynasty.currentYear).length
+              const hasPlayersLeavingData = playersLeavingCount > 0
 
               if (switchedTeams) {
                 const skippedTodos = [{
@@ -6705,7 +6705,7 @@ function Dashboard() {
             if (week === 6) {
               const offseasonDataYear = currentDynasty.currentYear - 1
 
-              const playersLeavingThisYear = currentDynasty?.playersLeavingByYear?.[offseasonDataYear] || []
+              const playersLeavingThisYear = getPlayersLeaving(currentDynasty, getUserTeamTid(currentDynasty), offseasonDataYear)
 
               const userTidForCommits = getUserTeamTid(currentDynasty)
               const recruitingCommitmentsForTeamYear = getRecruitingCommitments(currentDynasty, userTidForCommits, offseasonDataYear)
@@ -6904,7 +6904,8 @@ function Dashboard() {
                   }
                 })
                 const hasPortalTransfers = portalTransfersForClass.length > 0
-                const hasPortalTransferClassData = currentDynasty?.portalTransferClassByYear?.[offseasonDataYear]?.length > 0
+                const portalClassCount = getPortalTransferClass(currentDynasty, getUserTeamTid(currentDynasty), offseasonDataYear).length || 0
+                const hasPortalTransferClassData = portalClassCount > 0
                 const portalBlocked = !hasCommitmentsData
                 const portalComplete = (!hasPortalTransfers && hasCommitmentsData) || hasPortalTransferClassData
                 o26Todos.push({
@@ -6914,7 +6915,7 @@ function Dashboard() {
                   // Saved assignments win over the 'blocked' hint: a green row
                   // with an Edit button shouldn't say to finish Signing Day.
                   subtitle: hasPortalTransferClassData
-                    ? (() => { const n = currentDynasty.portalTransferClassByYear[offseasonDataYear].length; return `${n} transfer class${n !== 1 ? 'es' : ''} assigned` })()
+                    ? `${portalClassCount} transfer class${portalClassCount !== 1 ? 'es' : ''} assigned`
                     : portalBlocked
                       ? 'Complete Signing Day first'
                       : !hasPortalTransfers
@@ -6939,7 +6940,8 @@ function Dashboard() {
                 // Same list the modal shows and the save applies to.
                 const fringeCasePlayers = getFringeCasePlayers(currentDynasty, teamTidF, offseasonDataYear)
                 const hasFringeCases = fringeCasePlayers.length > 0
-                const hasFringeCaseClassData = currentDynasty?.fringeCaseClassByYear?.[offseasonDataYear]?.length > 0
+                const fringeClassCount = getFringeCaseClass(currentDynasty, teamTidF, offseasonDataYear).length || 0
+                const hasFringeCaseClassData = fringeClassCount > 0
                 const fringeBlocked = !hasCommitmentsData
                 const fringeComplete = (!hasFringeCases && hasCommitmentsData) || hasFringeCaseClassData
                 o26Todos.push({
@@ -6947,7 +6949,7 @@ function Dashboard() {
                   done: fringeComplete,
                   title: 'Fringe Case Class Assignment',
                   subtitle: hasFringeCaseClassData
-                    ? (() => { const n = currentDynasty.fringeCaseClassByYear[offseasonDataYear].length; return `${n} player${n !== 1 ? 's' : ''} resolved` })()
+                    ? `${fringeClassCount} player${fringeClassCount !== 1 ? 's' : ''} resolved`
                     : fringeBlocked
                       ? 'Complete Signing Day first'
                       : !hasFringeCases
@@ -7023,7 +7025,7 @@ function Dashboard() {
 
               const teamAbbr = getCurrentTeamAbbr(currentDynasty)
               const teamTid = getTidFromAbbr(teamAbbr, currentDynasty)
-              const playersLeavingThisYear = currentDynasty?.playersLeavingByYear?.[offseasonDataYear] || []
+              const playersLeavingThisYear = getPlayersLeaving(currentDynasty, getUserTeamTid(currentDynasty), offseasonDataYear)
               const leavingPids = new Set(playersLeavingThisYear.map(p => p.pid))
               const allPlayers = currentDynasty?.players || []
               const currentYearW7 = currentDynasty.currentYear
@@ -7057,8 +7059,8 @@ function Dashboard() {
                 return isPlayerOnRoster(p, teamTid || teamAbbr, currentYearW7, currentDynasty)
               })
               const trainingPlayers = [...returningPlayers, ...portalTransfers]
-              const hasTrainingResultsData = currentDynasty?.trainingResultsByYear?.[currentYearW7]?.length > 0
-              const trainingResultsCount = currentDynasty?.trainingResultsByYear?.[currentYearW7]?.length || 0
+              const trainingResultsCount = getTrainingResults(currentDynasty, teamTid, currentYearW7).length || 0
+              const hasTrainingResultsData = trainingResultsCount > 0
 
               // Incoming Freshmen Overalls live ONLY on the Signing Day phase, not
               // here on Training Results.
@@ -9477,7 +9479,7 @@ function Dashboard() {
           // Returning players + portal transfers (NOT HS/JUCO recruits)
           const teamAbbr = getCurrentTeamAbbr(currentDynasty)
           const teamTid = getTidFromAbbr(teamAbbr, currentDynasty)
-          const playersLeavingThisYear = currentDynasty?.playersLeavingByYear?.[offseasonDataYear] || []
+          const playersLeavingThisYear = getPlayersLeaving(currentDynasty, getUserTeamTid(currentDynasty), offseasonDataYear)
           const leavingPids = new Set(playersLeavingThisYear.map(p => p.pid))
           const currentYear = currentDynasty?.currentYear
 
@@ -9809,7 +9811,7 @@ function Dashboard() {
         players={(() => {
           // Players for encourage transfers: current roster after training results
           const teamAbbr = getCurrentTeamAbbr(currentDynasty)
-          const playersLeavingThisYear = currentDynasty?.playersLeavingByYear?.[currentDynasty?.currentYear] || []
+          const playersLeavingThisYear = getPlayersLeaving(currentDynasty, getUserTeamTid(currentDynasty), currentDynasty?.currentYear)
           const leavingPids = new Set(playersLeavingThisYear.map(p => p.pid))
 
           // Get returning players (not leaving)
