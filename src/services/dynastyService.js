@@ -38,6 +38,7 @@ import {
   foldTeamsByYearFieldsFromFlat,
 } from './seasonSubcollection'
 import { foldRecruitingClassesIntoTeams } from '../utils/recruitingClassRosters'
+import { stampOwnSave } from '../utils/ownSaves'
 
 const DYNASTIES_COLLECTION = 'dynasties'
 const PLAYERS_SUBCOLLECTION = 'players'
@@ -1057,7 +1058,7 @@ export async function getSeasonGamesFromServer(dynastyId, year) {
  */
 function bumpDynastyLastModifiedInBatch(batch, dynastyId) {
   const mainDocRef = doc(db, DYNASTIES_COLLECTION, dynastyId)
-  batch.update(mainDocRef, { lastModified: Date.now() })
+  batch.update(mainDocRef, { lastModified: stampOwnSave() })
 }
 
 // Like the above, but also stamps socialUpdatedAt. Other devices watch this
@@ -1065,7 +1066,7 @@ function bumpDynastyLastModifiedInBatch(batch, dynastyId) {
 // re-fetch the social subcollections — there's no live listener on them.
 function bumpSocialUpdatedAtInBatch(batch, dynastyId) {
   const mainDocRef = doc(db, DYNASTIES_COLLECTION, dynastyId)
-  const now = Date.now()
+  const now = stampOwnSave()
   batch.update(mainDocRef, { lastModified: now, socialUpdatedAt: now })
 }
 
@@ -1354,67 +1355,58 @@ export function stableStringify(v) {
 /**
  * INCREMENTAL save for the Recruiting Database subcollection. Callers pass the
  * complete current list (import, batch edit, delete, JSON restore all rebuild
- * the whole array), but we only WRITE the docs that are new or actually changed
- * and only DELETE the ones removed — computed by diffing against the stored
- * copies. The previous version re-wrote every recruit on every save, which
+ * the whole array), but we only WRITE the docs that are new or actually changed.
+ * The previous version re-wrote every recruit on every save, which
  * doesn't scale: a heavy user building a 10k-recruit database would issue 10k
  * writes on every single add and blow past Firestore's queued-write ceiling
  * ("resource-exhausted: Write stream exhausted maximum allowed queued writes").
  * Now adding 19 recruits to 110 writes 19 docs, and editing one writes one.
  * Batched with the same inter-batch delay savePlayersToSubcollection uses, for
  * the rare case where the delta itself spans multiple Firestore batches.
+ *
+ * @param {Array} [options.before] - the list `players` was made from. What
+ *   differs between the two is what the user did, and only that is written:
+ *   a recruit a teammate added or edited meanwhile, or one that failed to load
+ *   here, is in neither list as a change and stays. Without it nothing is
+ *   deleted, and `players` is compared with what is stored.
  */
-export async function saveRecruitingDatabaseSubcollection(dynastyId, players) {
+export async function saveRecruitingDatabaseSubcollection(dynastyId, players, { before = null } = {}) {
   const toSave = (players || []).filter(p => p?.pid != null)
   try {
-    const ref = collection(db, DYNASTIES_COLLECTION, dynastyId, RECRUITING_DATABASE_SUBCOLLECTION)
-    const existingSnapshot = await getDocs(ref)
-    const existingById = new Map(existingSnapshot.docs.map(d => [d.id, d.data()]))
-    const nextIds = new Set(toSave.map(p => String(p.pid)))
-    let orphanedIds = [...existingById.keys()].filter(id => !nextIds.has(id))
-
-    // Mass-deletion guard — same rule savePlayersToSubcollection has had all
-    // along, which this save was missing. Every caller sends "the complete
-    // current list" from React state, and a FAILED board load is caught
-    // upstream and treated as an empty board. So one bad load (the recurring
-    // 15s fetch timeout, a rules hiccup, flaky mobile network) followed by
-    // ANY board edit made this orphan pass delete the entire national board
-    // except the handful of rows in memory — silently, and the deletion then
-    // looked like "recruits randomly disappearing" long after the actual
-    // failure. Skipping cleanup keeps stale rows around (harmless, cleaned
-    // next healthy save); deleting real rows is unrecoverable.
-    const existingCount = existingById.size
-    if (orphanedIds.length > 0 && existingCount > 50) {
-      const pct = (orphanedIds.length / existingCount) * 100
-      if (pct > 50) {
-        console.error(`[saveRecruitingDatabaseSubcollection] SAFETY CHECK BLOCKED: would delete ${orphanedIds.length} of ${existingCount} recruits (${pct.toFixed(1)}%) — the in-memory board is likely a failed/partial load, not a real mass removal. Saving ${toSave.length} recruits WITHOUT orphan cleanup.`)
-        orphanedIds = []
-      }
+    let beforeById
+    if (before) {
+      beforeById = new Map(before.filter(p => p?.pid != null).map(p => [String(p.pid), p]))
+    } else {
+      const stored = await getDocs(collection(db, DYNASTIES_COLLECTION, dynastyId, RECRUITING_DATABASE_SUBCOLLECTION))
+      beforeById = new Map(stored.docs.map(d => [d.id, d.data()]))
     }
+    const nextIds = new Set(toSave.map(p => String(p.pid)))
+    const removedIds = before ? [...beforeById.keys()].filter(id => !nextIds.has(id)) : []
 
-    // Only new or content-changed recruits. _firestoreId is a client-only field
-    // that never lands in Firestore, so strip it before both comparing and
-    // writing (otherwise every recruit would look "changed").
+    // _firestoreId is a client-only field that never lands in Firestore, so
+    // strip it before both comparing and writing (otherwise every recruit
+    // would look "changed").
+    const storable = ({ _firestoreId, ...raw }) => sanitizeForFirestore(raw)
     const changed = []
     for (const player of toSave) {
-      const { _firestoreId, ...raw } = player
-      const data = sanitizeForFirestore(raw)
-      const prev = existingById.get(String(player.pid))
-      if (!prev || stableStringify(data) !== stableStringify(prev)) {
+      const prev = beforeById.get(String(player.pid))
+      if (prev === player) continue
+      const data = storable(player)
+      if (!prev || stableStringify(data) !== stableStringify(storable(prev))) {
         changed.push({ pid: String(player.pid), data })
       }
     }
 
     // Truly nothing to do — don't touch Firestore at all (no write, no bump).
-    if (changed.length === 0 && orphanedIds.length === 0) return
+    if (changed.length === 0 && removedIds.length === 0) return
 
     // Delete removed recruits (batched).
-    for (let i = 0; i < orphanedIds.length; i += BATCH_SIZE) {
+    for (let i = 0; i < removedIds.length; i += BATCH_SIZE) {
       const batch = writeBatch(db)
-      orphanedIds.slice(i, i + BATCH_SIZE).forEach(id => {
+      removedIds.slice(i, i + BATCH_SIZE).forEach(id => {
         batch.delete(doc(db, DYNASTIES_COLLECTION, dynastyId, RECRUITING_DATABASE_SUBCOLLECTION, id))
       })
-      await commitBatch(batch, { oneOfMany: orphanedIds.length > BATCH_SIZE })
+      await commitBatch(batch, { oneOfMany: removedIds.length > BATCH_SIZE })
     }
 
     // Write only the changed/new recruits (batched, small delay between batches
@@ -1444,9 +1436,9 @@ export async function saveRecruitingDatabaseSubcollection(dynastyId, players) {
         await new Promise(resolve => setTimeout(resolve, recruitChunks.length > 3 ? 300 : 200))
       }
     }
-    // Only orphans were deleted (no doc writes) — still bump lastModified so the
+    // Only removals (no doc writes) — still bump lastModified so the
     // deletion propagates to other devices.
-    if (changed.length === 0 && orphanedIds.length > 0) {
+    if (changed.length === 0 && removedIds.length > 0) {
       const batch = writeBatch(db)
       bumpDynastyLastModifiedInBatch(batch, dynastyId)
       await commitBatch(batch)

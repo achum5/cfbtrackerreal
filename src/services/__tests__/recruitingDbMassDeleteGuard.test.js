@@ -1,13 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
-// saveRecruitingDatabaseSubcollection deletes any existing doc missing from
-// the list it's given, and every caller sends "the complete current board"
-// from React state — while a FAILED board load is caught upstream and
-// treated as an empty board. One bad load followed by any edit therefore
-// wiped the national board down to whatever was in memory, silently. The
-// players and games saves have long had a >50% deletion circuit breaker for
-// exactly this stale-state shape; this pins the same guard on the
-// recruiting database.
+// Every caller sends "the complete current board" from React state. That list
+// can be behind: a teammate added a recruit meanwhile, or the board failed to
+// load and is treated as empty. So a recruit is only deleted or written when it
+// differs from the list the user started from, never for being absent.
 
 vi.mock('../../config/firebase', () => ({ db: {}, auth: {}, storage: {} }))
 
@@ -48,26 +44,36 @@ beforeEach(() => {
   state.sets = []
 })
 
-describe('saveRecruitingDatabaseSubcollection mass-deletion guard', () => {
-  it('blocks the wipe when a stale (near-empty) board is saved over a large one', async () => {
-    state.existingDocs = seedExisting(100)
-    // A failed load left 3 recruits in memory; the user edits one and saves.
-    await saveRecruitingDatabaseSubcollection('dyn-1', [recruit(1), recruit(2), { ...recruit(3), stars: 5 }])
-    expect(state.deletes).toHaveLength(0)
-    // The edit itself still lands.
-    expect(state.sets.some((w) => w.path.endsWith('/3'))).toBe(true)
+const board = (n) => Array.from({ length: n }, (_, i) => recruit(i + 1))
+const written = () => state.sets.map((w) => w.path.split('/').pop())
+
+describe('saveRecruitingDatabaseSubcollection', () => {
+  it('writes only what changed and deletes only what was removed', async () => {
+    const before = board(100)
+    const next = [...before.slice(0, 95).map((r) => (r.pid === 3 ? { ...r, stars: 5 } : { ...r })), recruit(101)]
+    await saveRecruitingDatabaseSubcollection('dyn-1', next, { before })
+    expect(written()).toEqual(['3', '101'])
+    expect(state.deletes.sort()).toEqual(['100', '96', '97', '98', '99'])
   })
 
-  it('still performs normal small cleanups on a healthy board', async () => {
+  it('leaves recruits alone that this page never had', async () => {
     state.existingDocs = seedExisting(100)
-    const kept = Array.from({ length: 95 }, (_, i) => recruit(i + 1))
-    await saveRecruitingDatabaseSubcollection('dyn-1', kept)
-    expect(state.deletes.sort()).toEqual(['100', '96', '97', '98', '99'].sort())
+    const before = board(3) // the rest failed to load, or were just added by a teammate
+    await saveRecruitingDatabaseSubcollection('dyn-1', [before[0], before[1], { ...before[2], stars: 5 }], { before })
+    expect(written()).toEqual(['3'])
+    expect(state.deletes).toEqual([])
   })
 
-  it('leaves small boards alone (a 10-recruit board can legitimately be emptied)', async () => {
-    state.existingDocs = seedExisting(10)
-    await saveRecruitingDatabaseSubcollection('dyn-1', [recruit(1)])
-    expect(state.deletes).toHaveLength(9)
+  it('removes most of a board when the user did', async () => {
+    const before = board(100)
+    await saveRecruitingDatabaseSubcollection('dyn-1', before.slice(0, 2), { before })
+    expect(state.deletes).toHaveLength(98)
+  })
+
+  it('without the earlier list, fills in what is not stored and deletes nothing', async () => {
+    state.existingDocs = seedExisting(100)
+    await saveRecruitingDatabaseSubcollection('dyn-1', [recruit(1), recruit(101)])
+    expect(written()).toEqual(['101'])
+    expect(state.deletes).toEqual([])
   })
 })

@@ -153,6 +153,8 @@ import { shapeTargetForDatabase } from '../utils/recruitAttributes'
 import { settleOrProceed } from '../utils/firestoreWriteGuard'
 import { describeInvalidFirestoreValues, findInvalidFirestoreValues } from '../utils/firestorePayloadAudit'
 import { withTimeout } from '../utils/withTimeout'
+import { hasWritesInFlight } from '../utils/cloudSyncStatus'
+import { isOwnSave, stampOwnSave } from '../utils/ownSaves'
 import { mergeEdit } from '../utils/mergeEdit'
 import { foldRecruitingClassesIntoTeams, stripRecruitingClassRosterFromTeams } from '../utils/recruitingClassRosters'
 import { noteEditsSaved, useOtherTabSaves } from '../hooks/useOtherTabSaves'
@@ -7779,6 +7781,41 @@ export function DynastyProvider({ children }) {
   const phaseTransitionInProgressRef = useRef(false)
   // Timestamp of when skip was set - auto-clears after timeout to prevent stuck state
   const skipListenerTimestampRef = useRef(0)
+  // A snapshot skipped because this page was saving can carry somebody else's
+  // save too, and Firestore doesn't send it again. Keep the latest one when it
+  // does, and go through it once our own saves have reached the server.
+  const lastSaveSeenRef = useRef(new Map()) // `${listener}:${dynastyId}` -> lastModified
+  const heldSnapshotsRef = useRef(new Map()) // listener -> goes through its latest skipped snapshot
+  const heldTimerRef = useRef(null)
+
+  const hasSomeoneElsesSave = (listener, docs) => {
+    let found = false
+    for (const d of docs) {
+      const key = `${listener}:${d.id}`
+      if (lastSaveSeenRef.current.get(key) !== d.lastModified && !isOwnSave(d)) found = true
+      lastSaveSeenRef.current.set(key, d.lastModified)
+    }
+    return found
+  }
+
+  const goThroughHeldSnapshots = () => {
+    clearTimeout(heldTimerRef.current)
+    if (phaseTransitionInProgressRef.current || hasWritesInFlight() || Date.now() - skipListenerTimestampRef.current < 2000) {
+      heldTimerRef.current = setTimeout(goThroughHeldSnapshots, 1000)
+      return
+    }
+    skipListenerUpdatesCountRef.current = 0
+    const held = [...heldSnapshotsRef.current.values()]
+    heldSnapshotsRef.current.clear()
+    for (const goThrough of held) goThrough()
+  }
+
+  const holdSnapshot = (listener, isNews, goThrough) => {
+    if (!isNews && !heldSnapshotsRef.current.has(listener)) return
+    heldSnapshotsRef.current.set(listener, goThrough)
+    goThroughHeldSnapshots()
+  }
+
   // CRITICAL: Track when we last updated players locally to prevent listener from overwriting
   // This is separate from skip counter because player updates need longer protection
   const lastPlayersUpdateTimestampRef = useRef(0)
@@ -9524,7 +9561,7 @@ export function DynastyProvider({ children }) {
     })
 
     // Subscribe to real-time updates for cloud dynasties (Firestore)
-    const unsubscribe = subscribeToDynasties(user.uid, async (firestoreDynasties, meta) => {
+    const onDynasties = async (firestoreDynasties, meta, { held = false } = {}) => {
       // A confirmed-from-server snapshot proves every dynasty it contains is
       // NOT sitting on a stale local cache right now — mark them regardless
       // of the skip/transition guards below (same reasoning as onFreshGames/
@@ -9536,8 +9573,12 @@ export function DynastyProvider({ children }) {
         for (const d of firestoreDynasties) markPcDynastyPartConfirmed(d.id, 'dynastyDoc')
       }
 
+      const isNews = hasSomeoneElsesSave('own', firestoreDynasties)
+      const hold = () => holdSnapshot('own', isNews, () => onDynasties(firestoreDynasties, meta, { held: true }))
+
       // Check if phase transition is in progress - ALWAYS skip during transitions
       if (phaseTransitionInProgressRef.current) {
+        hold()
         return
       }
 
@@ -9551,9 +9592,12 @@ export function DynastyProvider({ children }) {
           skipListenerUpdatesCountRef.current = 0
         } else {
           skipListenerUpdatesCountRef.current--
+          hold()
           return
         }
       }
+      heldSnapshotsRef.current.delete('own')
+      const lastOwnSave = skipListenerTimestampRef.current
 
       // Half-deleted dynasties: a teardown that died partway leaves the main
       // doc alive with some subcollections already gone. It's tombstoned with
@@ -9992,9 +10036,15 @@ export function DynastyProvider({ children }) {
       // protection — the very next snapshot could silently revert it. Now
       // applied uniformly to every dynasty in the incoming snapshot, not just
       // the one currently open.
+      //
+      // A held snapshot was read after our saves reached the server, so it has
+      // them. Protecting those fields would drop what the other person changed.
+      const reconcile = held && skipListenerTimestampRef.current === lastOwnSave
+        ? (fresh) => fresh
+        : reconcileWithRecentWrites
       setDynasties(prevDynasties => migratedDynasties.map(fresh => {
         const prev = prevDynasties.find(d => String(d.id) === String(fresh.id))
-        return prev ? reconcileWithRecentWrites(fresh, prev) : fresh
+        return prev ? reconcile(fresh, prev) : fresh
       }))
       setLoading(false)
       setCloudSyncing(false)
@@ -10017,7 +10067,7 @@ export function DynastyProvider({ children }) {
           const stillInCloud = cloudDynastiesWithSubcollections.some(d => d.id === prevCurrent.id)
           return isOwnedByUser && !stillInCloud ? null : prevCurrent
         }
-        return reconcileWithRecentWrites(updated, prevCurrent)
+        return reconcile(updated, prevCurrent)
       })
 
       // PERSIST MIGRATION FLAGS: Save migration flags back to Firestore so migrations don't run again
@@ -10139,9 +10189,10 @@ export function DynastyProvider({ children }) {
 
       // Run the persistence (don't await - let it run in background but serially)
       processMigrationPersistence()
-    })
+    }
+    const unsubscribe = subscribeToDynasties(user.uid, onDynasties)
 
-    return () => { clearTimeout(bootWatchdog); unsubscribe() }
+    return () => { clearTimeout(bootWatchdog); unsubscribe(); heldSnapshotsRef.current.delete('own') }
     // Intentionally omitting currentDynasty?.id: the listener uses
     // currentDynastyIdRef internally, so navigating between dynasties
     // doesn't tear down and re-establish the Firestore subscription.
@@ -10821,7 +10872,7 @@ export function DynastyProvider({ children }) {
     try {
       const newDynasty = await createDynastyInFirestore(user.uid, {
         ...newDynastyData,
-        lastModified: Date.now(),
+        lastModified: stampOwnSave(),
         // New dynasties start with subcollections enabled to avoid 1MB limit
         _subcollectionsMigrated: true
       })
@@ -11882,7 +11933,7 @@ export function DynastyProvider({ children }) {
     // Add lastModified timestamp to updates (unless skipLastModified is true)
     const updatesWithTimestamp = removeUndefined({
       ...sanitizedUpdates,
-      ...(skipLastModified ? {} : { lastModified: Date.now() })
+      ...(skipLastModified ? {} : { lastModified: isLocalStorage ? Date.now() : stampOwnSave() })
     })
 
     if (isLocalStorage) {
@@ -19745,11 +19796,12 @@ export function DynastyProvider({ children }) {
     lastRecruitingDbUpdateTimestampRef.current = Date.now()
     lastRecruitingDbUpdateDynastyIdRef.current = dynastyId
     bumpSkipCount(3)
+    skipListenerTimestampRef.current = Date.now()
 
     // Capped like the other cloud saves: a slow/marginal connection must not
     // spin the Recruiting Database's Saving… UI forever (the delta is durable
     // locally and syncs in the background). Fast rejections still surface.
-    await settleOrProceed(saveRecruitingDatabaseSubcollection(dynastyId, players), 10000, `updateRecruitingDatabasePlayers(${dynastyId})`)
+    await settleOrProceed(saveRecruitingDatabaseSubcollection(dynastyId, players, { before: dynasty.recruitingDatabasePlayers || [] }), 10000, `updateRecruitingDatabasePlayers(${dynastyId})`)
     lastRecruitingDbUpdateTimestampRef.current = Date.now()
 
     // Optimistic local update, same shape as updatePlayer's single-doc
@@ -20695,7 +20747,7 @@ export function DynastyProvider({ children }) {
           customConferences: conferences,
           'preseasonSetup.conferencesEntered': true,
           ...cloudPatch,
-          lastModified: Date.now()
+          lastModified: stampOwnSave()
         })
       }
 
@@ -22251,10 +22303,15 @@ export function DynastyProvider({ children }) {
     if (!dynId) return
     const guard = () => skipListenerUpdatesCountRef.current === 0 && !phaseTransitionInProgressRef.current
     const apply = (patch) => {
-      if (!patch || !Object.keys(patch).length) return
+      if (!Object.keys(patch).length) return
+      setSharedDynasties(prev => prev.map(d => String(d.id) === String(dynId) ? { ...d, ...patch } : d))
+      setCurrentDynasty(prev => (prev && String(prev.id) === String(dynId)) ? { ...prev, ...patch } : prev)
+    }
+    const applyCached = (patch) => {
       // Recent-write protection (same rule as the owner path's
-      // reconcileWithRecentWrites): a server re-read racing this editor's
-      // own just-saved roster/games must not revert them with a stale copy.
+      // reconcileWithRecentWrites): a cached copy must not revert this
+      // editor's own just-saved roster/games. Server reads are checked by
+      // when they started instead, see isStaleFreshRead.
       const now = Date.now()
       if (patch.players
           && String(lastPlayersUpdateDynastyIdRef.current) === String(dynId)
@@ -22266,9 +22323,7 @@ export function DynastyProvider({ children }) {
           && (now - lastGamesUpdateTimestampRef.current) < RECENT_WRITE_PROTECTION_MS) {
         delete patch.games
       }
-      if (!Object.keys(patch).length) return
-      setSharedDynasties(prev => prev.map(d => String(d.id) === String(dynId) ? { ...d, ...patch } : d))
-      setCurrentDynasty(prev => (prev && String(prev.id) === String(dynId)) ? { ...prev, ...patch } : prev)
+      apply(patch)
     }
     try {
       const [players, games, recaps, seasons, recruitingDb] = await Promise.all([
@@ -22280,7 +22335,7 @@ export function DynastyProvider({ children }) {
         getSeasonsSubcollection(dynId, { onFresh: (fresh) => { if (guard()) apply(fresh) } }),
         // Recruiting Database — without this, a teammate's recruit edits stay
         // invisible to other shared-league editors until a full page reload.
-        getRecruitingDatabaseSubcollection(dynId, { onFresh: (fresh) => { if (guard()) apply({ recruitingDatabasePlayers: fresh }) } }).catch(() => []),
+        getRecruitingDatabaseSubcollection(dynId, { onFresh: (fresh, meta) => { if (guard() && !isStaleFreshRead(dynId, meta, lastRecruitingDbUpdateTimestampRef, lastRecruitingDbUpdateDynastyIdRef)) apply({ recruitingDatabasePlayers: fresh }) } }).catch(() => []),
       ])
       if (!guard()) return
       const patch = {}
@@ -22289,7 +22344,7 @@ export function DynastyProvider({ children }) {
       if (recaps && Object.keys(recaps).length) patch.weekRecapsByYear = recaps
       if (seasons && Object.keys(seasons).length) Object.assign(patch, seasons)
       if (Array.isArray(recruitingDb) && recruitingDb.length) patch.recruitingDatabasePlayers = recruitingDb
-      apply(patch)
+      applyCached(patch)
     } catch (e) {
       console.warn('[shared sync] subcollection refresh failed:', e?.code || e?.message || e)
     }
@@ -22300,7 +22355,8 @@ export function DynastyProvider({ children }) {
       setSharedDynasties([])
       return
     }
-    const unsub = subscribeToSharedDynasties(user.uid, (leagues) => {
+    const onShared = (leagues, { held = false } = {}) => {
+      const isNews = hasSomeoneElsesSave('shared', leagues)
       // Drain the write-echo skip counter here too. updateDynasty sets it to
       // 3 on EVERY cloud write, but only the OWNER listener decremented it —
       // a shared write never fires that listener for the writer, so a
@@ -22312,9 +22368,11 @@ export function DynastyProvider({ children }) {
           skipListenerUpdatesCountRef.current = 0
         } else {
           skipListenerUpdatesCountRef.current--
+          holdSnapshot('shared', isNews, () => onShared(leagues, { held: true }))
           return
         }
       }
+      heldSnapshotsRef.current.delete('shared')
       const tagged = leagues
         .filter(d => d.userId !== user.uid)
         .map(d => ({ ...d, storageType: 'cloud' }))
@@ -22360,7 +22418,7 @@ export function DynastyProvider({ children }) {
           // arriving within the recent-write window must not revert fields
           // this editor just saved (skip-counter drain alone is shorter than
           // the 20s durability window).
-          return reconcileWithRecentWrites(merged, prev)
+          return held ? merged : reconcileWithRecentWrites(merged, prev)
         })
         // Only re-pull subcollections when THIS shared dynasty's main doc
         // advanced (a teammate wrote to it). When the fire was caused by a
@@ -22388,8 +22446,9 @@ export function DynastyProvider({ children }) {
           return null
         })
       }
-    })
-    return unsub
+    }
+    const unsub = subscribeToSharedDynasties(user.uid, onShared)
+    return () => { unsub(); heldSnapshotsRef.current.delete('shared') }
   }, [user?.uid])
 
   // Merge owner dynasties + shared dynasties, dedup by id. Owner entries

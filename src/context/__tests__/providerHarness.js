@@ -180,8 +180,12 @@ const {
       }
     },
     onSnapshot: (q, onNext) => {
+      let last
       const fire = () => {
         const snap = q.isDoc ? docSnap(q.path) : querySnap(q)
+        const now = JSON.stringify(q.isDoc ? snap.data() : snap.docs.map(d => [d.id, d.data()]))
+        if (now === last) return
+        last = now
         setTimeout(() => { if (cloud.listeners.has(fire)) onNext(snap) })
       }
       cloud.listeners.add(fire)
@@ -295,6 +299,12 @@ export function saveInAnotherTab(...dynasties) {
   putOnDevice(...dynasties)
   localStorage.setItem('cfb-dynasties-changed', `other tab ${Math.random()}`)
   window.dispatchEvent(Object.assign(new globalThis.Event('storage'), { key: 'cfb-dynasties-changed' }))
+}
+
+/** A teammate, or this user on another device, saves: putInCloud on top of what is there. */
+export function saveFromElsewhere(id, main = {}, sub = {}) {
+  putInCloud(id, { ...inCloud(id), lastModified: Date.now() + 0.5, ...main }, sub)
+  for (const fire of [...cloud.listeners]) fire()
 }
 
 /** Mount a component with working hooks. `app.v` is its context value. */
