@@ -4,7 +4,7 @@ import { Link, useParams, useNavigate, useSearchParams, useLocation } from 'reac
 import { getTeamLogo, getMascotName as getMascotNameFromTeams, stripMascotFromName } from '../../data/teams'
 import { teamAbbreviations } from '../../data/teamAbbreviations'
 import { TEAMS, resolveTid, getCurrentTeamAbbr, getGameTeamInfo, getAbbrFromTeamName, getTidFromAbbr, getOriginalTeamAbbr } from '../../data/teamRegistry'
-import { useDynasty, GAME_TYPES, getCurrentCustomConferences, buildRecordUpdatePayload, calculateTeamRecordFromGames, getStoredTeamRecord, getTeamRecord, getTeamRankForWeek, propagateCFPWinner, isPlayerOnRoster, getRecordAsOfGame, rankSlotForGame } from '../../context/DynastyContext'
+import { useDynasty, GAME_TYPES, getCustomConferencesForYear, buildRecordUpdatePayload, calculateTeamRecordFromGames, getStoredTeamRecord, getTeamRecord, getTeamRankForWeek, propagateCFPWinner, isPlayerOnRoster, getRecordAsOfGame, rankSlotForGame } from '../../context/DynastyContext'
 import { useAuth } from '../../context/AuthContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { getFullRecapPrompt } from '../../services/geminiService'
@@ -871,8 +871,8 @@ export default function GameEdit() {
   const isTeam1UserTeam = team1Tid === userTidForGame
   const isTeam2UserTeam = team2Tid === userTidForGame
 
-  // Auto-detect conference game
-  const customConferences = getCurrentCustomConferences(currentDynasty)
+  // Auto-detect conference game, by the conferences of the game's own season
+  const customConferences = getCustomConferencesForYear(currentDynasty, gameYear)
   const team1Conference = getTeamConference(team1Abbr, customConferences, currentDynasty?.teams)
   const team2Conference = getTeamConference(team2Abbr, customConferences, currentDynasty?.teams)
   const isConferenceGame = team1Conference && team2Conference &&
@@ -1004,9 +1004,10 @@ export default function GameEdit() {
     })
     let { wins = 0, losses = 0, confWins = 0, confLosses = 0 } = baseline
 
-    // For CPU teams whose regular-season games aren't in dynasty.games,
-    // fall back to standings / stored records as the pre-game baseline.
-    if (wins + losses === 0) {
+    // In the postseason, a CPU team whose games aren't in dynasty.games falls
+    // back to its stored record. Never during the season: that record is the
+    // whole season's, so an opener would show the final record plus a game.
+    if (wins + losses === 0 && computedWeekFlags.gameType !== GAME_TYPES.REGULAR) {
       const stored = getStoredTeamRecord(currentDynasty, tid, gameYear)
       if (stored && (stored.wins > 0 || stored.losses > 0)) {
         wins = stored.wins; losses = stored.losses
@@ -1017,7 +1018,7 @@ export default function GameEdit() {
     // Apply the in-progress current game from formData.
     const t1Score = parseInt(formData.team1Score, 10)
     const t2Score = parseInt(formData.team2Score, 10)
-    const confNow = !!(formData.isConferenceGame || isConferenceGame)
+    const confNow = !!formData.isConferenceGame
     if (Number.isFinite(t1Score) && Number.isFinite(t2Score) && t1Score !== t2Score) {
       const isT1 = Number(tid) === Number(team1Tid)
       const teamScore = isT1 ? t1Score : t2Score
@@ -1053,7 +1054,7 @@ export default function GameEdit() {
       existingGame?.team1Score, existingGame?.team2Score,
       existingGame?.isConferenceGame,
       formData.team1Score, formData.team2Score,
-      formData.isConferenceGame, isConferenceGame,
+      formData.isConferenceGame, computedWeekFlags.gameType,
     ]
   )
   const live2 = useMemo(
@@ -1068,7 +1069,7 @@ export default function GameEdit() {
       existingGame?.team1Score, existingGame?.team2Score,
       existingGame?.isConferenceGame,
       formData.team1Score, formData.team2Score,
-      formData.isConferenceGame, isConferenceGame,
+      formData.isConferenceGame, computedWeekFlags.gameType,
     ]
   )
 
@@ -1350,7 +1351,10 @@ export default function GameEdit() {
         team2ConfRecord: existingGame.team2ConfRecord || '',
         location: locationValue,
         aiRecap: existingGame.aiRecap || existingGame.gameNote || '',
-        isConferenceGame: existingGame.isConferenceGame || isConferenceGame,
+        // A played game keeps what was saved with it. A scheduled one may have
+        // been added before its conferences were set, so detect it again.
+        isConferenceGame: !!(existingGame.isConferenceGame
+          || ((existingGame.isConferenceGame == null || !(score1 > 0 || score2 > 0)) && isConferenceGame)),
         // Player of the Week fields
         conferencePOW: existingGame.conferencePOW || '',
         confDefensePOW: existingGame.confDefensePOW || '',
@@ -1646,7 +1650,7 @@ export default function GameEdit() {
         // and clobbers the manual record with the games-only calculation.
         recordsAutoFilled: autoFillRecords,
         homeTeamTid,
-        isConferenceGame: formData.isConferenceGame || isConferenceGame,
+        isConferenceGame: !!formData.isConferenceGame,
         aiRecap: formData.aiRecap,
         // Player of the Week fields - always include to allow clearing
         conferencePOW: formData.conferencePOW || '',
@@ -1871,7 +1875,7 @@ export default function GameEdit() {
         // and clobbers the manual record with the games-only calculation.
         recordsAutoFilled: autoFillRecords,
         homeTeamTid,
-        isConferenceGame: formData.isConferenceGame || isConferenceGame,
+        isConferenceGame: !!formData.isConferenceGame,
         aiRecap: formData.aiRecap,
         // Player of the Week fields - always include to allow clearing
         conferencePOW: formData.conferencePOW || '',
