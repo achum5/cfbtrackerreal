@@ -1001,12 +1001,17 @@ export function resolveCfpSlotForGame(dynasty, game) {
   const idMatch = typeof game.id === 'string' && game.id.match(/^(cfp(?:fr|qf|sf)\d|cfpnc)-\d+$/)
   if (idMatch && idMatch[1].startsWith(prefix)) return idMatch[1]
   if (prefix === 'cfpnc') return 'cfpnc'
-  if (game.bowlName) {
-    const byBowl = getSlotIdFromBowlName(game.bowlName)
+  const seeds = dynasty?.cfpSeedsByYear?.[game.year] ?? dynasty?.cfpSeedsByYear?.[String(game.year)] ?? []
+  // The playoff bowls rotate, so the usual bowl-to-slot list only holds for a
+  // season with no bowl assignments of its own. With them, the seeds decide.
+  const bowlConfig = dynasty?.cfpBowlConfigByYear?.[game.year]
+  if (game.bowlName && !(bowlConfig && seeds.length > 0)) {
+    const byBowl = bowlConfig
+      ? Object.keys(CFP_BRACKET_SLOTS).find(id => id.startsWith(prefix) && getBowlForSlot(id, bowlConfig) === game.bowlName)
+      : getSlotIdFromBowlName(game.bowlName)
     if (byBowl && byBowl.startsWith(prefix)) return byBowl
   }
 
-  const seeds = dynasty?.cfpSeedsByYear?.[game.year] ?? dynasty?.cfpSeedsByYear?.[String(game.year)] ?? []
   const seedOf = (tid) => {
     if (tid == null) return null
     const entry = seeds.find(s => s && s.tid != null && Number(s.tid) === Number(tid))
@@ -1041,6 +1046,25 @@ export function resolveCfpSlotForGame(dynasty, game) {
     }
   }
   return null
+}
+
+/**
+ * Where the saved record of a conference title game, bowl or playoff game sits
+ * in dynasty.games, or -1. By its teams, bowl or bracket slot, never by season
+ * alone: every conference has a title game, and there are dozens of bowls.
+ */
+export function findPostseasonGameIndex(dynasty, game) {
+  const type = detectGameType(game)
+  const slot = resolveCfpSlotForGame(dynasty, game)
+  const sameTeams = (g) =>
+    (sameTid(g.team1Tid, game.team1Tid) && sameTid(g.team2Tid, game.team2Tid)) ||
+    (sameTid(g.team1Tid, game.team2Tid) && sameTid(g.team2Tid, game.team1Tid))
+  return (dynasty?.games || []).findIndex(g =>
+    g && Number(g.year) === Number(game.year) && detectGameType(g) === type && (
+      sameTeams(g) ||
+      (type === GAME_TYPES.BOWL && !!game.bowlName && g.bowlName === game.bowlName) ||
+      (slot != null && resolveCfpSlotForGame(dynasty, g) === slot)
+    ))
 }
 
 /**
@@ -13819,7 +13843,7 @@ export function DynastyProvider({ children }) {
 
     // Check if game already exists
     // PRIORITY 1: Match by ID (most reliable, especially for CFP games with multiple per year)
-    // PRIORITY 2: Match by type+year (fallback for games without explicit ID)
+    // PRIORITY 2: Match by season, type and teams (or bracket slot)
     let existingGameIndex = -1
     let foundById = false // Track if we found the game by ID (to prevent ID override)
 
@@ -13832,58 +13856,9 @@ export function DynastyProvider({ children }) {
       }
     }
 
-    // If not found by ID, fall back to type+year matching
-    // Special handling for CC games, bowl games, and CFP games
     if (existingGameIndex === -1) {
-      if (cleanGameData.isConferenceChampionship) {
-        existingGameIndex = dynasty.games?.findIndex(
-          g => g.isConferenceChampionship && Number(g.year) === Number(cleanGameData.year)
-        )
-      } else if (cleanGameData.isBowlGame) {
-        existingGameIndex = dynasty.games?.findIndex(
-          g => g.isBowlGame && Number(g.year) === Number(cleanGameData.year)
-        )
-      } else if (cleanGameData.isCFPFirstRound) {
-        // For CFP First Round, also match by cfpSlot or seed pair
-        existingGameIndex = dynasty.games?.findIndex(
-          g => g.isCFPFirstRound && Number(g.year) === Number(cleanGameData.year) &&
-               (g.cfpSlot === cleanGameData.cfpSlot ||
-                (g.seed1 === cleanGameData.seed1 && g.seed2 === cleanGameData.seed2))
-        )
-        // Fallback: any first round game for this year if no slot match
-        if (existingGameIndex === -1) {
-          existingGameIndex = dynasty.games?.findIndex(
-            g => g.isCFPFirstRound && Number(g.year) === Number(cleanGameData.year)
-          )
-        }
-      } else if (cleanGameData.isCFPQuarterfinal) {
-        // For CFP QF, match by cfpSlot or bowlName (4 QF games per year)
-        existingGameIndex = dynasty.games?.findIndex(
-          g => g.isCFPQuarterfinal && Number(g.year) === Number(cleanGameData.year) &&
-               (g.cfpSlot === cleanGameData.cfpSlot || g.bowlName === cleanGameData.bowlName)
-        )
-        // Fallback: any QF game for this year if no slot match
-        if (existingGameIndex === -1) {
-          existingGameIndex = dynasty.games?.findIndex(
-            g => g.isCFPQuarterfinal && Number(g.year) === Number(cleanGameData.year)
-          )
-        }
-      } else if (cleanGameData.isCFPSemifinal) {
-        // For CFP SF, match by cfpSlot or bowlName (2 SF games per year)
-        existingGameIndex = dynasty.games?.findIndex(
-          g => g.isCFPSemifinal && Number(g.year) === Number(cleanGameData.year) &&
-               (g.cfpSlot === cleanGameData.cfpSlot || g.bowlName === cleanGameData.bowlName)
-        )
-        // Fallback: any SF game for this year if no slot match
-        if (existingGameIndex === -1) {
-          existingGameIndex = dynasty.games?.findIndex(
-            g => g.isCFPSemifinal && Number(g.year) === Number(cleanGameData.year)
-          )
-        }
-      } else if (cleanGameData.isCFPChampionship) {
-        existingGameIndex = dynasty.games?.findIndex(
-          g => g.isCFPChampionship && Number(g.year) === Number(cleanGameData.year)
-        )
+      if (cleanGameData.gameType !== GAME_TYPES.REGULAR) {
+        existingGameIndex = findPostseasonGameIndex(dynasty, cleanGameData)
       } else {
         // Regular games: match by year + week + team-pair (either order).
         // Without a team-pair check, multiple non-user games in the same week

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { resolveCfpSlotForGame, adoptCfpSlotIdentity, propagateCFPWinner, healCfpSlotDuplicates } from '../DynastyContext'
+import { resolveCfpSlotForGame, findPostseasonGameIndex, adoptCfpSlotIdentity, propagateCFPWinner, healCfpSlotDuplicates } from '../DynastyContext'
 
 // Regression tests for the "championship stuck on TBD" chain. The bracket
 // addresses every CFP game by SLOT id (cfpsf1-<year>) and propagates winners
@@ -52,6 +52,40 @@ describe('resolveCfpSlotForGame', () => {
 
   it('returns null for a regular game', () => {
     expect(resolveCfpSlotForGame(dynasty, { id: 'y', year: 2028, gameType: 'regular', team1Tid: 10, team2Tid: 20 })).toBe(null)
+  })
+})
+
+describe('findPostseasonGameIndex', () => {
+  const g = (over) => ({ year: 2030, team1Score: 20, team2Score: 10, ...over })
+  const d = {
+    cfpSeedsByYear: { 2030: [{ seed: 1, tid: 1 }, { seed: 3, tid: 3 }] },
+    cfpBowlConfigByYear: { 2030: { seed1: 'Rose Bowl', seed3: 'Sugar Bowl' } },
+    games: [
+      g({ id: 'cc-sec', gameType: 'conference_championship', team1Tid: 10, team2Tid: 11 }),
+      g({ id: 'cc-mac', gameType: 'conference_championship', team1Tid: 20, team2Tid: 21 }),
+      g({ id: 'b1', gameType: 'bowl', bowlName: 'Sun Bowl', team1Tid: 30, team2Tid: 31 }),
+      g({ id: 'cfpqf1-2030', cfpSlot: 'cfpqf1', gameType: 'cfp_quarterfinal', bowlName: 'Rose Bowl', team1Tid: 1, team2Tid: null }),
+      g({ id: 'cfpqf3-2030', cfpSlot: 'cfpqf3', gameType: 'cfp_quarterfinal', bowlName: 'Sugar Bowl', team1Tid: 3, team2Tid: null }),
+    ],
+  }
+  const find = (over) => d.games[findPostseasonGameIndex(d, g(over))]?.id
+
+  it('finds a title game by its teams, in either order and not by season alone', () => {
+    const cc = { gameType: 'conference_championship' }
+    expect(find({ ...cc, team1Tid: '21', team2Tid: 20 })).toBe('cc-mac')
+    expect(find({ ...cc, team1Tid: 40, team2Tid: 41 })).toBeUndefined()
+    expect(find({ ...cc, team1Tid: 10, team2Tid: 11, year: 2029 })).toBeUndefined()
+  })
+
+  it('finds a bowl by its teams or its name, and nothing for another bowl', () => {
+    expect(find({ gameType: 'bowl', bowlName: 'Sun Bowl', team1Tid: 40, team2Tid: 41 })).toBe('b1')
+    expect(find({ gameType: 'bowl', team1Tid: 31, team2Tid: 30 })).toBe('b1')
+    expect(find({ gameType: 'bowl', bowlName: 'Gator Bowl', team1Tid: 40, team2Tid: 41 })).toBeUndefined()
+  })
+
+  it("finds a playoff game's own slot in a season with its own bowl assignments", () => {
+    expect(find({ gameType: 'cfp_quarterfinal', bowlName: 'Rose Bowl', team1Tid: 1, team2Tid: 8 })).toBe('cfpqf1-2030')
+    expect(find({ gameType: 'cfp_quarterfinal', team1Tid: 50, team2Tid: 51 })).toBeUndefined()
   })
 })
 

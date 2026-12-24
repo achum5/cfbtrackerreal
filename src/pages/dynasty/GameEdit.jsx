@@ -1234,11 +1234,12 @@ export default function GameEdit() {
 
       try {
         // OPTIMIZED: Use addGame for efficient single-doc saves to cloud
-        await addGame(currentDynasty.id, initialGameData)
-        setCurrentGameId(newGameId)
+        // The game can land on an existing record (a playoff game's bracket slot)
+        const savedId = (await addGame(currentDynasty.id, initialGameData))?.id ?? newGameId
+        setCurrentGameId(savedId)
         setGameCreated(true)
         // Update URL to reflect the new game ID without adding to history
-        navigate(`${pathPrefix}/game/${newGameId}/edit`, { replace: true, state: location.state })
+        navigate(`${pathPrefix}/game/${savedId}/edit`, { replace: true, state: location.state })
       } catch (error) {
         console.error('Error creating initial game:', error)
       } finally {
