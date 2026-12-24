@@ -26,6 +26,18 @@ const dynasty = ({ teamsByYear, byTeamYear, byYear }) => ({
   playersLeavingByYear: byYear || {},
 })
 
+describe('the one-list-per-season store', () => {
+  it('stands in for a team only when no other team has its own list', () => {
+    const other = { 77: { tid: 77, abbr: 'CPU', byYear: { 2026: { playersLeaving: SYNCED } } } }
+    const d = dynasty({ byYear: { 2026: SYNCED } })
+    expect(getPlayersLeaving(d, 54, 2026)).toEqual(SYNCED)
+    expect(getPlayersLeaving({ ...d, teams: { ...d.teams, ...other } }, 54, 2026)).toEqual([])
+    expect(getPlayersLeaving({ ...d, playersLeavingByTeamYear: { 77: { 2026: SYNCED } } }, 54, 2026)).toEqual([])
+    // Another season's list says nothing about this one.
+    expect(getPlayersLeaving({ ...d, playersLeavingByTeamYear: { 77: { 2025: SYNCED } } }, 54, 2026)).toEqual(SYNCED)
+  })
+})
+
 describe('getPlayersLeaving store precedence', () => {
   it('reads the per-tid teams store ahead of both flat stores', () => {
     const d = dynasty({

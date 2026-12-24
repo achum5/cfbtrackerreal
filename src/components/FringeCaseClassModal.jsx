@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { useDynasty, isPlayerOnRoster } from '../context/DynastyContext'
+import { useDynasty, isPlayerOnRoster, getFringeCaseClass } from '../context/DynastyContext'
 import { getCurrentTeamTid } from '../data/teamRegistry'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from './ui/Toast'
@@ -171,11 +171,12 @@ FINAL CHECK before you send
 
   // Pre-fill the local grid with every fringe case: name, position, current
   // class and games played, plus a starting pick for the new class.
-  const initialText = useMemo(() => (
-    fringeRowsFromPlayers(sortedFringePlayers, currentDynasty?.fringeCaseClassByYear?.[currentYear])
+  const initialText = useMemo(() => {
+    const saved = getFringeCaseClass(currentDynasty, currentDynasty?.currentTid, currentYear)
+    return fringeRowsFromPlayers(sortedFringePlayers, Array.isArray(saved) ? saved : [])
       .map(cells => cells.join('\t'))
       .join('\n')
-  ), [sortedFringePlayers, currentDynasty?.fringeCaseClassByYear, currentYear])
+  }, [sortedFringePlayers, currentDynasty, currentYear])
 
   // A paste replaces the grid, so a reply carrying fewer columns than the grid
   // would wipe the pre-filled context. Widen those shapes before they land.

@@ -4,7 +4,7 @@ import { Link, useParams, useNavigate, useSearchParams, useLocation } from 'reac
 import { getTeamLogo, getMascotName as getMascotNameFromTeams, stripMascotFromName } from '../../data/teams'
 import { teamAbbreviations } from '../../data/teamAbbreviations'
 import { TEAMS, resolveTid, getCurrentTeamAbbr, getGameTeamInfo, getAbbrFromTeamName, getTidFromAbbr, getOriginalTeamAbbr } from '../../data/teamRegistry'
-import { useDynasty, GAME_TYPES, getCurrentCustomConferences, buildRecordUpdatePayload, calculateTeamRecordFromGames, getStoredTeamRecord, getTeamRecord, getTeamRankForWeek, propagateCFPWinner, isPlayerOnRoster, getRecordAsOfGame, rankSlotForGame } from '../../context/DynastyContext'
+import { useDynasty, GAME_TYPES, getCurrentCustomConferences, buildRecordUpdatePayload, calculateTeamRecordFromGames, getStoredTeamRecord, getTeamRecord, getTeamRankForWeek, propagateCFPWinner, isPlayerOnRoster, getRecordAsOfGame, getTeamRatingsForYear, rankSlotForGame } from '../../context/DynastyContext'
 import { useAuth } from '../../context/AuthContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { getFullRecapPrompt } from '../../services/geminiService'
@@ -1088,36 +1088,9 @@ export default function GameEdit() {
     ]
   )
 
-  // Get team ratings from dynasty data - checks multiple possible storage locations
   const getTeamRatings = (tid, year) => {
     if (!tid) return { overall: '', offense: '', defense: '' }
-    const abbr = teamsSource[tid]?.abbr
-    const yearNum = Number(year)
-    const currentUserTid = currentDynasty?.currentTid
-    const currentYear = Number(currentDynasty?.currentYear)
-
-    let ratings = null
-
-    // PRIORITY 1: For current user team and current year, use dynasty.teamRatings
-    // This ensures we always get the LATEST ratings if user updates them mid-season
-    if (tid === currentUserTid && yearNum === currentYear && currentDynasty?.teamRatings) {
-      const tr = currentDynasty.teamRatings
-      if (tr.overall || tr.offense || tr.defense) {
-        ratings = tr
-      }
-    }
-
-    // PRIORITY 2: New tid-based byYear structure (for past years or other teams)
-    if (!ratings) {
-      ratings = currentDynasty?.teams?.[tid]?.byYear?.[yearNum]?.teamRatings ||
-                currentDynasty?.teams?.[tid]?.byYear?.[String(yearNum)]?.teamRatings
-    }
-
-    // PRIORITY 3: teamRatingsByTeamYear[abbr][year] structure (legacy)
-    if (!ratings && abbr) {
-      ratings = currentDynasty?.teamRatingsByTeamYear?.[abbr]?.[yearNum] ||
-                currentDynasty?.teamRatingsByTeamYear?.[abbr]?.[String(yearNum)]
-    }
+    const ratings = getTeamRatingsForYear(currentDynasty, Number(tid), year)
 
     return {
       overall: ratings?.overall?.toString() || '',

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { useDynasty } from '../context/DynastyContext'
+import { useDynasty, getTrainingResults } from '../context/DynastyContext'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from './ui/Toast'
 import { useConfirm } from './ui/ConfirmDialog'
@@ -239,7 +239,8 @@ FINAL CHECK before you send
   // two paths open on the same contents.
   // Round-trip safe: re-importing unchanged re-stores the same results.
   const initialText = useMemo(() => {
-    const saved = currentDynasty?.trainingResultsByYear?.[currentYear] || []
+    const results = getTrainingResults(currentDynasty, currentDynasty?.currentTid, currentYear)
+    const saved = Array.isArray(results) ? results : []
     const byName = new Map(
       (players || []).filter(p => p?.name).map(p => [normalizePlayerName(p.name), p]),
     )
@@ -257,7 +258,7 @@ FINAL CHECK before you send
         return `${r.playerName}\t${r.position || ''}\t${past}\t${r.newOverall}\t${jersey}\t${dev}\t${arch}\t${nil}`
       })
       .join('\n')
-  }, [currentDynasty?.trainingResultsByYear, currentYear, players])
+  }, [currentDynasty, currentYear, players])
 
   // Full-attributes prompt — the AI emits each player's complete rating set in
   // one cell, plus Position + OVR. Used by the local paste grid.

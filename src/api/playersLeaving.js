@@ -7,6 +7,7 @@
 import { getCurrentTeamTid, getCurrentTeamAbbr, getTidFromAbbr } from '../data/teamRegistry'
 import { normalizeLeavingReason } from '../utils/leavingReason'
 import { findRosterPlayerByName } from '../utils/playerMatching'
+import { getPlayersLeaving } from '../context/DynastyContext'
 
 /**
  * @param {object} dynasty
@@ -35,7 +36,7 @@ export function buildPlayersLeavingSave(dynasty, playersLeaving) {
   const teamAbbr = getCurrentTeamAbbr(dynasty) || dynasty.teamName
 
   const previousLeavingPids = new Set(
-    (dynasty.playersLeavingByYear?.[year] || []).map(p => p.pid).filter(Boolean)
+    getPlayersLeaving(dynasty, teamTid, year).map(p => p.pid).filter(Boolean)
   )
 
   const updatedPlayers = (dynasty.players || []).map(player => {
@@ -102,9 +103,5 @@ export function buildPlayersLeavingSave(dynasty, playersLeaving) {
     }
   }
 
-  // teamTid is resolved for parity with the original handler (it was only
-  // used to fall back an abbr-typed player.team, which the movement write no
-  // longer needs). Kept out of the return to avoid implying it matters.
-  void teamTid
   return { updates, unmatchedRows, year }
 }

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { useDynasty, isPlayerOnRoster } from '../context/DynastyContext'
+import { useDynasty, isPlayerOnRoster, getPlayersLeaving } from '../context/DynastyContext'
 import { getCurrentTeamTid } from '../data/teamRegistry'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from './ui/Toast'
@@ -213,7 +213,7 @@ FINAL CHECK before you send
           // The sheet lists the FULL roster so the user can record a draft round
           // for any player without first flagging them "Pro Draft". Entering a
           // round flips that player to a Pro Draft departure on save.
-          const playersLeavingThisYear = currentDynasty?.playersLeavingByYear?.[currentYear] || []
+          const playersLeavingThisYear = getPlayersLeaving(currentDynasty, getCurrentTeamTid(currentDynasty), currentYear)
           const sheetInfo = await createDraftResultsSheet(
             currentDynasty?.teamName || 'Dynasty',
             currentYear,
@@ -373,7 +373,7 @@ FINAL CHECK before you send
   const isLoading = creatingSheet
 
   // Get count of draft declarees for display
-  const playersLeavingThisYear = currentDynasty?.playersLeavingByYear?.[currentYear] || []
+  const playersLeavingThisYear = getPlayersLeaving(currentDynasty, getCurrentTeamTid(currentDynasty), currentYear)
   const draftDeclareesCount = playersLeavingThisYear.filter(p => p.reason === 'Pro Draft').length
 
   return createPortal(
