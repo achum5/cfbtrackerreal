@@ -12857,6 +12857,12 @@ export function DynastyProvider({ children }) {
         // this field already sends the full picture, so a wholesale replace
         // is always correct.
         if ('schemeBuilder' in expandedUpdates) merged.schemeBuilder = expandedUpdates.schemeBuilder
+        // Same for these: a whole-map save replaces them on the server, so
+        // resetting a rivalry or clearing a name has to drop it here too, or the
+        // next save would write the old value back.
+        for (const field of ['rivalryOverrides', 'memberLabels', 'memberCoachingStaff', 'scoutStaff']) {
+          if (field in updatesWithTimestamp) merged[field] = updatesWithTimestamp[field]
+        }
         return merged
       }
 
@@ -13053,7 +13059,7 @@ export function DynastyProvider({ children }) {
     if (!dynasty) throw new Error('Dynasty not found')
     const cur = { ...(dynasty.playoffPreviewByYear || {}) }
     delete cur[yearN]
-    await updateDynasty(dynastyId, { playoffPreviewByYear: cur })
+    await updateDynasty(dynastyId, { playoffPreviewByYear: cur }, { replaceSeasonal: ['playoffPreviewByYear'] })
   }
 
   // Same shape/reasoning as savePlayoffPreview/deletePlayoffPreview above —
@@ -13080,7 +13086,7 @@ export function DynastyProvider({ children }) {
     if (!dynasty) throw new Error('Dynasty not found')
     const cur = { ...(dynasty.weekOnePreviewByYear || {}) }
     delete cur[yearN]
-    await updateDynasty(dynastyId, { weekOnePreviewByYear: cur })
+    await updateDynasty(dynastyId, { weekOnePreviewByYear: cur }, { replaceSeasonal: ['weekOnePreviewByYear'] })
   }
 
   // ─── Social Media feature ──────────────────────────────────────────────────
@@ -22118,7 +22124,8 @@ export function DynastyProvider({ children }) {
 
   // Update a teambuilder team's data (name, abbreviation, colors, logo)
   const updateTeambuilderTeam = async (dynastyId, tid, updates) => {
-    const dynasty = dynasties.find(d => d.id === dynastyId)
+    // Not just the owner's own list: a league member saves here too.
+    const dynasty = await findDynastyById(dynastyId)
     if (!dynasty) return { success: false, message: 'Dynasty not found' }
 
     // For dynasties without an explicit dynasty.teams map, seed from the
@@ -22131,10 +22138,9 @@ export function DynastyProvider({ children }) {
     const oldAbbr = team.abbr
     const newAbbr = updates.abbreviation?.toUpperCase() || updates.abbr?.toUpperCase() || oldAbbr
 
-    // Build updated team object — preserve original isCustom flag so
-    // FBS overrides don't get re-flagged as TeamBuilder slots.
-    const updatedTeam = {
-      ...team,
+    const branding = {
+      tid: team.tid ?? Number(tid),
+      isFCS: team.isFCS,
       abbr: newAbbr,
       name: updates.name || team.name,
       // Split name parts ride alongside `name`; take the new values when the
@@ -22144,14 +22150,16 @@ export function DynastyProvider({ children }) {
       primaryColor: updates.primaryColor || team.primaryColor,
       secondaryColor: updates.secondaryColor || team.secondaryColor,
       logo: updates.logoUrl || updates.logo || team.logo,
+      // Preserved so FBS overrides don't get re-flagged as TeamBuilder slots.
       isCustom: team.isCustom || false,
     }
 
     // Single source of truth: write only to the tid slot. The legacy
-    // `customTeams` map is no longer maintained.
-    const dynastyUpdates = {
-      [`teams.${tid}`]: updatedTeam,
-    }
+    // `customTeams` map is no longer maintained. Field by field, so this never
+    // writes back an older copy of the team's seasons.
+    const dynastyUpdates = dynasty.teams?.[tid]
+      ? Object.fromEntries(Object.entries(branding).filter(([, v]) => v !== undefined).map(([field, v]) => [`teams.${tid}.${field}`, v]))
+      : { [`teams.${tid}`]: { ...team, ...branding } }
 
     // If team name changed and this is the user's current team, update dynasty.teamName
     if (updates.name && dynasty.currentTid === tid) {
@@ -22174,7 +22182,7 @@ export function DynastyProvider({ children }) {
   // unused tid (max(existing) + 1, with a floor of 1000 so we don't
   // collide with the reserved static FBS range 1-200).
   const addCustomTeam = async (dynastyId, newTeam) => {
-    const dynasty = dynasties.find(d => d.id === dynastyId)
+    const dynasty = await findDynastyById(dynastyId)
     if (!dynasty) return { success: false, message: 'Dynasty not found' }
 
     const sourceTeams = dynasty.teams || TEAMS
