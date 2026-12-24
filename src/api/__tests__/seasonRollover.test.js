@@ -178,7 +178,7 @@ describe('appendAutoGraduatedToLeavingStores', () => {
 
   it('appends Graduating rows after the user\'s own rows, in both stores, dual-keyed', () => {
     expect(updates.playersLeavingByYear[PREV].map(r => r.pid)).toEqual([5, 3, 4])
-    expect(updates.playersLeavingByYear[PREV][1]).toEqual({ playerName: 'Senior Played', pid: 3, reason: 'Graduating' })
+    expect(updates.playersLeavingByYear[PREV][1]).toEqual({ playerName: 'Senior Played', pid: 3, reason: 'Graduating', auto: true })
     expect(updates.playersLeavingByTeamYear.IU[PREV].map(r => r.pid)).toEqual([3, 4])
     expect(updates.playersLeavingByTeamYear[USER][PREV].map(r => r.pid)).toEqual([3, 4])
   })
@@ -430,5 +430,64 @@ describe('a portal recommit survives the advance', () => {
     const d = { ...fixture(), currentYear: NEXT, currentWeek: 8, players: [back({ type: 'departure', departure: 'transfer_out' })] }
     const p = advanceSeasonPlayers(d, input).players.find(x => x.pid === 77)
     expect(p.teamsByYear[NEXT]).toBeUndefined()
+  })
+})
+
+describe('players who are no longer on a roster stay off it', () => {
+  const flip = (players, over = {}) => rollOverRosterAtYearFlip(fixture({ players, playersLeavingByYear: {}, ...over }), flipInput).players
+
+  it('someone taken off the roster last season is not put back by player.team', () => {
+    const cut = { pid: 60, name: 'Cut Guy', year: 'So', team: USER, teamsByYear: { 2029: USER }, classByYear: { 2029: 'Fr' } }
+    expect(flip([cut])[0]).toBe(cut)
+    expect(advanceSeasonPlayers({ ...fixture(), players: [cut] }, { previousSeasonYear: PREV, currentSeasonYear: NEXT, teamTid: USER, teamAbbr: 'IU' }).players[0]).toBe(cut)
+  })
+  it('the same holds with an old recruit flag still set', () => {
+    const cut = { pid: 60, name: 'Cut Guy', year: 'So', team: USER, isRecruit: true, recruitYear: 2028, teamsByYear: { 2029: USER }, classByYear: { 2029: 'Fr' } }
+    expect(advanceSeasonPlayers({ ...fixture(), players: [cut] }, { previousSeasonYear: PREV, currentSeasonYear: NEXT, teamTid: USER, teamAbbr: 'IU' }).players[0]).toBe(cut)
+  })
+  it('an old record with only player.team still carries over; an open target (-1) does not', () => {
+    const [legacy, target] = flip([{ pid: 61, name: 'Legacy', year: 'So', team: USER }, { pid: 62, name: 'Target', year: 'Fr', team: -1, teamsByYear: {} }])
+    expect(legacy.teamsByYear[NEXT]).toBe(USER)
+    expect(target.teamsByYear).toEqual({})
+  })
+})
+
+describe('several controlled teams at the year flip', () => {
+  const second = (pid, name, extra = {}) => ({ pid, name, year: 'So', team: CPU, teamsByYear: { [PREV]: CPU }, classByYear: { [PREV]: 'So' }, ...games(12), ...extra })
+  const list = (rows) => ({ byYear: { [PREV]: { playersLeaving: rows } } })
+  const base = fixture()
+  const d = fixture({
+    memberTeams: { u1: [USER, CPU] },
+    teams: {
+      [USER]: { ...base.teams[USER], ...list([{ name: 'Same Name', reason: 'NIL' }]) },
+      [CPU]: { ...base.teams[CPU], ...list([{ pid: 71, playerName: 'Their Leaver', reason: 'NIL' }]) },
+    },
+    players: [mk(70, 'Same Name', 'So', games(12)), second(71, 'Their Leaver'), second(72, 'Same Name')],
+  })
+  it('reads each team\'s own leaving list, matching names only on that team', () => {
+    const P = rollOverRosterAtYearFlip(d, flipInput).players
+    expect(P.map(p => p.teamsByYear[NEXT])).toEqual([undefined, undefined, CPU])
+  })
+  it('a signee without a new-season entry enrolls at the team they signed with', () => {
+    const signee = { pid: 73, name: 'Portal Pete', year: 'Jr', isRecruit: true, isPortal: true, recruitYear: PREV, team: CPU, teamsByYear: { [PREV]: 7 }, classByYear: { [PREV]: 'So' } }
+    const stillAtOldSchool = { ...signee, pid: 74, team: 7 } // ours: only the origin is recorded
+    const P = advanceSeasonPlayers({ ...d, players: [signee, stillAtOldSchool] }, { previousSeasonYear: PREV, currentSeasonYear: NEXT, teamTid: USER, teamAbbr: 'IU' }).players
+    expect(P.map(p => [p.isRecruit, p.teamsByYear[NEXT]])).toEqual([[false, CPU], [false, USER]])
+  })
+})
+
+describe('class edge cases at the year flip', () => {
+  it('a player with no class recorded gets none made up', () => {
+    const p = rollOverRosterAtYearFlip(fixture({ players: [{ pid: 80, name: 'No Class', team: USER, teamsByYear: { [PREV]: USER }, ...games(0) }] }), flipInput).players[0]
+    expect(p.teamsByYear[NEXT]).toBe(USER)
+    expect(p.year).toBeUndefined()
+    expect(p.classByYear).toBeUndefined()
+  })
+  it('keeps a Fringe Case answer when advancing again after going back', () => {
+    const d = fixture({
+      players: [mk(81, 'Fringe', 'So', games(7))],
+      fringeCaseClassByYear: { [PREV]: [{ pid: 81, playerName: 'Fringe', selectedClass: 'RS So' }] },
+    })
+    expect(rollOverRosterAtYearFlip(d, flipInput).players[0].classByYear[NEXT]).toBe('RS So')
   })
 })

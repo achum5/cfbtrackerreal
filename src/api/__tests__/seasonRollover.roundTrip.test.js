@@ -1,11 +1,14 @@
 import { describe, it, expect } from 'vitest'
-import { rollOverRosterAtYearFlip, revertRosterYearFlip } from '../seasonRollover'
+import {
+  rollOverRosterAtYearFlip,
+  revertRosterYearFlip,
+  appendAutoGraduatedToLeavingStores,
+  removeAutoGraduatedFromLeavingStores,
+} from '../seasonRollover'
 
 // Round trip: the offseason wk5→6 year flip followed by revertWeek's wk6→5
 // inverse must land every player back where they started. This runs the
-// REAL pair over a fixture. Where the pair is NOT symmetric today, the test
-// pins the current outcome under a "KNOWN GAP" name so any fix is a
-// deliberate flip of the expectation rather than a silent drift.
+// REAL pair over a fixture.
 
 const USER = 42
 const CPU = 77
@@ -62,10 +65,12 @@ const byPid = (ps, pid) => ps.find(p => p.pid === pid)
 
 describe('year flip round trip (wk5→6 then wk6→5)', () => {
   const original = fixture()
-  const flipped = rollOverRosterAtYearFlip(original, { nextYear: NEXT, previousSeasonYear: PREV, teamTid: USER, classConfirmations: {} }).players
+  const flip = rollOverRosterAtYearFlip(original, { nextYear: NEXT, previousSeasonYear: PREV, teamTid: USER, classConfirmations: {} })
+  const flipped = flip.players
+  const stores = appendAutoGraduatedToLeavingStores(original, flip.autoGraduated, PREV)
   const reverted = revertRosterYearFlip(
-    { ...original, currentYear: NEXT, players: flipped },
-    { newSeasonYear: NEXT, previousSeasonYear: PREV, teamTid: USER, teamAbbr: 'IU' },
+    { ...original, ...stores, currentYear: NEXT, players: flipped },
+    { newSeasonYear: NEXT, previousSeasonYear: PREV },
   ).players
 
   it('keeps array order and length through both passes', () => {
@@ -94,41 +99,29 @@ describe('year flip round trip (wk5→6 then wk6→5)', () => {
     expect(view(byPid(reverted, 6))).toEqual(view(byPid(original.players, 6)))
   })
 
-  it('KNOWN GAP: a stale isRecruit flag is advanced by the flip but skipped by the revert', () => {
-    // The flip treats isRecruit:true with prior-year roster entries as a
-    // roster player (isStaleRecruitFlag); the revert checks the bare flag
-    // and returns the player unchanged. Net effect after a round trip: the
-    // player keeps next season's class/roster stamps. Harmless for a
-    // re-advance (the flip skips players that already have next year), but
-    // the pre-flip UI shows the advanced class until then.
-    const p = byPid(reverted, 10)
-    expect(p).toBe(byPid(flipped, 10))
-    expect(p.classByYear[NEXT]).toBe('Jr')
-    expect(p.teamsByYear[NEXT]).toBe(USER)
+  it('restores a roster player who still carries an old recruit flag', () => {
+    expect(byPid(flipped, 10).teamsByYear[NEXT]).toBe(USER)
+    expect(view(byPid(reverted, 10))).toEqual(view(byPid(original.players, 10)))
   })
 
-  it('KNOWN GAP: a pre-existing transfer destination for next season is wiped by the revert', () => {
-    // The flip never touched this player (already had next season). The
-    // revert sees classByYear[NEXT] and strips BOTH next-season stamps
-    // anyway, so the Transfer Destinations entry (teamsByYear[NEXT]=CPU,
-    // classByYear[NEXT]='Sr') is lost. The movement record survives.
-    const before = byPid(original.players, 11)
-    const after = byPid(reverted, 11)
-    expect(byPid(flipped, 11)).toBe(before)
-    expect(after.teamsByYear[NEXT]).toBeUndefined()
-    expect(after.classByYear[NEXT]).toBeUndefined()
-    expect(after.movementByYear).toEqual(before.movementByYear)
-    expect(after.year).toBe('Jr')
+  it('keeps a transfer destination the user entered for next season (same reference)', () => {
+    expect(byPid(reverted, 11)).toBe(byPid(original.players, 11))
+  })
+
+  it('removes the leaving rows the advance added and keeps the user\'s', () => {
+    expect(stores.playersLeavingByYear[PREV].map(row => row.pid)).toEqual([5, 3, 4])
+    const cloudTeams = { ...original.teams, [USER]: { ...original.teams[USER], byYear: { [PREV]: { playersLeaving: stores.playersLeavingByTeamYear[USER][PREV], schedule: [] } } } }
+    const back = removeAutoGraduatedFromLeavingStores({ ...original, ...stores, teams: cloudTeams }, PREV)
+    expect(back.playersLeavingByYear).toEqual(original.playersLeavingByYear)
+    expect(back.playersLeavingByTeamYear).toEqual({ IU: {}, [USER]: {} })
+    expect(back.teams[USER].byYear[PREV]).toEqual({ schedule: [] })
+    expect(removeAutoGraduatedFromLeavingStores(original, PREV)).toEqual({})
   })
 
   it('revert is idempotent and never deletes a user-recorded transfer_out', () => {
-    // Both revert branches now clear ONLY what the advance itself writes
-    // (graduated, pro_draft, encouraged). The "no next-season entry" branch
-    // used to include the bare v2 type 'departure', which deleted a
-    // transfer_out with a real destination on a second revert.
     const again = revertRosterYearFlip(
-      { ...original, currentYear: NEXT, players: reverted },
-      { newSeasonYear: NEXT, previousSeasonYear: PREV, teamTid: USER, teamAbbr: 'IU' },
+      { ...original, ...stores, currentYear: NEXT, players: reverted },
+      { newSeasonYear: NEXT, previousSeasonYear: PREV },
     ).players
     expect(again).toEqual(reverted)
     again.forEach((p, i) => expect(p).toBe(reverted[i]))
@@ -145,20 +138,28 @@ describe('year flip round trip (wk5→6 then wk6→5)', () => {
     const d = { ...fixture(), players: [portal] }
     const f = rollOverRosterAtYearFlip(d, { nextYear: NEXT, previousSeasonYear: PREV, teamTid: USER, classConfirmations: {} }).players
     expect(f[0]).toBe(portal)
-    const r = revertRosterYearFlip({ ...d, currentYear: NEXT, players: f }, { newSeasonYear: NEXT, previousSeasonYear: PREV, teamTid: USER, teamAbbr: 'IU' }).players
+    const r = revertRosterYearFlip({ ...d, currentYear: NEXT, players: f }, { newSeasonYear: NEXT, previousSeasonYear: PREV }).players
     expect(r[0]).toBe(portal)
   })
 
-  it('a first revert still clears what the advance wrote for a player with no next-season entries', () => {
-    // A listed leaver the advance stamped as graduated/pro_draft (no slot).
-    const grad = { pid: 21, name: 'Grad', year: 'Sr', team: USER, teamsByYear: { [PREV]: USER }, classByYear: { [PREV]: 'Sr' },
-      movementByYear: { [PREV]: { type: 'departure', departure: 'graduated' } }, movements: [{ type: 'graduated', year: PREV }] }
-    const enc = { pid: 22, name: 'Enc', year: 'Jr', team: USER, teamsByYear: { [PREV]: USER }, classByYear: { [PREV]: 'Jr' },
-      movementByYear: { [PREV]: { type: 'departure', departure: 'transfer_out', toTid: null, reason: 'Encouraged Transfer' } } }
-    const d = { ...fixture(), players: [grad, enc] }
-    const r = revertRosterYearFlip({ ...d, currentYear: NEXT }, { newSeasonYear: NEXT, previousSeasonYear: PREV, teamTid: USER, teamAbbr: 'IU' }).players
-    expect(r[0].movementByYear).toEqual({})
-    expect(r[0].movements).toEqual([])
-    expect(r[1].movementByYear).toEqual({})
+  it('keeps departures the user recorded, and clears the encouraged ones the advance will read again', () => {
+    const left = (pid, mv) => ({ pid, name: 'P' + pid, year: 'Jr', team: USER, teamsByYear: { [PREV]: USER }, classByYear: { [PREV]: 'Jr' }, movementByYear: { [PREV]: mv } })
+    const players = [
+      left(21, { type: 'departure', departure: 'graduated' }),
+      left(22, { type: 'departure', departure: 'pro_draft', draftRound: '1st Round' }),
+      left(23, { type: 'departure', departure: 'transfer_out', toTid: null, reason: 'Encouraged Transfer' }),
+      left(24, { type: 'departure', departure: 'transfer_out', toTid: null, reason: 'Encouraged Transfer' }),
+    ]
+    const base = fixture()
+    const d = {
+      ...base, players,
+      playersLeavingByYear: { [PREV]: [{ pid: 21, playerName: 'P21', reason: 'Graduating' }] },
+      teams: { ...base.teams, [USER]: { ...base.teams[USER], byYear: { [NEXT]: { encourageTransfers: [{ name: 'P23', pid: 23 }] } } } },
+    }
+    const r = revertRosterYearFlip({ ...d, currentYear: NEXT }, { newSeasonYear: NEXT, previousSeasonYear: PREV }).players
+    expect(r[0]).toBe(players[0])
+    expect(r[1]).toBe(players[1])
+    expect(r[2].movementByYear).toEqual({})
+    expect(r[3]).toBe(players[3]) // from an earlier year, not on this list
   })
 })

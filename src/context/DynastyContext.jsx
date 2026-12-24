@@ -91,6 +91,7 @@ import { nextFreePid } from '../api/pids'
 import { rollOverRosterAtYearFlip, appendAutoGraduatedToLeavingStores, advanceSeasonPlayers, revertRosterYearFlip } from '../api/seasonRollover'
 import { LAST_REGULAR_SEASON_WEEK } from '../utils/seasonCalendar'
 import { hasExhaustedEligibility } from '../utils/graduatingSeniors'
+import { isPendingRecruit } from '../utils/recruitStatus'
 import { indexedDBStorage, storageService } from '../services/storage'
 import { doc, updateDoc } from 'firebase/firestore'
 import { db } from '../config/firebase'
@@ -2093,7 +2094,10 @@ export function hasUnresolvedDeparture(player, homeTid, previousSeasonYear, dyna
   // Only counts as "still gone" if there's no arrival / recommit in
   // a year >= the departure year.
   const allV2Entries = Object.entries(player.movementByYear || {})
-  let earliestDeparture = null
+  // The LATEST departure decides: a transfer-in also carries the exit from
+  // their old school, and being here after that one doesn't undo leaving us.
+  let lastDeparture = null
+  const isLater = (y) => y <= previousSeasonYear && (lastDeparture == null || y > lastDeparture)
   for (const [yStr, m] of allV2Entries) {
     const y = Number(yStr)
     if (!Number.isFinite(y)) continue
@@ -2113,9 +2117,7 @@ export function hasUnresolvedDeparture(player, homeTid, previousSeasonYear, dyna
     const toTidNorm = m?.toTid == null ? null
       : (typeof m.toTid === 'number' ? m.toTid : getTidFromAbbr(m.toTid, dynasty))
     if (isDep && m?.departure === 'transfer_out' && toTidNorm === homeTid) continue
-    if (isDep && (earliestDeparture == null || y < earliestDeparture)) {
-      earliestDeparture = y
-    }
+    if (isDep && isLater(y)) lastDeparture = y
   }
   for (const m of legacyMovements) {
     if (!m) continue
@@ -2131,17 +2133,15 @@ export function hasUnresolvedDeparture(player, homeTid, previousSeasonYear, dyna
       m.type === 'departure' || m.type === 'entered_portal' ||
       m.type === 'transferred_out' || m.type === 'graduated' ||
       m.type === 'declared_for_draft' || m.type === 'encouraged_to_transfer'
-    if (isDep && (earliestDeparture == null || y < earliestDeparture)) {
-      earliestDeparture = y
-    }
+    if (isDep && isLater(y)) lastDeparture = y
   }
-  if (earliestDeparture != null && earliestDeparture <= previousSeasonYear) {
+  if (lastDeparture != null) {
     // They departed at some point on or before the year that just
     // ended. Did they ever come back (recommit or arrival AFTER the
     // departure)?
     const arrivalTypes = new Set(['recruited', 'transfer', 'portal_in', 'added', 'recommit', 'recommitted'])
     const v2ArrivalShapes = new Set(['recruit', 'transfer_in', 'walk_on', 'juco'])
-    const cameBackAfter = (y) => y > earliestDeparture
+    const cameBackAfter = (y) => y > lastDeparture
     const returnedViaLegacy = legacyMovements.some(m =>
       (arrivalTypes.has(m?.type) || m?.type === 'recommit') && cameBackAfter(Number(m.year))
     )
@@ -5937,7 +5937,7 @@ export function getPlayersNeedingClassConfirmation(dynasty) {
   // This ensures consistency with the roster display (same players appear in both)
   const activePlayers = players.filter(p => {
     if (p.isHonorOnly) return false
-    if (p.isRecruit) return false
+    if (isPendingRecruit(p, year)) return false
     // Also exclude players recruited this year (even if isRecruit flag is missing)
     if (Number(p.recruitYear) === Number(year)) return false
     // Exclude players who have departed THIS year. Reads BOTH legacy
@@ -16886,56 +16886,10 @@ export function DynastyProvider({ children }) {
       }
     } else if (dynasty.currentPhase === 'offseason' && dynasty.currentWeek === 8 && nextWeek > 8) {
       // Week 8 (Conferences/Transfers — the last offseason week) → Preseason.
-      // This single transition does BOTH
-      //   (a) recruit→player conversion, and
-      //   (b) the move to preseason + cleanup.
-      // advanceToNewSeason runs just before this, in Layout's wk8 intercept.
-      // (a) NOW convert recruits to active players (after Recruit Overalls entry)
-      const previousSeasonYear = dynasty.currentYear - 1 // Year that just ended (recruitYear)
-      const currentSeasonYear = dynasty.currentYear // The new season (already flipped)
-      // CRITICAL: Get tid directly - tid is the ONLY source of truth
-      const teamTid = getCurrentTeamTid(dynasty)
-      // teamsByYear MUST store tid (number), never abbreviation
-      const teamsByYearValue = teamTid
-      const players = dynasty.players || []
-
-      // Convert recruits from this class to active players
-      const updatedPlayers = players.map(player => {
-        if (player.isRecruit && Number(player.recruitYear) === previousSeasonYear) {
-          let updated = { ...player, isRecruit: false }
-
-          // Ensure teamsByYear has the current year (in case it's missing)
-          const hasCurrentYear = player.teamsByYear?.[currentSeasonYear] || player.teamsByYear?.[String(currentSeasonYear)]
-          if (!hasCurrentYear) {
-            // Use tid for teamsByYear - convert player.team to tid if needed
-            const playerTeamTid = typeof player.team === 'number' ? player.team : getTidFromAbbr(player.team, dynasty)
-            const playerTeamValue = playerTeamTid || teamsByYearValue
-            updated.teamsByYear = {
-              ...(player.teamsByYear || {}),
-              [currentSeasonYear]: playerTeamValue
-            }
-          }
-
-          // Ensure classByYear has the current year
-          const hasClassForCurrentYear = player.classByYear?.[currentSeasonYear] || player.classByYear?.[String(currentSeasonYear)]
-          if (!hasClassForCurrentYear && player.year) {
-            updated.classByYear = {
-              ...(player.classByYear || {}),
-              [currentSeasonYear]: player.year
-            }
-          }
-
-          return updated
-        }
-        return player
-      })
-
-      // Only update if there were changes
-      if (updatedPlayers.some((p, i) => p !== players[i])) {
-        additionalUpdates.players = updatedPlayers
-      }
-
-      // (b) SEASON ADVANCEMENT to preseason — year already flipped at wk5→6.
+      // advanceToNewSeason runs just before this, in Layout's wk8 intercept,
+      // and owns every player change (signees enrolling included). This call
+      // still sees the dynasty from before that save, so it must not write
+      // players.
       nextPhase = 'preseason'
       nextWeek = 0
       // nextYear stays the same (already set when entering week 6)
