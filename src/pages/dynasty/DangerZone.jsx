@@ -17,6 +17,8 @@ import { findMatchingPlayer, normalizePlayerName } from '../../utils/playerMatch
 import { findDuplicatePlayerGroups, mergeDuplicatePlayers } from '../../utils/playerMerge'
 import { findGhostYears, removeRosterYears } from '../../utils/ghostYears'
 import { buildCfb27Reset } from '../../utils/cfb27Reset'
+import { findDuplicateGames } from '../../utils/duplicateGames'
+import { winnerTidByScore, undoIdClashes } from '../../utils/cfpRepair'
 import { migrateDynastyToV2 } from '../../data/migrateDynastyV2'
 import { buildIntegrityReport, formatIntegrityReport } from '../../utils/integrityReport'
 import { syncDerivedFieldsFromV2 } from '../../data/rosterModel'
@@ -81,7 +83,7 @@ const FIRESTORE_DOC_CAP_BYTES = 1024 * 1024
 const SEASON_DOC_WARN_BYTES = Math.round(FIRESTORE_DOC_CAP_BYTES * 0.9)
 
 export default function DangerZone() {
-  const { currentDynasty, dynasties, analyzeDocumentSize, optimizeDocumentSize, migrateToSubcollections, migrateConferencesToPerTeam, updateDynasty, updateTeambuilderTeam, exportDynasty, isViewOnly, syncAllPlayersStats, saveWeekRecap, deleteWeekRecap, addGame, recoverRecruitData, recoverRosterData, restoreDynastyFromBackup, restoreDynastyFromBackupReplace } = useDynasty()
+  const { currentDynasty, dynasties, analyzeDocumentSize, optimizeDocumentSize, migrateToSubcollections, migrateConferencesToPerTeam, updateDynasty, updateTeambuilderTeam, exportDynasty, isViewOnly, syncAllPlayersStats, saveWeekRecap, deleteWeekRecap, addGame, deleteGame, recoverRecruitData, recoverRosterData, restoreDynastyFromBackup, restoreDynastyFromBackupReplace } = useDynasty()
   const { user } = useAuth()
   const { toast } = useToast()
   const { confirm } = useConfirm()
@@ -1521,182 +1523,13 @@ export default function DangerZone() {
           console.warn('[DuplicateCleanup] Server read failed, falling back to React state:', serverReadErr)
         }
       }
-      const seenGames = new Map()
-      const duplicateIds = []
-
-      // Log all games for debugging
-      console.log('[DuplicateCleanup] Total games:', games.length)
-      console.log('[DuplicateCleanup] All games:', games.map(g => ({
-        id: g.id,
-        year: g.year,
-        week: g.week,
-        gameType: g.gameType || 'regular',
-        team1Tid: g.team1Tid,
-        team2Tid: g.team2Tid,
-        source: g.source,
-        hasBoxScore: !!(g.boxScore && Object.keys(g.boxScore).length > 0),
-        team1Score: g.team1Score,
-        team2Score: g.team2Score,
-        updatedAt: g.updatedAt,
-        isConferenceChampionship: g.isConferenceChampionship
-      })))
-
-      // Helper to normalize game type for key generation
-      const normalizeGameType = (game) => {
-        if (game.isConferenceChampionship || game.gameType === 'conference_championship') return 'ccg'
-        if (game.isCFPFirstRound || game.gameType === 'cfp_first_round') return 'cfp_r1'
-        if (game.isCFPQuarterfinal || game.gameType === 'cfp_quarterfinal') return 'cfp_qf'
-        if (game.isCFPSemifinal || game.gameType === 'cfp_semifinal') return 'cfp_sf'
-        if (game.isCFPChampionship || game.gameType === 'cfp_championship') return 'cfp_nc'
-        if (game.isBowlGame || game.gameType === 'bowl') return 'bowl'
-        return 'regular'
-      }
-
-      // Helper to get a game's "quality score" - higher is better, we keep the better one
-      const getGameQuality = (game) => {
-        let score = 0
-        // Has actual scores (not 0-0 or null)
-        if (game.team1Score > 0 || game.team2Score > 0) score += 100
-        // Has any score set at all (even if 0)
-        if (game.team1Score !== null && game.team1Score !== undefined) score += 10
-        // Has box score data
-        if (game.boxScore && Object.keys(game.boxScore).length > 0) score += 50
-        // Has team tids (better than legacy abbr-only)
-        if (game.team1Tid && game.team2Tid) score += 5
-        // Prefer manually-entered games over auto-imported weekly-scores rows.
-        // When a user corrects a weekly-scores entry via addGame, we want
-        // to keep their manual edit (the more intentional record), not the
-        // auto-import. Use updatedAt as tiebreaker so the most recent save wins.
-        if (game.source !== 'weekly-scores') score += 3
-        // Fractional tiebreaker from updatedAt so the most recently saved record wins
-        // on equal quality (safe: always < 1, so can't flip the primary categories)
-        if (game.updatedAt || game.createdAt) {
-          const ts = new Date(game.updatedAt || game.createdAt).getTime()
-          if (!isNaN(ts)) score += Math.min(ts / 1e15, 0.9)
-        }
-        return score
-      }
-
-      // Helper to check if game has real scores
-      const hasScores = (game) => {
-        return (game.team1Score > 0 || game.team2Score > 0) ||
-               (game.team1Score === 0 && game.team2Score === 0 &&
-                game.team1Score !== null && game.team1Score !== undefined)
-      }
-
-      // Helper to get teams in consistent order (lower tid first) for key generation
-      // Handles both tid fields and legacy abbreviation fields
-      const getTeamPair = (game) => {
-        // Get team 1 tid - check tid fields first, then convert from abbreviation
-        let t1 = game.team1Tid || game.userTid || 0
-        if (!t1 && game.userTeam) {
-          t1 = getTidFromAbbr(game.userTeam, currentDynasty) || 0
-        }
-        if (!t1 && game.team1) {
-          t1 = getTidFromAbbr(game.team1, currentDynasty) || 0
-        }
-
-        // Get team 2 tid - check tid fields first, then convert from abbreviation
-        let t2 = game.team2Tid || game.opponentTid || 0
-        if (!t2 && game.opponent) {
-          t2 = getTidFromAbbr(game.opponent, currentDynasty) || 0
-        }
-        if (!t2 && game.team2) {
-          t2 = getTidFromAbbr(game.team2, currentDynasty) || 0
-        }
-
-        return t1 < t2 ? `${t1}-${t2}` : `${t2}-${t1}`
-      }
-
-      // PASS 1: Find exact duplicates (same week/type/teams)
-      games.forEach(game => {
-        const gameType = normalizeGameType(game)
-        const teamPair = getTeamPair(game)
-
-        // Build key based on game type
-        let key
-        if (gameType === 'bowl') {
-          key = `${game.year ?? 0}-bowl-${(game.bowlName || '').toLowerCase()}-${teamPair}`
-        } else if (gameType === 'ccg') {
-          key = `${game.year ?? 0}-ccg-${teamPair}`
-        } else if (gameType.startsWith('cfp_')) {
-          key = game.cfpSlot
-            ? `${game.year ?? 0}-${game.cfpSlot}`
-            : `${game.year ?? 0}-${gameType}-${teamPair}`
-        } else {
-          key = `${game.year ?? 0}-week${game.week ?? 0}-${teamPair}`
-        }
-
-        if (seenGames.has(key)) {
-          const existingId = seenGames.get(key)
-          const existingGame = games.find(g => g.id === existingId)
-          const existingQuality = existingGame ? getGameQuality(existingGame) : 0
-          const currentQuality = getGameQuality(game)
-
-          if (currentQuality > existingQuality) {
-            duplicateIds.push(existingId)
-            seenGames.set(key, game.id)
-          } else {
-            duplicateIds.push(game.id)
-          }
-        } else {
-          seenGames.set(key, game.id)
-        }
-      })
-
-      // PASS 2: Find orphan games - empty games where a scored game exists vs same opponent
-      // This catches cases like: Week 13 vs Penn State (no scores) when CCG vs Penn State (34-27) exists
-      const gamesByYearAndOpponent = new Map()
-      console.log('[DuplicateCleanup] Pass 2 - Checking for orphan games...')
-      games.forEach(game => {
-        if (duplicateIds.includes(game.id)) return // Skip already marked duplicates
-        const teamPair = getTeamPair(game)
-        const key = `${game.year ?? 0}-${teamPair}`
-        if (!gamesByYearAndOpponent.has(key)) {
-          gamesByYearAndOpponent.set(key, [])
-        }
-        gamesByYearAndOpponent.get(key).push(game)
-      })
-
-      // Log groups with multiple games for debugging
-      gamesByYearAndOpponent.forEach((gamesInGroup, key) => {
-        if (gamesInGroup.length > 1) {
-          console.log(`[DuplicateCleanup] Found ${gamesInGroup.length} games for key "${key}":`,
-            gamesInGroup.map(g => ({
-              id: g.id,
-              week: g.week,
-              gameType: g.gameType,
-              team1Score: g.team1Score,
-              team2Score: g.team2Score,
-              hasScores: hasScores(g)
-            }))
-          )
-        }
-      })
-
-      // For each year+opponent group, if there are multiple games and some have scores while others don't,
-      // remove the ones without scores (they're orphan shells)
-      gamesByYearAndOpponent.forEach((gamesInGroup) => {
-        if (gamesInGroup.length <= 1) return
-
-        const scoredGames = gamesInGroup.filter(g => hasScores(g))
-        const unscoredGames = gamesInGroup.filter(g => !hasScores(g))
-
-        // If we have at least one scored game, remove all unscored ones as orphans
-        if (scoredGames.length > 0 && unscoredGames.length > 0) {
-          console.log(`[DuplicateCleanup] Marking ${unscoredGames.length} orphan game(s) for removal`)
-          unscoredGames.forEach(g => {
-            if (!duplicateIds.includes(g.id)) {
-              duplicateIds.push(g.id)
-            }
-          })
-        }
-      })
-
-      if (duplicateIds.length === 0) {
+      const duplicates = findDuplicateGames(games, currentDynasty)
+      if (duplicates.length === 0) {
         setDuplicateGameCleanupStatus({ success: true, message: 'No duplicates found!' })
         return
       }
+
+      const cleanedGames = games.filter(g => !duplicates.includes(g))
 
       // Use targeted delete (saveWeeklyGamesChanges with empty inserts + duplicate IDs
       // to delete) rather than a full-array updateDynasty rewrite.  The full-rewrite
@@ -1704,15 +1537,13 @@ export default function DangerZone() {
       // safety block that fires on large dynasties and silently skips the deletion.
       // Targeted delete bypasses that check because we're only removing known bad docs.
       if (looksLikeCloud) {
-        await saveWeeklyGamesChanges(currentDynasty.id, [], duplicateIds)
+        await saveWeeklyGamesChanges(currentDynasty.id, [], duplicates.map(g => g.id))
         // Sync React state to match what we just deleted from Firestore.
-        const cleanedGames = games.filter(g => !duplicateIds.includes(g.id))
         await updateDynasty(currentDynasty.id, { games: cleanedGames }, { skipGamesSubcollection: true })
       } else {
-        const cleanedGames = games.filter(g => !duplicateIds.includes(g.id))
         await updateDynasty(currentDynasty.id, { games: cleanedGames })
       }
-      setDuplicateGameCleanupStatus({ success: true, message: `Removed ${duplicateIds.length} duplicate(s)` })
+      setDuplicateGameCleanupStatus({ success: true, message: `Removed ${duplicates.length} duplicate(s)` })
     } catch (error) {
       setDuplicateGameCleanupStatus({ success: false, message: 'Cleanup failed: ' + error.message })
     }
@@ -1732,19 +1563,11 @@ export default function DangerZone() {
 
     setGameDeletionStatus('running')
     try {
-      const games = currentDynasty.games || []
-      // String-coerce BOTH sides. gameId arrives from a <select>, whose value
-      // is always a string, while a legacy game.id may be a number — a raw
-      // !== between the two is always true, so the filter removed nothing and
-      // the success message below fired anyway. Silent no-op, which reads to
-      // the user as "the delete button does nothing." Matches the context's
-      // deleteGame, which already compares this way.
-      const cleanedGames = games.filter(g => String(g.id) !== String(gameId))
-      if (cleanedGames.length === games.length) {
+      if (!(currentDynasty.games || []).some(g => String(g.id) === String(gameId))) {
         setGameDeletionStatus({ success: false, message: 'That game was not found — nothing was deleted.' })
         return
       }
-      await updateDynasty(currentDynasty.id, { games: cleanedGames })
+      await deleteGame(currentDynasty.id, gameId)
       setGameDeletionStatus({ success: true, message: 'Game deleted successfully' })
       setSelectedGameToDelete(null)
     } catch (error) {
@@ -1884,7 +1707,7 @@ export default function DangerZone() {
       }
 
       // PHASE 2: Fix CFP games - add tid fields and fix slots
-      const updatedGames = games.map(game => {
+      const repairedGames = games.map(game => {
         // Helper: detect if a game is CFP based on cfpSlot, id pattern, or boolean flags
         const isCFPGame = () => {
           if (game.isCFPQuarterfinal || game.isCFPSemifinal || game.isCFPChampionship || game.isCFPFirstRound) return true
@@ -1981,20 +1804,12 @@ export default function DangerZone() {
           }
         }
 
-        // Add winnerTid if missing but winner exists
-        if (!updatedGame.winnerTid && updatedGame.winner) {
-          const tid = getTidFromAbbr(updatedGame.winner, currentDynasty)
+        // Fill in a missing winner: from the scores, else from the stored name.
+        if (!updatedGame.winnerTid) {
+          const tid = winnerTidByScore(updatedGame)
+            ?? (updatedGame.winner ? getTidFromAbbr(updatedGame.winner, currentDynasty) : null)
           if (tid) {
             updatedGame.winnerTid = tid
-            gameModified = true
-          }
-        }
-
-        // Also try to compute winner from scores if not set
-        if (!updatedGame.winner && updatedGame.team1Score !== null && updatedGame.team2Score !== null) {
-          updatedGame.winner = updatedGame.team1Score > updatedGame.team2Score ? updatedGame.team1 : updatedGame.team2
-          if (updatedGame.winner) {
-            updatedGame.winnerTid = getTidFromAbbr(updatedGame.winner, currentDynasty)
             gameModified = true
           }
         }
@@ -2122,6 +1937,9 @@ export default function DangerZone() {
 
         return game
       })
+
+      const { games: updatedGames, undone } = undoIdClashes(games, repairedGames)
+      fixedCount -= undone
 
       // PHASE 3: Re-propagate winners from all completed CFP games
       // This ensures SF/NC shells have correct teams after slot fixes
