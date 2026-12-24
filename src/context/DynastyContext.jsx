@@ -138,11 +138,12 @@ import { findMatchingPlayer, getPlayerLastHonorDescription, normalizePlayerName 
 import { syncDerivedFieldsFromV2, legacyMovementToCanonical, reconcileDevTraitMirror } from '../data/rosterModel'
 import { buildDefaultRosterPlayers, buildAllDefaultRosterPlayers, loadDefaultRosterRows, CFB27_LATEST_ROSTER_WEEK } from '../data/defaultRosterLoader'
 import { ownerNewJobData } from '../utils/newJobOwnership'
+import { moveOwnerToTeam, startNewJob } from '../utils/ownerJobMove'
 import { bulkSeedPlayers } from '../utils/cfb27BulkSeed'
-import { syncPlayersToSubcollection } from '../utils/cfb27SyncPlayers'
+import { combinePlayerPatches, syncPlayersToSubcollection } from '../utils/cfb27SyncPlayers'
 import { chunkUpdateObject } from '../utils/updateChunker'
 import { firestoreDocSize, firestoreValueSize } from '../utils/firestoreSize'
-import { buildSyncPlan } from '../data/cfb27SaveSync'
+import { buildSyncPlan, findCoachMove } from '../data/cfb27SaveSync'
 import { mapSeasonInfo } from '../data/cfb27SaveImport'
 import { CFB27_TEAM_RATINGS } from '../data/cfb27TeamRatings'
 import { CFB27_TEAM_ABBRS } from '../data/cfb27TeamAbbrs'
@@ -5001,8 +5002,12 @@ export function computeScheduleDiff(dynasty, newSchedule, userTid, year, options
 
     // Locked week — already confirmed and closed out by a prior advance.
     // Reuse whatever's already on file untouched; never add/update/remove it.
-    if (week <= lockedThroughWeek) {
-      const existingLocked = existingByWeek.get(week)
+    // Except when it's a game nobody has on file at all: an earlier sync
+    // missed that week, so there is nothing to protect and it's added below.
+    const existingLocked = week <= lockedThroughWeek ? existingByWeek.get(week) : null
+    const neverRecorded = !existingLocked && entry.opponentTid != null
+      && ![...existingByWeek.values()].some(g => Number(opponentTidOf(g)) === Number(entry.opponentTid))
+    if (week <= lockedThroughWeek && !neverRecorded) {
       updatedSchedule.push(existingLocked
         ? { ...entry, week, gameId: existingLocked.id, opponentTid: opponentTidOf(existingLocked), isBye: false }
         : { ...entry, week, isBye: true, gameId: null, opponentTid: null })
@@ -9011,8 +9016,9 @@ export function DynastyProvider({ children }) {
       // makes the transform a fixed point (8→7, 7→7), so re-running it on an
       // already-migrated value is a genuine no-op and the unpersisted flag
       // stops mattering.
+      // PC dynasties use the save's own weeks, which do go to 8.
       if (!migrated._offseasonWeekCollapseV1) {
-        if (migrated.currentPhase === 'offseason' && typeof migrated.currentWeek === 'number') {
+        if (migrated.currentPhase === 'offseason' && typeof migrated.currentWeek === 'number' && !isPcAutoDynasty(migrated)) {
           const w = migrated.currentWeek
           const newW = w >= 8 ? 7 : w
           if (newW !== w) migrated = { ...migrated, currentWeek: newW }
@@ -11156,7 +11162,7 @@ export function DynastyProvider({ children }) {
       for (const [phase, ms] of Object.entries(actualPhaseDurations)) recordPhaseDuration(dynastyId, phase, ms)
     }
 
-    const dynasty = await findDynastyById(dynastyId)
+    let dynasty = await findDynastyById(dynastyId)
     if (!dynasty) {
       console.error('Dynasty not found:', dynastyId)
       return
@@ -11237,6 +11243,16 @@ export function DynastyProvider({ children }) {
       }
     }
     await enterPhase('buildPlan', 'Loading current roster & games…')
+    // The user took another job once last season was over: from here on, this
+    // sync works for the new school.
+    let coachMoveUpdate = {}
+    const coachMove = findCoachMove(dynastyForPlan, parsed, trackerYear)
+    if (coachMove) {
+      coachMoveUpdate = startNewJob(dynastyForPlan, coachMove, syncYear)
+      const switchTeam = (teams) => applyPendingUserTeam(setPendingUserTeam(teams, coachMove.tid, coachMove.position))
+      dynastyForPlan = { ...dynastyForPlan, ...coachMoveUpdate, teams: switchTeam(dynastyForPlan.teams) }
+      dynasty = { ...dynasty, ...coachMoveUpdate, teams: switchTeam(dynasty.teams) }
+    }
     // 2026-08-28: PC sync durability redesign — no more walker. It used to
     // step currentWeek/currentPhase toward the save's reported position one
     // phase-transition at a time, refusing to move at all if the step
@@ -11274,6 +11290,8 @@ export function DynastyProvider({ children }) {
     const plan = buildSyncPlan(dynastyForPlan, parsed, {
       targetPhase: seasonAdvance?.phase ?? null,
       targetWeek: seasonAdvance?.week ?? null,
+      trackerYear,
+      currentTeams: dynasty.teams,
     })
 
     // Training Results (offseason week 7) needs a "before training camp"
@@ -11398,12 +11416,13 @@ export function DynastyProvider({ children }) {
     // deploys/syncs of that other fix.
     const teamsForConf = plan.mergedTeams || dynasty.teams
     const customConferencesForSync = getCustomConferencesForYear({ ...dynastyForPlan, teams: teamsForConf }, syncYear)
+    const addedNow = new Set([...plan.cpuGamesToWrite, ...(scheduleDiff.toAdd || []).map((a) => a.gameRecord)].map((g) => g.id))
     mergedGames = mergedGames.map((g) => {
       if (Number(g.year) !== syncYear || (g.gameType || 'regular') !== 'regular') return g
       // Locked week — leave its classification exactly as it was written,
       // even if a mid-season conference realignment would now compute it
       // differently. See the games lock boundary above.
-      if (Number(g.week) <= plan.gamesLockBoundary) return g
+      if (Number(g.week) <= plan.gamesLockBoundary && !addedNow.has(g.id)) return g
       if (g.team1Tid == null || g.team2Tid == null) return g
       const abbr1 = getAbbrFromTid(teamsForConf, g.team1Tid)
       const abbr2 = getAbbrFromTid(teamsForConf, g.team2Tid)
@@ -11415,7 +11434,9 @@ export function DynastyProvider({ children }) {
     })
     await enterPhase('recalcStats', 'Applying game results…')
 
-    const statsYear = syncYear
+    // A bowl's box score usually first shows up once the save is past the
+    // season, when the game is filed under that season instead of syncYear.
+    const statsYears = [...new Set([syncYear, ...plan.postseasonGamesToWrite.filter((g) => g.boxScore).map((g) => Number(g.year))])]
 
     // Reconcile the roster (arrivals/departures/rating & class patches from
     // plan) against mergedGames' box scores ONCE, here — both storage
@@ -11433,7 +11454,10 @@ export function DynastyProvider({ children }) {
     // every player's season stat totals from them (same machinery the
     // manual "Fix Player Stats" admin action uses), or the box scores sit
     // on the games unread and every stats page stays empty.
-    const mergedPlayers = recalculateStatsFromBoxScores([...existingByPid.values()], mergedGames, statsYear)
+    const mergedPlayers = statsYears.reduce(
+      (players, year) => recalculateStatsFromBoxScores(players, mergedGames, year),
+      [...existingByPid.values()]
+    )
 
     // Auto-advance currentWeek/currentPhase/currentYear to match the save's
     // own season state — computed here (pure, not by invoking advanceWeek)
@@ -11530,13 +11554,14 @@ export function DynastyProvider({ children }) {
     // draftYear/draftRound/movementByYear fields are already applied via
     // the normal departurePatches path above (reconcilePlayers' patch).
     let draftResultsUpdate = {}
+    const draftSeason = plan.postseasonYear
     if (plan.draftResultsUpdate && Object.keys(plan.draftResultsUpdate).length) {
       const existingByTeamYear = dynasty.draftResultsByTeamYear || {}
       const nextByTeamYear = { ...existingByTeamYear }
       for (const [tid, results] of Object.entries(plan.draftResultsUpdate)) {
         const teamAbbr = getAbbrFromTid(plan.mergedTeams || dynasty.teams, Number(tid))
-        nextByTeamYear[tid] = { ...(nextByTeamYear[tid] || {}), [syncYear]: results }
-        if (teamAbbr) nextByTeamYear[teamAbbr] = { ...(nextByTeamYear[teamAbbr] || {}), [syncYear]: results }
+        nextByTeamYear[tid] = { ...(nextByTeamYear[tid] || {}), [draftSeason]: results }
+        if (teamAbbr) nextByTeamYear[teamAbbr] = { ...(nextByTeamYear[teamAbbr] || {}), [draftSeason]: results }
       }
       draftResultsUpdate = { draftResultsByTeamYear: nextByTeamYear }
 
@@ -11548,10 +11573,10 @@ export function DynastyProvider({ children }) {
         const tidKey = String(tid)
         const team = teamsWithDraftResults[tidKey]
         if (!team) continue
-        const yearData = team.byYear?.[syncYear] || {}
+        const yearData = team.byYear?.[draftSeason] || {}
         teamsWithDraftResults[tidKey] = {
           ...team,
-          byYear: { ...team.byYear, [syncYear]: { ...yearData, draftResults: results } },
+          byYear: { ...team.byYear, [draftSeason]: { ...yearData, draftResults: results } },
         }
       }
       plan.mergedTeams = teamsWithDraftResults
@@ -11562,12 +11587,9 @@ export function DynastyProvider({ children }) {
     // both keyed to the CURRENT year) so a PC-synced entry lands in the SAME
     // store the console-entry flow uses, and is indistinguishable to every
     // downstream reader (Draft Results, Transfer Destinations, etc.). A full
-    // replace for THIS year only — plan.playersLeavingUpdate already reflects
-    // every currently-leaving player on the roster this sync, so a player who
-    // was projected to leave in an earlier sync but is no longer in the
-    // save's LeavingPlayer table (persuaded to stay, or the projection
-    // simply changed) correctly drops out here too, same as the console
-    // flow re-saving with someone unchecked.
+    // replace for THIS year only — plan.playersLeavingUpdate is the whole list
+    // (null outside the offseason), so a player persuaded to stay drops out
+    // here too, same as the console flow re-saving with someone unchecked.
     let playersLeavingUpdate = {}
     if (plan.playersLeavingUpdate) {
       const teamAbbr = getAbbrFromTid(plan.mergedTeams || dynasty.teams, dynasty.currentTid) || dynasty.teamName
@@ -11621,11 +11643,8 @@ export function DynastyProvider({ children }) {
     }
 
     // Whole-league Draft Results (every team, every round) — powers the
-    // Draft Results page's team dropdown and "Full Draft" view. Always a
-    // full replace for THIS year (never merged in), same reasoning as
-    // playersLeavingUpdate above — a player's projected round can keep
-    // shifting sync to sync right up until it's actually resolved, and a
-    // stale entry from an earlier sync would otherwise sit there forever.
+    // Draft Results page's team dropdown and "Full Draft" view. The whole list
+    // for THIS year, null outside the offseason, same as playersLeavingUpdate.
     const leagueDraftResultsUpdate = plan.leagueDraftResultsUpdate
       ? { leagueDraftResultsByYear: { ...(dynasty.leagueDraftResultsByYear || {}), [syncYear]: plan.leagueDraftResultsUpdate } }
       : {}
@@ -11640,7 +11659,8 @@ export function DynastyProvider({ children }) {
     let cfpSeedsUpdate = {}
     if (plan.cfpSeedsUpdate) {
       const { seeds, bowlConfig } = plan.cfpSeedsUpdate
-      const year = syncYear
+      // The bracket stays in the save after the year moves on, like the games.
+      const year = plan.postseasonYear
       const seedsWithTid = {}
       for (const s of seeds) seedsWithTid[s.seed] = s.tid
       cfpSeedsUpdate = {
@@ -11711,7 +11731,7 @@ export function DynastyProvider({ children }) {
     // setPendingUserTeam) so the rest of that existing job-change flow keeps
     // working unchanged — the only difference is this sync answers the
     // "did you take a new job" question instead of a manual Yes/No.
-    let userJobChangeUpdate = {}
+    let userJobChangeUpdate = coachMoveUpdate
     if (plan.userJobChange) {
       const { tid, position } = plan.userJobChange
       const abbr = getAbbrFromTid(plan.mergedTeams || dynasty.teams, tid)
@@ -11725,7 +11745,7 @@ export function DynastyProvider({ children }) {
       // left behind (e.g. the wrong dynasty's save file got uploaded once by
       // mistake), rather than leaving an incorrect "Taking a New Job" banner
       // stuck forever even after a correct re-sync.
-      userJobChangeUpdate = { newJobData: null }
+      userJobChangeUpdate = { ...coachMoveUpdate, newJobData: null }
       plan.mergedTeams = clearPendingUserTeam(plan.mergedTeams || dynasty.teams)
     }
 
@@ -11763,6 +11783,7 @@ export function DynastyProvider({ children }) {
     const SYNC_FIELD_LABELS = {
       teams: 'team data',
       games: 'games',
+      players: 'roster',
       currentWeek: 'calendar advance',
       currentPhase: 'calendar advance',
       currentYear: 'calendar advance',
@@ -11809,7 +11830,7 @@ export function DynastyProvider({ children }) {
       // is what lets the header/modal tell "Sync from Save" (first time)
       // apart from "Advance Week" (every sync after).
       await enterPhase('saveFinal', 'Saving…')
-      await updateDynasty(dynastyId, { players: mergedPlayers, teams: plan.mergedTeams, games: mergedGames, ...seasonFieldUpdates, ...teamFutureUpdate, ...playersOfWeekUpdate, ...heismanWatchUpdate, ...rivalriesUpdate, ...draftResultsUpdate, ...cfpSeedsUpdate, ...honorsUpdate, ...userJobChangeUpdate, ...userCoachPortraitUpdate, ...userCoachCareerStatsUpdate, ...coachOffersUpdate, ...playersLeavingUpdate, ...leagueDraftResultsUpdate, ...trainingSnapshotUpdate, platform: 'pc', cfb27SyncCompletedOnce: true }, { changedGameIds })
+      await updateDynasty(dynastyId, { players: mergedPlayers, teams: plan.mergedTeams, games: mergedGames, ...seasonFieldUpdates, ...teamFutureUpdate, ...playersOfWeekUpdate, ...heismanWatchUpdate, ...rivalriesUpdate, ...draftResultsUpdate, ...cfpSeedsUpdate, ...honorsUpdate, ...userJobChangeUpdate, ...userCoachPortraitUpdate, ...userCoachCareerStatsUpdate, ...coachOffersUpdate, ...playersLeavingUpdate, ...leagueDraftResultsUpdate, ...trainingSnapshotUpdate, platform: 'pc', cfb27SyncCompletedOnce: true, cfb27ClassYear: plan.recruitingClassYear }, { changedGameIds })
       finishSyncTiming()
       if (onProgress) { try { onProgress({ message: 'Done', pct: 100, etaSeconds: 0 }) } catch (_) {} }
     } else {
@@ -11839,23 +11860,24 @@ export function DynastyProvider({ children }) {
         const freshPlayer = freshPlayersByPid.get(player.pid)
         // stableStringify — same key-order-independence reasoning as the
         // games/players diffs in updateDynasty.
-        const before = stableStringify(freshPlayer?.statsByYear?.[statsYear] || null)
-        const after = stableStringify(player.statsByYear?.[statsYear] || null)
-        if (before !== after) {
+        const changedYears = statsYears.filter((year) =>
+          stableStringify(freshPlayer?.statsByYear?.[year] || null) !== stableStringify(player.statsByYear?.[year] || null))
+        if (changedYears.length) {
           statsPatches.push({
             pid: player.pid,
-            patch: { statsByYear: { ...(freshPlayer?.statsByYear || {}), [statsYear]: player.statsByYear?.[statsYear] || {} } },
+            patch: { statsByYear: { ...(freshPlayer?.statsByYear || {}), ...Object.fromEntries(changedYears.map((year) => [year, player.statsByYear?.[year] || {}])) } },
           })
         }
       }
       const createsWithStats = plan.toCreatePlayers.map((p) => {
         const recalc = recalculatedByPid.get(p.pid)
-        return recalc?.statsByYear?.[statsYear] ? { ...p, statsByYear: { ...(p.statsByYear || {}), [statsYear]: recalc.statsByYear[statsYear] } } : p
+        return recalc?.statsByYear ? { ...p, statsByYear: recalc.statsByYear } : p
       })
 
-      if (createsWithStats.length || plan.toUpdatePatches.length || plan.departurePatches.length || statsPatches.length) {
-        const totalPlayerWrites = createsWithStats.length + plan.toUpdatePatches.length + plan.departurePatches.length + statsPatches.length
-        await syncPlayersToSubcollection(dynastyId, createsWithStats, [...plan.toUpdatePatches, ...plan.departurePatches, ...statsPatches], {
+      const playerPatches = combinePlayerPatches(freshPlayersByPid, [...plan.toUpdatePatches, ...plan.departurePatches, ...statsPatches])
+      if (createsWithStats.length || playerPatches.length) {
+        const totalPlayerWrites = createsWithStats.length + playerPatches.length
+        await syncPlayersToSubcollection(dynastyId, createsWithStats, playerPatches, {
           onProgress: (sent, total) => { reportSubProgress('Saving roster…', sent / Math.max(total || totalPlayerWrites, 1)) },
         })
       }
@@ -11877,8 +11899,12 @@ export function DynastyProvider({ children }) {
         ...honorsUpdate, ...userJobChangeUpdate, ...userCoachPortraitUpdate, ...userCoachCareerStatsUpdate,
         ...coachOffersUpdate, ...playersLeavingUpdate, ...leagueDraftResultsUpdate, ...trainingSnapshotUpdate, platform: 'pc',
         cfb27SyncCompletedOnce: true,
+        cfb27ClassYear: plan.recruitingClassYear,
+        // Already saved above; this only puts them on screen, last, so a
+        // background read during the other chunks can't swap the old ones back.
+        players: mergedPlayers,
       }
-      const chunks = chunkUpdateObject(fullUpdate, { lastKeys: ['currentYear', 'currentPhase', 'currentWeek'] })
+      const chunks = chunkUpdateObject(fullUpdate, { lastKeys: ['players', 'currentTid', 'currentYear', 'currentPhase', 'currentWeek'] })
 
       // This chunked sequence fires far more updateDynasty calls than a
       // normal save — bump the realtime-listener skip window to its cap for
@@ -11890,7 +11916,7 @@ export function DynastyProvider({ children }) {
       try {
         for (let i = 0; i < chunks.length; i++) {
           await reportSubProgress(`Saving ${chunkLabel(chunks[i])}…`, (i + 1) / chunks.length)
-          await updateDynasty(dynastyId, chunks[i], { skipPlayersSubcollection: true, changedGameIds })
+          await updateDynasty(dynastyId, chunks[i], { skipPlayersSubcollection: true, changedGameIds, jobChange: !!coachMove })
           completedLabels.push(chunkLabel(chunks[i]))
           // Each chunk's updateDynasty call can itself dispatch a burst of
           // parallel subcollection writes (games, teamFuture, seasonal) —
@@ -11922,7 +11948,7 @@ export function DynastyProvider({ children }) {
   }
 
   const updateDynasty = async (dynastyId, updates, options = {}) => {
-    const { skipLastModified = false, forceOverwrite = false, skipGamesSubcollection = false, skipPlayersSubcollection = false, changedPlayerPids = null, changedGameIds = null, replaceTeams = false, replaceSeasonal = [], confirmedRemovals = null } = options
+    const { skipLastModified = false, forceOverwrite = false, skipGamesSubcollection = false, skipPlayersSubcollection = false, changedPlayerPids = null, changedGameIds = null, replaceTeams = false, replaceSeasonal = [], confirmedRemovals = null, jobChange = false } = options
 
     // Read-only chokepoint: most mutations route through updateDynasty,
     // so guarding here catches every modal whose parent forgot to gate
@@ -11962,8 +11988,9 @@ export function DynastyProvider({ children }) {
     // This prevents duplicate players from ever being saved
     let sanitizedUpdates = { ...updates }
     // A save made while another controlled team is open must not move the
-    // dynasty to that team. A job change does, and says so with currentTid.
-    if (!('currentTid' in sanitizedUpdates)) {
+    // dynasty to that team. A job change does, and says so with currentTid (or
+    // jobChange, when the two are saved in separate calls).
+    if (!('currentTid' in sanitizedUpdates) && !jobChange) {
       for (const key of Object.keys(sanitizedUpdates)) {
         const team = key.match(/^teams\.(\d+)$/)
         if (key === 'teams') sanitizedUpdates.teams = withOwnTeamFlag(sanitizedUpdates.teams, dynasty)
@@ -16627,72 +16654,19 @@ export function DynastyProvider({ children }) {
             // mirror its result into memberTeams + memberTeamHistory
             // so the TeamSwitcher and Coach Career picker see the
             // change immediately.
-            //
-            // Order matters: stamp memberTeamHistory for the year
-            // that just ended FIRST (with the OLD memberTeams, since
-            // the user coached that year on the old team), then swap
-            // memberTeams to the new team.
             const ownerUid = dynasty.userId
             const newUserTidEntry = Object.entries(teamsAfterFlip)
               .find(([_, t]) => t.userId === 'currentUser')
             if (ownerUid && newUserTidEntry) {
-              const newUserTid = Number(newUserTidEntry[0])
+              // On top of the other coaches' moves applied above, but the season
+              // that just ended is recorded with the teams everyone had then.
               const seasonThatJustEnded = Number(dynasty.currentYear)
-              let ownerTeamsSet = false
-              if (Number.isFinite(seasonThatJustEnded)) {
-                // Legacy mirror (kept for fallback / read-compat).
-                additionalUpdates.memberTeamHistory = snapshotAllMembersForYear(
-                  dynasty,
-                  seasonThatJustEnded,
-                )
-
-                // Coach entity (source of truth): advance the owner's ACTIVE
-                // coach onto the new team for the UPCOMING season. The ended
-                // season's byYear stays on the old team so its games keep
-                // attributing there; the new team is keyed to nextSeason so we
-                // never overwrite the season that just finished.
-                const oldTid = Number(dynasty.currentTid)
-                const activeCoach =
-                  getActiveCoachForTeam(dynasty, ownerUid, oldTid, seasonThatJustEnded) ||
-                  getCoachesControlledBy(dynasty, ownerUid)[0] || null
-                if (activeCoach) {
-                  const nextSeason = seasonThatJustEnded + 1
-                  const updatedCoach = setCoachSeason(activeCoach, nextSeason, {
-                    teamTid: newUserTid,
-                    role: newJobData.position || 'HC',
-                    hiredVia: 'carousel',
-                  })
-                  const ownerMoved = { ...nextCoaches, [activeCoach.cid]: updatedCoach }
-                  additionalUpdates.coaches = ownerMoved
-                  // Re-derive the security index from the updated coaches, merged
-                  // over the existing index so no member is dropped.
-                  additionalUpdates.memberTeams = {
-                    ...nextMemberTeams,
-                    ...deriveMemberTeamsIndex({
-                      ...dynasty,
-                      currentYear: seasonThatJustEnded,
-                      coaches: ownerMoved,
-                    }),
-                  }
-                  ownerTeamsSet = true
-                }
-              }
-
-              // Fallback memberTeams swap when there was no coach to advance
-              // (un-migrated edge) — keeps the live team correct regardless.
-              if (!ownerTeamsSet) {
-                const existingMemberTeams = nextMemberTeams
-                const ownerCurrent = Array.isArray(existingMemberTeams[ownerUid])
-                  ? existingMemberTeams[ownerUid].map(Number)
-                  : []
-                const swapped = ownerCurrent.length > 0
-                  ? [newUserTid, ...ownerCurrent.slice(1).filter(t => t !== newUserTid)]
-                  : [newUserTid]
-                additionalUpdates.memberTeams = {
-                  ...existingMemberTeams,
-                  [ownerUid]: swapped,
-                }
-              }
+              Object.assign(additionalUpdates, moveOwnerToTeam(
+                { ...dynasty, coaches: nextCoaches, memberTeams: nextMemberTeams },
+                Number(newUserTidEntry[0]),
+                newJobData.position || 'HC',
+                seasonThatJustEnded,
+              ), { memberTeamHistory: snapshotAllMembersForYear(dynasty, seasonThatJustEnded) })
             }
           }
         } catch (err) {

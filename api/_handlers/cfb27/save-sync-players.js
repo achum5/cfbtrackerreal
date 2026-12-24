@@ -14,6 +14,10 @@ import { readJsonBody } from '../../_lib/compressedJson.js';
  * endpoint MERGES into existing docs (`patches`, `{merge: true}`) as well as
  * writing brand-new ones (`creates`, full overwrite) — a sync updates far
  * more existing players than it creates.
+ *
+ * A merge can't take a key out of a map, so a patch may name maps in `replace`
+ * (REPLACEABLE_MAPS only): those are stored exactly as sent. Clients that don't
+ * send it get a plain merge.
  */
 
 export const config = {
@@ -38,6 +42,9 @@ function sanitizeForFirestore(obj) {
 }
 
 const MAX_DOCS = 20000;
+
+const REPLACEABLE_MAPS = ['movementByYear', 'teamsByYear', 'classByYear'];
+const isMap = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 export default async function handler(req, res) {
   setCors(req, res);
@@ -100,7 +107,16 @@ export default async function handler(req, res) {
   }
   for (const entry of patchesArr) {
     if (!entry || entry.pid == null || !entry.patch) continue;
-    bulkWriter.set(playersRef.doc(String(entry.pid)), sanitizeForFirestore(entry.patch), { merge: true });
+    const ref = playersRef.doc(String(entry.pid));
+    const merged = sanitizeForFirestore(entry.patch);
+    const replaced = {};
+    for (const field of REPLACEABLE_MAPS) {
+      if (!Array.isArray(entry.replace) || !entry.replace.includes(field) || !isMap(merged[field])) continue;
+      replaced[field] = merged[field];
+      delete merged[field];
+    }
+    if (Object.keys(merged).length) bulkWriter.set(ref, merged, { merge: true });
+    if (Object.keys(replaced).length) bulkWriter.set(ref, replaced, { mergeFields: Object.keys(replaced) });
     queued++;
   }
 

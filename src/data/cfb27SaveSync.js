@@ -50,6 +50,7 @@ import {
   mapScheduleForTeam,
   APP_CCG_WEEK,
   APP_PRESEASON_WEEK,
+  isConfTitleRow,
   mapSeasonInfo,
   mapPosition,
   mapClass,
@@ -74,6 +75,8 @@ import { attributeNamesFor } from '../utils/recruitAttributes'
 import { getCFPGameId, CFP_BRACKET_SLOTS } from './cfpConstants'
 import { mergeSimulatedDraftPicks } from './draftEngine'
 import { nextFreePid } from '../api/pids'
+import { getCoachesControlledBy } from './coachModel'
+import { hasPcDynastySynced } from '../editions'
 
 function normalizedNameTeamKey(name, tid) {
   const n = (name || '').toLowerCase().trim()
@@ -168,26 +171,38 @@ function getLastKnownStint(player, beforeYear) {
   return { year, tid: player.teamsByYear[year], klass: player.classByYear?.[year] || null }
 }
 
-function alreadyHasMoreSpecificDeparture(player, year) {
+function withoutYear(byYear, year) {
+  const { [year]: _dropped, ...rest } = byYear || {}
+  return rest
+}
+
+function hasDeparture(player, year) {
   const entry = player.movementByYear?.[year]
   return Boolean(entry && entry.type === 'departure')
 }
 
-// Graduating and getting drafted are real-world irreversible — unlike a
-// transfer (which genuinely can be a bad read that a later sync corrects,
-// see the "clear a stale departure stamp" case below), there is no such
-// thing as un-graduating or un-getting-drafted. Confirmed against a real
-// duplicate-player case: a Junior correctly recorded as departed (pro_draft)
-// after 2026 kept getting matched and UPDATED by later syncs anyway — some
-// leftover/colliding save row for the same assetName still reported him on
-// a roster — advancing his class to "Sr" for 2027 as if he'd never left,
-// with no way for that to self-correct. A player with a graduated/pro_draft
-// stamp for ANY year is now permanently frozen: no later sync, whatever a
-// matched row seems to show, can ever update their class/team/overall again.
-function hasTerminalDeparture(player) {
-  return Object.values(player.movementByYear || {}).some(
-    (m) => m?.type === 'departure' && (m.departure === 'graduated' || m.departure === 'pro_draft')
-  )
+function isSenior(klass) {
+  return /\bsr$/i.test(String(klass || '').trim())
+}
+
+// Whether a matched save row must not bring this player back. Getting drafted
+// is irreversible, and confirmed against a real duplicate-player case: a Junior
+// correctly recorded as departed (pro_draft) after 2026 kept getting matched
+// and UPDATED by later syncs anyway — some leftover/colliding save row for the
+// same assetName still reported him on a roster — advancing his class to "Sr"
+// for 2027 as if he'd never left.
+// "Graduated" is also what earlier syncs stored whenever the save gave no
+// reason, so it only holds for a senior whose last season is the one the save
+// just finished. After that a team listing him, by name, means he's still
+// playing.
+function hasTerminalDeparture(player, { year, finishedYear, name }) {
+  return Object.entries(player.movementByYear || {}).some(([y, m]) => {
+    if (m?.type !== 'departure') return false
+    if (m.departure === 'pro_draft') return true
+    if (m.departure !== 'graduated') return false
+    if ((player.name || '').toLowerCase().trim() !== name.toLowerCase().trim()) return true
+    return finishedYear >= year && Number(y) >= year && isSenior(player.classByYear?.[y] || player.year)
+  })
 }
 
 // A repeat sync against an unchanged save would otherwise re-patch every
@@ -232,10 +247,10 @@ function isNoOpPlayerPatch(existing, patch, year) {
  * dangling-recruit matching, etc.) isn't needed to exercise this one
  * decision. Precedence: a real draft round from the save (definitive) beats
  * the save's own LeavingPlayer projection (real transfer reason / real
- * graduation flag) beats the graduated fallback (last resort, only reached
- * when LeavingPlayer has no resolvable entry for this player — e.g. its
- * LeaveType was an enum value this schema has no name for; see
- * extractPlayers.cjs's LEAVE_TYPE_MAP comment).
+ * graduation flag). When LeavingPlayer has no resolvable entry — e.g. its
+ * LeaveType was an enum value this schema has no name for (see
+ * extractPlayers.cjs's LEAVE_TYPE_MAP comment) — a senior graduated, and anyone
+ * else left for a reason we don't know: no `departure`, shown as just departed.
  *
  * 'pro_draft' is ONLY ever assigned from a real, confirmed draftRound — never
  * guessed. This used to fall back to 'pro_draft' whenever lastClass didn't
@@ -244,22 +259,20 @@ function isNoOpPlayerPatch(existing, patch, year) {
  * real players: a Junior who actually just entered the transfer portal (no
  * LeavingPlayer entry resolved for him) got tagged "2026 NFL Draft" and kept
  * that badge on his profile forever, even after he showed up on a new roster
- * the very next year via a correctly-tracked portal transfer. NFL Draft is a
- * real, verifiable outcome (rounds 1-7); anyone who leaves without one —
- * whether the save explicitly says graduate, or the category just can't be
- * resolved — reads as graduated instead, never as a guessed draft pick.
+ * the very next year via a correctly-tracked portal transfer.
  *
  * @param {object} params
  * @param {number|null} params.draftRound
  * @param {{category:'transfer'|'draft'|'graduate', reason:string|null}|null|undefined} params.leaving
  * @param {string} params.lastClass
- * @returns {{departure: 'pro_draft'|'transfer_out'|'graduated', departureReason: string|null}}
+ * @returns {{departure: 'pro_draft'|'transfer_out'|'graduated'|null, departureReason: string|null}}
  */
 export function resolveDepartureReason({ draftRound, leaving, lastClass }) {
   const departure = draftRound
     ? 'pro_draft'
     : leaving?.category === 'transfer' ? 'transfer_out'
-    : 'graduated'
+    : leaving?.category === 'graduate' || isSenior(lastClass) ? 'graduated'
+    : null
   const departureReason = !draftRound && leaving?.category === 'transfer' ? leaving.reason : null
   return { departure, departureReason }
 }
@@ -323,6 +336,10 @@ export function buildLeagueDraftResults(leavingPlayers, players, rawTeamIdMap) {
  * @param {object[]} existingPlayers - dynasty.players (or the loaded subcollection)
  * @param {object} opts
  * @param {number} opts.year - the dynasty's current year (sync always targets "now")
+ * @param {number} [opts.finishedYear] - the last season that's been played: the
+ *   year before `year` once the save has moved on to the next season
+ * @param {object[]} [opts.recruitingBoard] - the save's board. A recruit on it who
+ *   hasn't joined a roster yet isn't someone who left one
  * @param {object} opts.dynastyTeams - dynasty.teams (tid -> team), for name resolution
  * @returns {{
  *   toUpdate: Array<{pid:number, patch:object, name:string}>,
@@ -332,7 +349,7 @@ export function buildLeagueDraftResults(leavingPlayers, players, rawTeamIdMap) {
  *   stats: {updated:number, arrivals:number, departures:number, transfers:number}
  * }}
  */
-export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, leavingPlayers, departuresPossible = true, rosterArrivalsPossible = true }) {
+export function reconcilePlayers(rows, existingPlayers, { year, finishedYear = year, dynastyTeams, leavingPlayers, recruitingBoard = [], departuresPossible = true, rosterArrivalsPossible = true }) {
   // Keyed by cfb27AssetName — the save's own real "why is this player
   // projected to leave" data (extractPlayers.cjs's buildLeavingPlayers,
   // reading the LeavingPlayer table), used below to replace the departures
@@ -379,6 +396,7 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
   }
 
   const matchedPids = new Set()
+  const rosteredPids = new Set() // on a real team in this save
   const toUpdate = []
   const toCreate = []
   let transferCount = 0
@@ -476,11 +494,12 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
 
       if (existing) {
         matchedPids.add(existing.pid)
+        rosteredPids.add(existing.pid)
         // Frozen — see hasTerminalDeparture's comment. Still counts as
         // "matched" above (the departures pass below must never mistake an
         // already-departed player for newly missing), but nothing about
         // their tracked data moves again.
-        if (hasTerminalDeparture(existing)) continue
+        if (hasTerminalDeparture(existing, { year, finishedYear, name })) continue
         mapped.pid = existing.pid
         mapped.id = `player-${existing.pid}`
         const lastStint = getLastKnownStint(existing, year)
@@ -534,28 +553,27 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
           transferCount += 1
           const movementByYear = { ...(existing.movementByYear || {}) }
           // Backdate a departure onto their last tracked year at the old
-          // team, unless that year already has something more specific
-          // (e.g. a manually-recorded draft/graduation) — never downgrade.
-          if (!alreadyHasMoreSpecificDeparture(existing, lastStint.year)) {
-            movementByYear[lastStint.year] = { type: 'departure', departure: 'transfer_out', toTid: tid }
-          }
+          // team. A transfer already on file keeps its reason and gains the
+          // destination; any other departure is disproved by this row.
+          const left = movementByYear[lastStint.year]
+          movementByYear[lastStint.year] = left?.type === 'departure' && left.departure === 'transfer_out'
+            ? { ...left, toTid: left.toTid ?? tid }
+            : { type: 'departure', departure: 'transfer_out', toTid: tid }
           movementByYear[year] = { type: 'arrival', arrival: 'transfer_in', fromTid: lastStint.tid }
           patch.movementByYear = movementByYear
-        } else if (alreadyHasMoreSpecificDeparture(existing, year)) {
+        } else {
           // This row is definitive, contradicting proof the player is on a
           // real roster THIS year — clear a stale departure stamp for this
-          // exact year rather than leaving it (rosterProjection.js's
-          // departedBy() excludes anyone with a departure stamp for the
-          // year, which is exactly how a player can keep vanishing from
-          // roster/depth-chart views even after correctly re-matching: the
-          // match itself was never the problem on a later sync, an old
-          // wrong stamp from an earlier one was). Save always wins — an
-          // in-season stamp this contradicted is never "more specific" than
-          // the save's own current, direct proof of presence.
-          const movementByYear = { ...(existing.movementByYear || {}) }
-          delete movementByYear[year]
-          delete movementByYear[String(year)]
-          patch.movementByYear = movementByYear
+          // year, or for his last one at this same team, rather than leaving
+          // it (rosterProjection.js's departedBy() excludes anyone with a
+          // departure stamp, which is exactly how a player can keep vanishing
+          // from roster/depth-chart views even after correctly re-matching:
+          // the match itself was never the problem on a later sync, an old
+          // wrong stamp from an earlier one was). Save always wins — a stamp
+          // this contradicted is never "more specific" than the save's own
+          // current, direct proof of presence.
+          const stale = [year, lastStint?.year].filter((y) => y != null && hasDeparture(existing, y))
+          if (stale.length) patch.movementByYear = stale.reduce(withoutYear, existing.movementByYear)
         }
 
         if (!isNoOpPlayerPatch(existing, patch, year)) {
@@ -582,20 +600,34 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
   // cfb27AssetName was never something this sync could see in the first
   // place, so its absence proves nothing.
   //
-  // Gated on departuresPossible (offseason only — see buildSyncPlan's own
+  // Gated on departuresPossible (between seasons — see buildSyncPlan's own
   // comment on the caller side). Nobody leaves a roster mid-season by the
   // game's own rules: the draft, National Signing Day, and roster cuts are
   // all offseason moments. Running this "who's missing" comparison during
   // the season can't find a real departure, only manufacture a false one —
   // an injury-driven name change, a bye week, an asset-name glitch — so it
   // doesn't run at all outside the one window where it could ever be right.
+  const onBoard = new Set(recruitingBoard.map((r) => r.asset_name).filter(Boolean))
   const departures = []
   const draftedPlayers = []
   for (const p of (departuresPossible ? existingPlayers : [])) {
     if (!p.cfb27AssetName || matchedPids.has(p.pid)) continue
-    if (alreadyHasMoreSpecificDeparture(p, year)) continue
     const lastStint = getLastKnownStint(p, year + 1) // include the sync year itself
-    const lastClass = lastStint?.klass || p.classByYear?.[year] || ''
+    if (!lastStint) continue // never on a roster
+    const lastPlayed = getLastKnownStint(p, finishedYear + 1)
+    if (!lastPlayed && onBoard.has(p.cfb27AssetName)) continue
+    // While he was still in the save, earlier syncs put him on the coming
+    // season's roster too.
+    const offComingSeason = finishedYear < year && p.teamsByYear?.[year] != null
+      ? { teamsByYear: withoutYear(p.teamsByYear, year), classByYear: withoutYear(p.classByYear, year) }
+      : null
+    // Filed under the last season he was on a roster for.
+    const leftAfter = lastPlayed?.year ?? year
+    if (Object.keys(p.movementByYear || {}).some((y) => Number(y) >= leftAfter && hasDeparture(p, y))) {
+      if (offComingSeason) departures.push({ pid: p.pid, name: p.name, patch: offComingSeason })
+      continue
+    }
+    const lastClass = lastPlayed?.klass || lastStint.klass || ''
     // A real draft round beats the Sr-vs-not heuristic below — e.g. an
     // underclassman who declared early would otherwise be misclassified
     // 'graduated'. PLYR_DRAFTROUND on the player record itself (rawRow)
@@ -615,11 +647,12 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
       pid: p.pid,
       name: p.name,
       patch: {
-        ...(draftRound ? { draftYear: year, draftRound } : {}),
+        ...offComingSeason,
+        ...(draftRound ? { draftYear: leftAfter, draftRound } : {}),
         movementByYear: {
           ...(p.movementByYear || {}),
-          [year]: {
-            type: 'departure', departure, toTid: null,
+          [leftAfter]: {
+            type: 'departure', ...(departure ? { departure } : {}), toTid: null,
             ...(draftRound ? { draftRound } : {}),
             ...(departureReason ? { departureReason } : {}),
           },
@@ -628,7 +661,7 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
     })
     if (draftRound) {
       draftedPlayers.push({
-        tid: lastStint?.tid ?? null,
+        tid: lastPlayed?.tid ?? lastStint.tid,
         pid: p.pid,
         playerName: p.name,
         position: p.position,
@@ -643,6 +676,7 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
     toCreate,
     departures,
     draftedPlayers,
+    rosteredPids,
     unresolvedTeamNames,
     stats: {
       updated: toUpdate.length,
@@ -707,6 +741,25 @@ function bestDirectoryMatch(candidates, target) {
   return best
 }
 
+// What a recruiting-board row may change on a player already on file. For a high
+// school recruit that's everything. A portal player is one who already played
+// somewhere, so the seasons on his record, his dev trait and his current school
+// stay, and only the season he'd enroll for follows the board.
+function boardPatch(existing, fields, { enrollYear, committedToUser, rostered }) {
+  const { team, teamsByYear, ...rest } = fields
+  if (rostered) return { ...rest, cfb27AssetName: rest.cfb27AssetName || existing.cfb27AssetName || null }
+  // Object.entries lists year keys in ascending order.
+  const past = Object.entries(existing.teamsByYear || {}).filter(([y]) => Number(y) < enrollYear)
+  if (past.length === 0) return fields
+  return {
+    ...rest,
+    devTrait: rest.devTrait || existing.devTrait || null,
+    ...(rest.classByYear ? { classByYear: { ...existing.classByYear, ...rest.classByYear } } : {}),
+    team: committedToUser ? team : past[past.length - 1][1],
+    teamsByYear: { ...Object.fromEntries(past), ...teamsByYear },
+  }
+}
+
 /**
  * Reconcile the save's recruiting-board rows (your tracked targets/commits —
  * UserRecruitTarget rows are inherently scoped to the human-controlled team,
@@ -720,7 +773,8 @@ function bestDirectoryMatch(candidates, target) {
  * @param {object[]} existingPlayers
  * @param {object} opts
  * @param {number} opts.userTid
- * @param {number} opts.year - the recruiting CLASS year (dynasty.currentYear) — NOT the
+ * @param {number} opts.year - the recruiting CLASS year (dynasty.currentYear, or the
+ *   year before in an offseason whose save has rolled over) — NOT the
  *   enrollment year. ScoutBoard.jsx's board filters on `p.targetYear === selectedYear`,
  *   which defaults to `dynasty.currentYear` with no offset (verified: an earlier version
  *   of this function passed currentYear+1 here, which silently made every synced target
@@ -735,8 +789,10 @@ function bestDirectoryMatch(candidates, target) {
  *   the user's board) name -> candidate array, used to refresh pictureUrl for
  *   a target that's fallen off the user's own board — see the prune step
  *   below for why that's otherwise a permanently-stale photo.
+ * @param {Set<number>} [opts.rosteredPids] - pids reconcilePlayers found on a
+ *   real team in this save; the roster decides where those play.
  */
-export function reconcileRecruitingBoard(rawTargets, existingPlayers, { userTid, year, rawTeamIdMap, leagueRecruitDirectory }) {
+export function reconcileRecruitingBoard(rawTargets, existingPlayers, { userTid, year, rawTeamIdMap, leagueRecruitDirectory, rosteredPids = new Set() }) {
   const existingByAssetName = new Map()
   const existingByName = new Map()
   for (const p of existingPlayers) {
@@ -1021,11 +1077,12 @@ export function reconcileRecruitingBoard(rawTargets, existingPlayers, { userTid,
       // teamsByYear/attributes are object-valued — compare by content, not
       // reference, or a freshly-built {} would never equal an existing {}
       // and every synced target would show as "changed" forever.
-      const unchanged = Object.entries(fields).every(([k, v]) => {
+      const patch = boardPatch(existing, fields, { enrollYear: year + 1, committedToUser, rostered: rosteredPids.has(existing.pid) })
+      const unchanged = Object.entries(patch).every(([k, v]) => {
         if (k === 'teamsByYear' || k === 'attributes' || k === 'classByYear') return JSON.stringify(existing[k] || null) === JSON.stringify(v || null)
         return (existing[k] ?? null) === (v ?? null)
       })
-      if (!unchanged) toUpdate.push({ pid: existing.pid, patch: fields, name })
+      if (!unchanged) toUpdate.push({ pid: existing.pid, patch, name })
     } else {
       toCreate.push(fields)
     }
@@ -1163,6 +1220,17 @@ function gameDateTimeFields(g) {
   }
 }
 
+// The weeks of a season with at least one game on file between other teams.
+function weeksWithOtherTeamsGames(games, userTid, year) {
+  const weeks = new Set()
+  for (const g of games || []) {
+    if (Number(g?.year) !== year || Number(g.team1Tid) === userTid || Number(g.team2Tid) === userTid) continue
+    if (g.gameType === 'conference_championship') weeks.add(APP_CCG_WEEK)
+    else if (g.gameType === 'regular') weeks.add(Number(g.week))
+  }
+  return weeks
+}
+
 // Stable, deterministic id for a CPU-vs-CPU game — same matchup always
 // resolves to the same id across syncs (order-independent on the two tids),
 // so re-syncing never creates a duplicate record for a game already tracked.
@@ -1227,19 +1295,9 @@ export function computeGamesLockBoundary(phase, week) {
 // redesign (2026-08-28) for why: a locked week's data is the one thing
 // that can never be silently lost, and an automated process that can still
 // see it is a process that can still, someday, get it wrong.
-// Army (tid 6) and Navy (tid 66) — the app's static, non-teambuilder FBS
-// slots. Their annual rivalry game is fixed the week BEFORE conference
-// championship weekend, but this save's own week numbering lands it on the
-// same week number the app treats as CCG week (see isCCG below), so the
-// plain week-match heuristic alone tags it a "conference championship" even
-// though it's never one — Army-Navy decides nothing about either team's
-// conference and, since 2024, both sides are in the American besides,
-// making a same-conference check alone unable to catch this. Hardcoded
-// because there's exactly one such fixed, decides-nothing rivalry landing on
-// CCG week — not a general pattern worth a data-driven rule for.
-const ARMY_NAVY_TIDS = new Set([6, 66])
-const isArmyNavyMatchup = (t1, t2) => ARMY_NAVY_TIDS.has(t1) && ARMY_NAVY_TIDS.has(t2)
-
+//
+// The one exception is a locked week with no games on file at all: there is no
+// history to protect, only a week an earlier sync never recorded.
 export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existingGames, userTid, year, gamesLockBoundary) {
   const lockedThroughWeek = Number.isFinite(gamesLockBoundary) ? gamesLockBoundary : -1
   // The save's own Conference Championship week (SeasonInfo's
@@ -1256,9 +1314,12 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
   for (const g of existingGames || []) {
     if ((g.gameType !== 'regular' && g.gameType !== 'conference_championship') || Number(g.year) !== year) continue
     if (g.team1Tid == null || g.team2Tid == null) continue
-    existingByMatchup.set(`${g.week}:${cpuGameId(year, g.week, g.team1Tid, g.team2Tid)}`, g)
+    // A loaded title game carries week 'CCG' instead of the number.
+    const week = g.gameType === 'conference_championship' ? APP_CCG_WEEK : g.week
+    existingByMatchup.set(`${week}:${cpuGameId(year, week, g.team1Tid, g.team2Tid)}`, g)
   }
 
+  const weeksOnFile = weeksWithOtherTeamsGames(existingGames, userTid, year)
   const toWrite = []
   let boxScoresAdded = 0
 
@@ -1275,9 +1336,12 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
     let homeAppTid = g.homeTeamId === 255 ? FCS_FILLER_NAME_TO_TID[g.homeTeam] ?? null : rawTeamIdMap.get(g.homeTeamId)
     let awayAppTid = g.awayTeamId === 255 ? FCS_FILLER_NAME_TO_TID[g.awayTeam] ?? null : rawTeamIdMap.get(g.awayTeamId)
     if (homeAppTid == null || awayAppTid == null) continue
-    if (homeAppTid === userTid || awayAppTid === userTid) continue // handled by the user-team pipeline instead
+    // The user's regular season goes through the schedule diff; their title
+    // game isn't part of that schedule, so it's written here like everyone's.
+    const isUserGame = homeAppTid === userTid || awayAppTid === userTid
+    const isCCG = isConfTitleRow(g.week, ccgWeek, homeAppTid, awayAppTid)
+    if (isUserGame && !isCCG) continue
 
-    const isCCG = ccgWeek != null && g.week === ccgWeek && !isArmyNavyMatchup(homeAppTid, awayAppTid)
     // File the CCG under the app's canonical Conference Championship week
     // rather than whatever number this save used. The save's CCG week is not
     // fixed (15 and 16 both observed), so carrying it through raw put
@@ -1288,7 +1352,7 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
     const week = isCCG ? APP_CCG_WEEK : g.week
     // Locked week — already confirmed and closed out by a prior advance.
     // Not read, not compared, not touched, no matter what this save says.
-    if (week <= lockedThroughWeek) continue
+    if (week <= lockedThroughWeek && weeksOnFile.has(week)) continue
     const matchKey = `${week}:${cpuGameId(year, week, homeAppTid, awayAppTid)}`
     const existing = existingByMatchup.get(matchKey)
     const played = g.status !== 'Unplayed'
@@ -1323,8 +1387,8 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
     // below is left untouched instead of getting overwritten with nothing.
     const weekWasComputed = !parsed.gameStats?.computedWeeks || parsed.gameStats.computedWeeks.includes(g.week)
     if (played && parsed.gameStats && weekWasComputed) {
-      const teamStatsRaw = parsed.gameStats.teamStatsByWeek?.[week] || {}
-      const playerStatsRaw = parsed.gameStats.playerStatsByWeek?.[week] || []
+      const teamStatsRaw = parsed.gameStats.teamStatsByWeek?.[g.week] || {}
+      const playerStatsRaw = parsed.gameStats.playerStatsByWeek?.[g.week] || []
       const byTid = {}
       const teamStatsByTid = {}
       for (const [rawTid, appTid] of [[g.homeTeamId, homeAppTid], [g.awayTeamId, awayAppTid]]) {
@@ -1353,8 +1417,8 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
           // 'regular' with no isConferenceChampionship flag) the next time
           // it's touched, same "save always wins" rule as every other field.
           // Fully bidirectional (not "existing wins" once already tagged
-          // one way) — a matchup like Army-Navy, excluded from isCCG by
-          // isArmyNavyMatchup above, needs this to also heal a record
+          // one way) — a matchup like Army-Navy, excluded from isCCG
+          // above, needs this to also heal a record
           // mis-tagged 'conference_championship' by an older sync BACK to
           // 'regular', not just heal the other, more common direction.
           gameType: isCCG ? 'conference_championship' : 'regular',
@@ -1379,7 +1443,9 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
           team2Score,
           homeTeamTid: homeAppTid,
           isPlayed: played,
-          isCPUGame: true,
+          ...(isUserGame
+            ? { userTid, opponentTid: homeAppTid === userTid ? awayAppTid : homeAppTid }
+            : { isCPUGame: true }),
           ...(quarters ? { quarters } : {}),
           ...(overtimes ? { overtimes } : {}),
           ...(box ? { boxScore: box } : {}),
@@ -1484,6 +1550,25 @@ function buildPlayoffSlotTeams(parsed, rawTeamIdMap) {
   return slotTeams
 }
 
+const IN_SEASON_PHASES = new Set(['regular_season', 'conference_championship', 'postseason'])
+
+/**
+ * The season a save's bowls, honors and awards belong to.
+ *
+ * While a season is being decided that's the save's own year, and once the next
+ * one starts it's the year before. In the offseason it depends on whether the
+ * game has rolled its year over yet, which the save doesn't say, so go by the
+ * dynasty: a season it was still in the middle of at its last sync, or already
+ * holds results for, under the save's year means the year hasn't moved.
+ */
+export function finishedSeasonYear({ saveYear, phase, trackerYear, trackerPhase, games }) {
+  if (phase === 'postseason' || phase === 'conference_championship') return saveYear
+  if (phase !== 'offseason') return saveYear - 1
+  const notRolledOver = (Number(trackerYear) === saveYear && IN_SEASON_PHASES.has(trackerPhase))
+    || (games || []).some((g) => g?.isPlayed && Number(g.year) === saveYear)
+  return notRolledOver ? saveYear : saveYear - 1
+}
+
 /**
  * Bowl + full CFP bracket results, EVERY team including the user's own
  * (unlike buildWholeLeagueGames above, which is CPU-only and regular-season-
@@ -1512,10 +1597,13 @@ function buildPlayoffSlotTeams(parsed, rawTeamIdMap) {
  * @param {object} parsed - raw save-parse result
  * @param {Map<number,number>} rawTeamIdMap - from buildRawTeamIdMap
  * @param {object[]} existingGames - dynasty's current games
- * @param {number} year
+ * @param {number} year - the season these games belong to (see finishedSeasonYear)
+ * @param {object} [opts]
+ * @param {boolean} [opts.seasonOver] - the save is past the postseason, so
+ *   players have been leaving: a box score already on file is the fuller one
  * @returns {object[]} games to upsert into dynasty.games
  */
-export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existingGames, year) {
+export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existingGames, year, { seasonOver = false } = {}) {
   const toWrite = []
   const existingByKey = new Map()
   for (const g of existingGames || []) {
@@ -1554,8 +1642,17 @@ export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existin
     const [lo, hi] = team1Tid < team2Tid ? [team1Tid, team2Tid] : [team2Tid, team1Tid]
     const key = cfpSlot ? `cfp:${cfpSlot}` : `bowl:${g.bowlName}:${lo}:${hi}`
     const existing = existingByKey.get(key)
-    const team1Score = isPlayed ? (existing && existing.team1Tid === team2Tid ? g.awayScore : g.homeScore) : null
-    const team2Score = isPlayed ? (existing && existing.team1Tid === team2Tid ? g.homeScore : g.awayScore) : null
+    // An unplayed row never replaces a result, and outside the postseason it can
+    // only be a projection of a bracket that isn't set yet.
+    const hasResult = existing?.isPlayed || (existing?.team1Score != null && existing?.team2Score != null)
+    if (!isPlayed && (seasonOver || hasResult)) continue
+    // Keep the slot each team already sits in, but only when it's the same two
+    // teams: a bracket slot can hold a different pair from before it was set.
+    const swapped = Number(existing?.team1Tid) === team2Tid && Number(existing?.team2Tid) === team1Tid
+    const [firstTid, secondTid] = swapped ? [team2Tid, team1Tid] : [team1Tid, team2Tid]
+    const [firstScore, secondScore] = swapped ? [g.awayScore, g.homeScore] : [g.homeScore, g.awayScore]
+    const team1Score = isPlayed ? firstScore : null
+    const team2Score = isPlayed ? secondScore : null
 
     // Box score (team stats + every category's player stat lines), same
     // shape/derivation buildWholeLeagueGames uses for regular-season games —
@@ -1572,7 +1669,8 @@ export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existin
     // bowl/CFP week's stats are always freshly computed. Checked anyway
     // for defense in depth rather than relying on that invariant silently.
     const weekWasComputed = !parsed.gameStats?.computedWeeks || parsed.gameStats.computedWeeks.includes(g.week)
-    if (isPlayed && parsed.gameStats && weekWasComputed) {
+    const keepBox = seasonOver && boxScoreHasContent(existing?.boxScore)
+    if (isPlayed && parsed.gameStats && weekWasComputed && !keepBox) {
       const teamStatsRaw = parsed.gameStats.teamStatsByWeek?.[g.week] || {}
       const playerStatsRaw = parsed.gameStats.playerStatsByWeek?.[g.week] || []
       const byTid = {}
@@ -1605,8 +1703,8 @@ export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existin
         ? { cfpSlot, cfpRound: cfpConfig?.round, [CFP_SLOT_LEGACY_FLAG[gameType]]: true }
         : { isBowlGame: true, bowlWeek: g.weekType === 'BowlSeason2' ? 'week2' : 'week1' }),
       bowlName: g.bowlName,
-      team1Tid: existing?.team1Tid ?? team1Tid,
-      team2Tid: existing?.team2Tid ?? team2Tid,
+      team1Tid: firstTid,
+      team2Tid: secondTid,
       team1Score,
       team2Score,
       // Neutral-site convention — matches both manual shell-creation flows
@@ -1614,13 +1712,15 @@ export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existin
       // never distinguish a real home team for any postseason game.
       homeTeamTid: null,
       isPlayed,
-      winnerTid: isPlayed ? (team1Score > team2Score ? team1Tid : team2Tid) : null,
+      winnerTid: isPlayed ? (team1Score > team2Score ? firstTid : secondTid) : null,
       ...(box ? { boxScore: box } : {}),
       ...gameDateTimeFields(g),
     }
 
     if (existing) {
-      const unchanged = existing.team1Score === record.team1Score
+      const unchanged = Number(existing.team1Tid) === firstTid
+        && Number(existing.team2Tid) === secondTid
+        && existing.team1Score === record.team1Score
         && existing.team2Score === record.team2Score
         && Boolean(existing.isPlayed) === isPlayed
         && existing.dateLabel === record.dateLabel
@@ -1786,18 +1886,36 @@ function mapDepthCharts(rawDepthCharts, rawTeamIdMap, pidByAssetName, pidByPlaye
   return out
 }
 
-// Merge one team's new entering-week rank into its existing rankByWeek map,
-// also stamping the app's dedicated "Final Poll" slot (105) when this sync
-// is confirmed to be the season's real final poll — see the isFinalPollSync
-// call site's header comment in buildSyncPlan for why. Pulled out as its
-// own pure function so this specific merge behavior is unit-testable
-// without a full buildSyncPlan fixture.
-export function buildRankByWeekPatch(existingRankByWeek, week, rank, isFinalPollSync) {
-  return {
-    ...(existingRankByWeek || {}),
-    [week]: rank,
-    ...(isFinalPollSync ? { 105: rank } : {}),
+// The app's Final Poll slot (RANK_SLOT.FINAL in DynastyContext).
+const FINAL_POLL_SLOT = 105
+
+/**
+ * `teams` with one whole poll written into `field` (rankByWeek or
+ * cfpRankByWeek) at `slot`. A team the poll leaves out loses the number it held
+ * there: an explicit null, because a missing key keeps the old value on cloud.
+ *
+ * @param {object} teams
+ * @param {object} currentTeams - teams as the app shows them, to see who holds a
+ *   number (the cloud's own teams document carries no polls)
+ * @param {{tid:number, rank:number}[]} entries
+ */
+export function applyPoll(teams, currentTeams, field, year, slot, entries) {
+  if (!entries.length) return teams
+  const ranks = new Map(entries.map((e) => [String(e.tid), e.rank]))
+  const next = { ...teams }
+  for (const [tidKey, team] of Object.entries(teams)) {
+    const held = currentTeams?.[tidKey]?.byYear?.[year]?.[field]?.[slot]
+    if (!team || (!ranks.has(tidKey) && typeof held !== 'number')) continue
+    const yearData = team.byYear?.[year] || {}
+    next[tidKey] = {
+      ...team,
+      byYear: {
+        ...team.byYear,
+        [year]: { ...yearData, [field]: { ...yearData[field], [slot]: ranks.get(tidKey) ?? null } },
+      },
+    }
   }
+  return next
 }
 
 // Fallback for the rare save state where NO Coach row has IsUserControlled
@@ -1918,6 +2036,53 @@ export function findUserCoachPortraitBootstrap(dynasty, parsed, userTid, rawTeam
 }
 
 /**
+ * The owner's own coach in the save. A save shared by several people flags every
+ * human's coach in no useful order, so there he's picked by name, or by still
+ * being in the job this dynasty has him in; null when neither settles it.
+ *
+ * `known` is false when a save's only coach isn't the one earlier syncs saw. He
+ * may be a new coach, or the save may belong to another dynasty, and one more
+ * sync of the same save settles that.
+ *
+ * @returns {{ coach: object|null, known: boolean }}
+ */
+export function findUserCoach(dynasty, parsed, userTid, rawTeamIdMap) {
+  const nameOf = (c) => String(c?.name || '').trim().toLowerCase()
+  const coaches = parsed.userCoaches?.length ? parsed.userCoaches : [parsed.userCoachInfo].filter(Boolean)
+  const synced = dynasty.userCoachPortrait
+  const names = new Set(getCoachesControlledBy(dynasty, dynasty.userId).map(nameOf))
+  // Older syncs stored the first human's name, whoever that was.
+  if (synced?.confirmed || coaches.length === 1) names.add(nameOf(synced))
+  names.delete('')
+  const named = coaches.filter((c) => names.has(nameOf(c)))
+  if (coaches.length === 1) return { coach: coaches[0], known: named.length === 1 || !nameOf(synced) }
+  if (named.length === 1) return { coach: named[0], known: true }
+  const sameJob = coaches.filter((c) => Number(rawTeamIdMap.get(c.rawTid)) === Number(userTid) && c.position === dynasty.coachPosition)
+  return { coach: sameJob.length === 1 ? sameJob[0] : null, known: sameJob.length === 1 }
+}
+
+/**
+ * The school and job the owner's coach has in the save's season when it isn't
+ * the one this dynasty has him in. Null until the season he took it during is
+ * over: what's left of that one still belongs to the old school.
+ *
+ * @returns {{ tid: number, position: string } | null}
+ */
+export function findCoachMove(dynasty, parsed, trackerYear) {
+  const year = Number(dynasty.currentYear)
+  const finished = finishedSeasonYear({
+    saveYear: year, phase: mapSeasonInfo(parsed.season)?.phase, trackerYear, trackerPhase: dynasty.currentPhase, games: dynasty.games,
+  })
+  if (finished === year || finished < Number(dynasty.startYear)) return null
+  const rawTeamIdMap = buildRawTeamIdMap(parsed.players || [], dynasty.teams || {})
+  const { coach, known } = findUserCoach(dynasty, parsed, dynasty.currentTid, rawTeamIdMap)
+  const tid = known ? Number(rawTeamIdMap.get(coach.rawTid)) : null
+  if (!dynasty.teams?.[tid]) return null
+  const sameJob = tid === Number(dynasty.currentTid) && coach.position === (dynasty.coachPosition || 'HC')
+  return sameJob ? null : { tid, position: coach.position }
+}
+
+/**
  * Assemble everything a sync needs to write, from one parsed save and the
  * dynasty's current state. Ties reconcilePlayers/reconcileRecruitingBoard
  * together with the whole-league team ratings/coaching staff/rankings
@@ -2010,11 +2175,22 @@ export function buildHonorListsUpdate(raw, keys, mapEntry) {
   }
 }
 
+/**
+ * @param {object} dynasty - with currentYear already set to the save's year
+ * @param {object} parsed
+ * @param {object} [options]
+ * @param {string} [options.targetPhase] - the save's phase and week, as the app numbers them
+ * @param {number} [options.targetWeek]
+ * @param {number} [options.trackerYear] - the dynasty's year before this sync
+ * @param {object} [options.currentTeams] - teams as the app shows them; `dynasty.teams`
+ *   can be the cloud's bare copy, without polls, schedules or commitments
+ */
 export function buildSyncPlan(dynasty, parsed, options = {}) {
   const year = Number(dynasty.currentYear)
   const userTid = Number(dynasty.currentTid)
   const existingPlayers = dynasty.players || []
   const dynastyTeams = dynasty.teams || {}
+  const currentTeams = options.currentTeams || dynastyTeams
 
   // Built early (normally computed further down alongside team ratings/
   // coaching staff) — reconcileRecruitingBoard needs it to resolve which
@@ -2022,9 +2198,10 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // user's own team (see that function's header comment).
   const rawTeamIdMap = buildRawTeamIdMap(parsed.players || [], dynastyTeams)
 
-  // Real roster departures — drafted, graduated, cut — only ever happen in
-  // the offseason (National Signing Day, the draft, and roster cuts are all
-  // offseason moments). Computed here, before reconcilePlayers, so it can
+  // Real roster departures — drafted, graduated, cut — only ever happen
+  // between seasons (National Signing Day, the draft, and roster cuts are all
+  // offseason moments; preseason is where a dynasty that skipped a sync there
+  // catches up). Computed here, before reconcilePlayers, so it can
   // gate the departure-detection pass itself rather than just labeling its
   // output: during the season there is nothing to detect, by the game's own
   // rules, so there's no reason to run a "who's missing" comparison at all —
@@ -2032,16 +2209,40 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // week, an asset-name glitch) and wrongly flag someone as gone who never
   // left. See the PC sync durability redesign (2026-08-28).
   const phase = mapSeasonInfo(parsed.season)?.phase
-  const departuresPossible = phase === 'offseason'
+  const departuresPossible = phase === 'offseason' || phase === 'preseason'
+
+  // The season just played isn't always `year`, the save's own — parsed.games
+  // still carries its bowl/CFP games after the save has moved on to the next
+  // one. Stamping those with `year` duplicated them under the wrong season (a
+  // title counted in a season with no games played yet).
+  const postseasonYear = finishedSeasonYear({
+    saveYear: year, phase, trackerYear: options.trackerYear ?? year, trackerPhase: dynasty.currentPhase, games: dynasty.games,
+  })
 
   const rosterArrivalsPossible = computeRosterArrivalsPossible(existingPlayers, options)
 
-  const playerDiff = reconcilePlayers(parsed.players || [], existingPlayers, { year, dynastyTeams, leavingPlayers: parsed.leavingPlayers, departuresPossible, rosterArrivalsPossible })
-  const recruitDiff = reconcileRecruitingBoard(parsed.recruitingBoard || [], existingPlayers, {
+  const playerDiff = reconcilePlayers(parsed.players || [], existingPlayers, {
+    year, finishedYear: postseasonYear, dynastyTeams, leavingPlayers: parsed.leavingPlayers,
+    recruitingBoard: parsed.recruitingBoard || [], departuresPossible, rosterArrivalsPossible,
+  })
+  // A class belongs to the season it's recruited during. Through Signing Day an
+  // offseason save is still on the class of the season just played, whichever
+  // year the save says; past that, signed recruits are what's left of it.
+  const pastSigningDay = phase === 'preseason'
+    || (phase === 'offseason' && Number(options.targetWeek) > ROSTER_ARRIVAL_MIN_OFFSEASON_WEEK)
+  const classYearOf = (recruits) => {
+    if (pastSigningDay) return recruits.some((r) => r.recruit_stage === 'Signed') ? postseasonYear : year
+    return phase === 'offseason' ? postseasonYear : year
+  }
+  const recruitingBoard = parsed.recruitingBoard || []
+  const recruitingClassYear = classYearOf(recruitingBoard)
+  const leagueClassYear = classYearOf(Object.values(parsed.leagueRecruitingClasses || {}).flat())
+  const recruitDiff = reconcileRecruitingBoard(recruitingBoard, existingPlayers, {
     userTid,
-    year, // the recruiting CLASS year — see reconcileRecruitingBoard's param comment for why NOT +1
+    year: recruitingClassYear, // see reconcileRecruitingBoard's param comment for why NOT +1
     rawTeamIdMap,
     leagueRecruitDirectory: parsed.leagueRecruitDirectory,
+    rosteredPids: playerDiff.rosteredPids,
   })
 
   // Assign sequential pids to every brand-new record (roster arrivals +
@@ -2081,7 +2282,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // `week` itself is left alone since per-game data (schedule/box scores)
   // carries its own real week per entry and is never ambiguous this way.
   const pollWeek = phase === 'preseason' ? APP_PRESEASON_WEEK : week
-  const mergedTeams = { ...dynastyTeams }
+  let mergedTeams = { ...dynastyTeams }
   let teamsRatingsUpdated = 0
   let teamsCoachingUpdated = 0
   let recruitingClassesUpdated = 0
@@ -2131,6 +2332,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
     const schoolGrades = mapSchoolGrades(parsed.leagueSchoolGrades?.[rawTid])
     const statRecords = mapTeamStatRecords(parsed.leagueStatRecords, rawTid)
     const patchedYear = { ...yearData }
+    const byYear = { ...team.byYear, [year]: patchedYear }
     if (ratings) {
       patchedYear.teamRatings = ratings
       teamsRatingsUpdated += 1
@@ -2140,14 +2342,16 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
       teamsCoachingUpdated += 1
     }
     if (recruitingClass) {
-      patchedYear.recruitingClassRank = recruitingClass.recruitingClassRank
-      patchedYear.recruitingClassConferenceRank = recruitingClass.recruitingClassConferenceRank
-      patchedYear.recruitingClassStats = recruitingClass.recruitingClassStats
+      const classData = leagueClassYear === year ? patchedYear : { ...team.byYear[leagueClassYear] }
+      byYear[leagueClassYear] = classData
+      classData.recruitingClassRank = recruitingClass.recruitingClassRank
+      classData.recruitingClassConferenceRank = recruitingClass.recruitingClassConferenceRank
+      classData.recruitingClassStats = recruitingClass.recruitingClassStats
       // The named roster behind the stats above — every committed recruit
       // league-wide, not just the user's own board (see mapTeamRecruitingClass).
       // This is what lets another team's Commitments tab show real names
       // instead of just the aggregate star-tier counts.
-      patchedYear.recruitingClassRoster = recruitingClass.recruitingClassRoster
+      classData.recruitingClassRoster = recruitingClass.recruitingClassRoster
       recruitingClassesUpdated += 1
     }
     if (schoolGrades) {
@@ -2170,7 +2374,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
       // A flat, overwritten-every-sync field keeps this at a constant size
       // regardless of how many seasons the dynasty has played.
       ...(statRecords ? { statRecords } : {}),
-      byYear: { ...team.byYear, [year]: patchedYear },
+      byYear,
     }
   }
 
@@ -2240,9 +2444,11 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   {
     const tidKey = String(userTid)
     const team = mergedTeams[tidKey]
-    if (team) {
-      const yearData = team.byYear[year] || {}
-      const existingCommitments = yearData.recruitingCommitments?.edit || []
+    // An emptied board says nothing about who was in the class.
+    if (team && recruitingBoard.length) {
+      const yearData = team.byYear[recruitingClassYear] || {}
+      const onFile = yearData.recruitingCommitments || currentTeams[tidKey]?.byYear?.[recruitingClassYear]?.recruitingCommitments
+      const existingCommitments = onFile?.edit || []
       // Presence of the KEY, not truthiness of its value — a CFB27-synced
       // recruit commonly has cfb27AssetName === '' (empty string, still a
       // real key this sync wrote), which a truthiness check would wrongly
@@ -2258,9 +2464,9 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
           ...team,
           byYear: {
             ...team.byYear,
-            [year]: {
+            [recruitingClassYear]: {
               ...yearData,
-              recruitingCommitments: { ...(yearData.recruitingCommitments || {}), edit: nextEdit },
+              recruitingCommitments: { ...onFile, edit: nextEdit },
             },
           },
         }
@@ -2269,32 +2475,15 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   }
 
   const rankings = mapPreseasonTop25(parsed.teamRankings, rawTeamIdMap, dynastyTeams) // {rank, team, tid}[]; name is generic despite the "preseason" framing
-  // Once the save itself reports 'offseason', the season is genuinely over
-  // and there is no next poll coming — parsed.teamRankings at this exact
-  // moment IS the season's real Final Top 25 (the same media poll shown on
-  // the save's own "End of Season Recap > Final Top 25" screen), not just
-  // this week's snapshot. Also stamped into the app's dedicated Final Poll
-  // slot (week 105 — see Rankings.jsx's weekLabel/hasFinalInRankByWeek) so
-  // it shows up as a real, selectable "Final Poll" entry there and lights
-  // up the Dashboard's Final Top 25 task, instead of being reachable only
-  // by manually finding whatever ordinary week number the save happened to
-  // report — which is where a PC dynasty's Final Top 25 was invisible
-  // before this, even though the sync had been capturing the data all
-  // along under a plain numbered week nothing recognized as "final."
-  const isFinalPollSync = phase === 'offseason'
-  for (const entry of rankings) {
-    const tidKey = String(entry.tid)
-    const team = mergedTeams[tidKey]
-    if (!team) continue
-    const yearData = team.byYear[year] || {}
-    mergedTeams[tidKey] = {
-      ...team,
-      byYear: {
-        ...team.byYear,
-        [year]: { ...yearData, rankByWeek: buildRankByWeekPatch(yearData.rankByWeek, pollWeek, entry.rank, isFinalPollSync) },
-      },
-    }
-  }
+  // Once the save itself reports 'offseason', no next poll is coming — this IS
+  // the finished season's Final Top 25 (the save's own "End of Season Recap >
+  // Final Top 25" screen), so it goes in that season's Final Poll slot, the
+  // one Rankings and the Dashboard look for. Not in a week slot: offseason
+  // weeks count from 0 again, and those belong to the regular season.
+  const inOffseason = phase === 'offseason'
+  mergedTeams = inOffseason
+    ? applyPoll(mergedTeams, currentTeams, 'rankByWeek', postseasonYear, FINAL_POLL_SLOT, rankings)
+    : applyPoll(mergedTeams, currentTeams, 'rankByWeek', year, pollWeek, rankings)
 
   // Conference alignment — refreshed from the save's own Conference table
   // (parsed.conferences, the same authoritative source CreateDynasty.jsx
@@ -2335,27 +2524,22 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // Bracket screen seeds off THIS poll, not rankByWeek — stored under its
   // own cfpRankByWeek field so Rankings.jsx's Top 25 (which is legitimately
   // about the Media Poll) is never affected.
-  const cfpPollRankings = mapPreseasonTop25(parsed.cfpRankings, rawTeamIdMap, dynastyTeams)
-  for (const entry of cfpPollRankings) {
-    const tidKey = String(entry.tid)
-    const team = mergedTeams[tidKey]
-    if (!team) continue
-    const yearData = team.byYear[year] || {}
-    mergedTeams[tidKey] = {
-      ...team,
-      byYear: {
-        ...team.byYear,
-        [year]: { ...yearData, cfpRankByWeek: { ...(yearData.cfpRankByWeek || {}), [pollWeek]: entry.rank } },
-      },
-    }
+  if (!inOffseason) {
+    mergedTeams = applyPoll(mergedTeams, currentTeams, 'cfpRankByWeek', year, pollWeek, mapPreseasonTop25(parsed.cfpRankings, rawTeamIdMap, dynastyTeams))
   }
+
+  // After a season ends its games can stay in the save under the next season's
+  // year; none of them belong to that one.
+  const lastSeasonsSchedule = postseasonYear !== year && (phase === 'offseason'
+    || (phase === 'preseason' && (parsed.games || []).some((g) => g.weekType === 'RegularSeason' && g.status !== 'Unplayed')))
+  const thisSeason = lastSeasonsSchedule ? { ...parsed, games: [] } : parsed
 
   // Schedule/scores for the user's own team — raw material for the caller's
   // computeScheduleDiff/applyScheduleDiff + isGamePlayed pass.
   const userCcgWeek = parsed.season?.conferenceChampionshipWeek ?? null
-  const ccgUserWeek = (w) => (userCcgWeek != null && w === userCcgWeek ? APP_CCG_WEEK : w)
-  const scheduleForUserTeam = mapScheduleForTeam(parsed.games, rawTeamIdMap, userTid, dynastyTeams, userCcgWeek)
-  const gameScoresForUserTeam = (parsed.games || [])
+  const scheduleForUserTeam = mapScheduleForTeam(thisSeason.games, rawTeamIdMap, userTid, dynastyTeams, userCcgWeek)
+    .filter((entry) => !entry.isConferenceChampionship)
+  const gameScoresForUserTeam = (thisSeason.games || [])
     .filter((g) => g.weekType === 'RegularSeason' && g.status !== 'Unplayed')
     .map((g) => {
       // TeamIndex 255 is the FCS-filler sentinel (see FCS_FILLER_NAME_TO_TID's
@@ -2372,7 +2556,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
         // matched to schedule entries BY WEEK, so a CCG normalized on one side
         // and left raw on the other would leave the conference championship
         // permanently scoreless ("Upcoming") even once it had been played.
-        week: ccgUserWeek(g.week), homeTid, awayTid, homeScore: g.homeScore, awayScore: g.awayScore,
+        week: isConfTitleRow(g.week, userCcgWeek, homeTid, awayTid) ? APP_CCG_WEEK : g.week, homeTid, awayTid, homeScore: g.homeScore, awayScore: g.awayScore,
         homeQuarters: [g.home_score_q1, g.home_score_q2, g.home_score_q3, g.home_score_q4],
         awayQuarters: [g.away_score_q1, g.away_score_q2, g.away_score_q3, g.away_score_q4],
         homeOT: g.home_score_ot, awayOT: g.away_score_ot,
@@ -2386,15 +2570,18 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // separate from the whole-league pass below since it shares the existing,
   // already-verified computeScheduleDiff/applyScheduleDiff pipeline in
   // DynastyContext.jsx rather than the standalone upsert path CPU games use.
-  const boxScoresByWeek = buildBoxScoresForUserGames(parsed, rawTeamIdMap, dynastyTeams, userTid)
+  const boxScoresByWeek = buildBoxScoresForUserGames(thisSeason, rawTeamIdMap, dynastyTeams, userTid)
 
   // Every OTHER team's games (whole-league, per the user's ask) — minimal-
   // diff by construction, so a routine weekly sync only touches that week's
   // ~60-70 new results, not the full 891-game season every time. Locked to
   // weeks after gamesLockBoundary — see computeGamesLockBoundary and
   // buildWholeLeagueGames' own header comment.
-  const gamesLockBoundary = computeGamesLockBoundary(dynasty.currentPhase, dynasty.currentWeek)
-  const cpuGames = buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, dynasty.games || [], userTid, year, gamesLockBoundary)
+  // The dynasty's own phase and week only mean something for the season it was
+  // in, and only once a sync has actually recorded the weeks before them.
+  const weeksRecorded = (options.trackerYear ?? year) === year && hasPcDynastySynced(dynasty)
+  const gamesLockBoundary = weeksRecorded ? computeGamesLockBoundary(dynasty.currentPhase, dynasty.currentWeek) : -1
+  const cpuGames = buildWholeLeagueGames(thisSeason, rawTeamIdMap, dynastyTeams, dynasty.games || [], userTid, year, gamesLockBoundary)
 
   // Whole-league weekly Players of the Week (national + per-conference) —
   // pure identity (name/position/team/photo) only. The actual stat line
@@ -2427,7 +2614,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // a per-week history table like PlayerAward), so this sync's snapshot
   // lands under the save's own current week; syncing week after week
   // naturally builds a week-by-week history in dynasty.heismanWatchByYear.
-  const heismanWatchUpdate = { [pollWeek]: (parsed.heismanWatch || []).map((h) => mapHeismanEntry(h, rawTeamIdMap)) }
+  const heismanWatchUpdate = inOffseason ? {} : { [pollWeek]: (parsed.heismanWatch || []).map((h) => mapHeismanEntry(h, rawTeamIdMap)) }
 
   // Rivalries — auto-seed/gap-fill dynasty.rivalries[] (a flat array, not
   // nested per-team-per-year like everything else above) with the user's
@@ -2482,8 +2669,14 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
     list.push({ playerName: d.playerName, pid: d.pid, position: d.position, overall: d.overall, draftRound: d.draftRound })
     draftResultsByTid.set(d.tid, list)
   }
+  // Players leave over several syncs, and each one only knows who left since the
+  // last, so add to the picks already on file.
   const draftResultsUpdate = Object.fromEntries(
-    [...draftResultsByTid.entries()].map(([tid, results]) => [tid, results])
+    [...draftResultsByTid.entries()].map(([tid, results]) => {
+      const pids = new Set(results.map((r) => r.pid))
+      const onFile = dynasty.draftResultsByTeamYear?.[tid]?.[postseasonYear] || []
+      return [tid, [...onFile.filter((r) => !pids.has(r.pid)), ...results]]
+    })
   )
 
   // Bowl + full CFP bracket results — EVERY team including the user's own
@@ -2492,28 +2685,16 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // bracket structure (see buildPostseasonGames/PLAYOFF_SLOT_TO_CFP_SLOT) —
   // no ranking-based guessing involved.
   //
-  // Year: NOT the outer `year` (this sync's CURRENT season-in-progress
-  // year) whenever the save has already moved past postseason — the save's
-  // own `season.year` flips the moment weekType becomes 'OffSeason' (see
-  // mapSeasonInfo/getPhaseDisplay's Week-0 comments), but parsed.games still
-  // carries the just-finished season's now-decided bowl/CFP games. A sync
-  // that runs from preseason (or any later point) onward — which is nearly
-  // every sync, since almost nobody syncs mid-bowl-week right before the
-  // flip — used to stamp those already-completed games with `year` (the
-  // NEW season), duplicating them under the wrong year: a National
-  // Championship win counted as a "current season" game with zero games
-  // actually played yet, a bowl win appearing in BOTH the real year and the
-  // one after it on Coach Career. Confirmed via a real dynasty (2026-08-28).
-  // Only 'postseason'/'conference_championship' phases mean the year hasn't
-  // flipped yet, so postseason games still belong to `year` unchanged.
-  const postseasonYear = (phase === 'postseason' || phase === 'conference_championship') ? year : year - 1
-  const postseasonGames = buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, dynasty.games || [], postseasonYear)
+  const seasonOver = phase !== 'postseason' && phase !== 'conference_championship'
+  const postseasonGames = buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, dynasty.games || [], postseasonYear, { seasonOver })
 
   // Real CFP seed list + bowl-host config, mirroring CFPSeedsModal's exact
   // save shape — null until the bracket is actually locked (see
   // deriveCFPSeeds's header comment), in which case cfpSeedsUpdate below
   // stays null and the existing dynasty.cfpSeedsByYear (if any) is untouched.
-  const cfpSeeds = deriveCFPSeeds(parsed, rawTeamIdMap)
+  // Outside the postseason, a bracket nobody has played is only a projection.
+  const bracketPlayed = (parsed.games || []).some((g) => g.isPlayoffBowl && g.status !== 'Unplayed')
+  const cfpSeeds = !seasonOver || bracketPlayed ? deriveCFPSeeds(parsed, rawTeamIdMap) : null
 
   // Season-end honors — National All-Americans, All-Conference teams, and
   // named individual awards (Heisman, Maxwell, etc.), all sourced from the
@@ -2599,13 +2780,15 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // flagged as the human) — IsUserControlled is the only reliable way to
   // identify the specific coach that's really the user, EXCEPT for the
   // narrow name-matched fallback and the one-time bootstrap above.
-  const userCoachPortrait = parsed.userCoachInfo
+  const { coach: userCoach } = findUserCoach(dynasty, parsed, userTid, rawTeamIdMap)
+  const userCoachPortrait = userCoach
     ? {
-        name: parsed.userCoachInfo.name ?? null,
-        genericHeadAssetName: parsed.userCoachInfo.generic_head_asset_name ?? null,
-        portraitId: parsed.userCoachInfo.portrait_id ?? null,
+        name: userCoach.name ?? null,
+        genericHeadAssetName: userCoach.generic_head_asset_name ?? null,
+        portraitId: userCoach.portrait_id ?? null,
+        confirmed: true,
       }
-    : userCoachPortraitFallback
+    : userCoachPortraitFallback && { ...userCoachPortraitFallback, confirmed: true }
   // TEMPORARY diagnostic — pinpointing a real report of the auto-loaded
   // coach headshot never appearing despite the gallery/CDN working. Shows
   // exactly which stage produced (or failed to produce) a value: the
@@ -2626,8 +2809,8 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // saved total is behind. Job security/prestige/bowl-and-title counters
   // used to be synced here too; trimmed since nothing in the app displays
   // them — see buildUserCoachInfo's header comment in extractPlayers.cjs.
-  const userCoachCareerStats = parsed.userCoachInfo
-    ? { ...(parsed.userCoachInfo.careerStats || {}) }
+  const userCoachCareerStats = userCoach
+    ? { ...(userCoach.careerStats || {}) }
     : null
   // Diagnostic for "my own coach profile isn't updating" reports —
   // userCoachCareerStats/userCoachPortrait are merge-only writes (only set
@@ -2643,9 +2826,9 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
       console.warn(`[cfb27Sync] userCoachInfo: came back null — your own coach profile was NOT updated by this sync (frozen on old data). ${diagText}`)
     }
   }
-  if (parsed.userCoachInfo) {
-    const newTid = rawTeamIdMap.get(parsed.userCoachInfo.rawTid)
-    const newPosition = parsed.userCoachInfo.position
+  if (userCoach) {
+    const newTid = rawTeamIdMap.get(userCoach.rawTid)
+    const newPosition = userCoach.position
     if (newTid != null) {
       if (Number(newTid) !== Number(userTid) || newPosition !== dynasty.coachPosition) {
         userJobChange = { tid: newTid, position: newPosition }
@@ -2671,16 +2854,24 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // CURRENT year (not year+1) exactly like handlePlayersLeavingSave does.
   // Deliberately NOT gated on the player actually being absent from this
   // sync's roster — a save's LeavingPlayer projections show up well before
-  // the roster itself is ever updated to remove them (that can lag by
-  // several syncs, sometimes not until the year actually rolls over), so
-  // waiting for reconcilePlayers' departures loop (which only fires once a
-  // player is truly gone) left this list empty through the entire "Players
-  // Leaving" week for a real user — the exact bug this fixes. Restricted to
-  // the user's OWN current-year roster, same scope PlayersLeavingModal.jsx's
-  // own userRoster uses.
+  // the roster itself is ever updated to remove them, so waiting for
+  // reconcilePlayers' departures loop left this list empty through the entire
+  // "Players Leaving" week for a real user.
+  //
+  // Offseason only: that's when these lists are about the class that just
+  // left, and the rest of the coming season shares their year. A player drops
+  // out of the save's lists once he's gone, so entries already on file stay
+  // unless the save still has the player on a team and no longer leaving.
+  const teamByAssetName = new Map()
+  for (const row of parsed.players || []) {
+    const tid = rawTeamIdMap.get(row.team_id)
+    if (row.asset_name && tid != null) teamByAssetName.set(row.asset_name, tid)
+  }
+  const refreshLeavers = phase === 'offseason' && Array.isArray(parsed.leavingPlayers)
   const leavingByAssetNameForRoster = new Map((parsed.leavingPlayers || []).map((lp) => [lp.assetName, lp]))
-  const playersLeavingUpdate = existingPlayers
-    .filter((p) => p.cfb27AssetName && Number(p.teamsByYear?.[year]) === userTid)
+  const rosterNow = [...existingPlayers, ...toCreatePlayers]
+    .filter((p) => p.cfb27AssetName && teamByAssetName.get(p.cfb27AssetName) === userTid)
+  const leavingNow = rosterNow
     .map((p) => {
       const leaving = leavingByAssetNameForRoster.get(p.cfb27AssetName)
       if (!leaving) return null
@@ -2691,15 +2882,19 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
       return { playerName: p.name, pid: p.pid, reason }
     })
     .filter(Boolean)
+  const stillHere = new Set(rosterNow.map((p) => p.pid))
+  const playersLeavingUpdate = refreshLeavers
+    ? [...(dynasty.playersLeavingByYear?.[year] || []).filter((e) => !stillHere.has(e.pid)), ...leavingNow]
+    : null
 
   // Whole-league "who got drafted, in what round" — every team, not just
   // the user's own tracked roster, so the Draft Results page can look up
   // any team and build a full round-by-round board. Built directly from
   // this sync's own whole-league parsed.players + parsed.leavingPlayers, so
   // it needs no dynasty.players tracking at all — works even for a team
-  // this dynasty has never otherwise touched. Written fresh every sync
-  // (full replace) — a player's projected round can still shift sync to
-  // sync until it's actually resolved. See buildLeavingPlayers' comment
+  // this dynasty has never otherwise touched. Refreshed every offseason sync
+  // (a player's projected round can still shift until it's actually
+  // resolved), keeping picks who have since left. See buildLeavingPlayers' comment
   // (extractPlayers.cjs) for how ProjectRound was verified against a real
   // save's Draft Results screen.
   // The fictional NFL team/pick-number overlay is generated once per year
@@ -2715,11 +2910,13 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   const priorGeneratedYearCount = Object.entries(dynasty.leagueDraftResultsByYear || {}).filter(
     ([y, arr]) => Number(y) !== year && (arr || []).some((r) => r.team)
   ).length
-  const leagueDraftResultsUpdate = mergeSimulatedDraftPicks(
-    rawLeagueDraftResults,
-    dynasty.leagueDraftResultsByYear?.[year],
-    { generationIndex: priorGeneratedYearCount }
-  )
+  const draftOnFile = dynasty.leagueDraftResultsByYear?.[year] || []
+  const leagueDraftResultsUpdate = refreshLeavers
+    ? [
+        ...draftOnFile.filter((r) => !teamByAssetName.has(r.assetName)),
+        ...mergeSimulatedDraftPicks(rawLeagueDraftResults, draftOnFile, { generationIndex: priorGeneratedYearCount }),
+      ]
+    : null
 
   return {
     toCreatePlayers,
@@ -2739,6 +2936,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
     // and awardsUpdate to the right year the same way postseasonGames above
     // already is — see postseasonYear's own comment for why.
     postseasonYear,
+    recruitingClassYear,
     depthChartUpdates,
     playersOfWeekUpdate,
     heismanWatchUpdate,
@@ -3084,6 +3282,17 @@ export function lastRegularSeasonWeekWithBoxScore(dynasty, { userTid, year }) {
   return latest
 }
 
+/**
+ * Whether an earlier week of this season has no games on file between other
+ * teams. Their box scores then still have to be fetched, however far the user's
+ * own have got.
+ */
+export function hasUnrecordedWeek(dynasty, { userTid, year, throughWeek }) {
+  const onFile = weeksWithOtherTeamsGames(dynasty?.games, Number(userTid), Number(year))
+  for (let week = 1; week <= throughWeek; week++) if (!onFile.has(week)) return true
+  return false
+}
+
 const EMPTY_CATEGORIES = () => ({
   passing: [], rushing: [], receiving: [], blocking: [],
   defense: [], kicking: [], punting: [], kickReturn: [], puntReturn: [],
@@ -3187,7 +3396,7 @@ export function buildBoxScoresForUserGames(parsed, rawTeamIdMap, dynastyTeams, u
     // existing record keeps whatever it has and the week stays eligible for
     // the fetch that will finally find its stats.
     if (!boxScoreHasContent(box)) continue
-    boxScoresByWeek[ccgWeek != null && week === ccgWeek ? APP_CCG_WEEK : week] = box
+    boxScoresByWeek[isConfTitleRow(week, ccgWeek, homeAppTid, awayAppTid) ? APP_CCG_WEEK : week] = box
   }
 
   return boxScoresByWeek

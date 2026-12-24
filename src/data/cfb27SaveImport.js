@@ -789,6 +789,16 @@ function gameDateTimeFields(g) {
 // save happened to use, which is why it has to be normalized here.
 export const APP_CCG_WEEK = 16
 
+// Army (tid 6) and Navy (tid 66) meet the week the save calls championship
+// week, but that game never decides a conference.
+const ARMY_NAVY_TIDS = new Set([6, 66])
+
+/** Whether a regular-season save row is a conference championship. */
+export function isConfTitleRow(rawWeek, ccgWeek, homeTid, awayTid) {
+  if (ccgWeek == null || rawWeek !== ccgWeek) return false
+  return !(ARMY_NAVY_TIDS.has(homeTid) && ARMY_NAVY_TIDS.has(awayTid))
+}
+
 // The app's canonical Preseason slot for week-keyed snapshots (Top 25 poll,
 // CFP poll, Heisman Watch). "Preseason" (fall camp, weekType 'PreSeason')
 // and "Week 0" (the first real game week, weekType 'RegularSeason') are two
@@ -822,8 +832,6 @@ const NON_TEAM_SENTINEL_NAMES = new Set(['practice', 'bye', 'open', 'open date',
 export function mapScheduleForTeam(rawGames, rawTeamIdMap, userAppTid, dynastyTeams, ccgWeek = null) {
   const userAbbr = dynastyTeams?.[userAppTid]?.abbr
   const out = []
-  // Raw save week -> the week the app actually files this game under.
-  const appWeek = (w) => (ccgWeek != null && w === ccgWeek ? APP_CCG_WEEK : w)
 
   for (const g of rawGames || []) {
     if (g.weekType !== 'RegularSeason') continue
@@ -852,7 +860,7 @@ export function mapScheduleForTeam(rawGames, rawTeamIdMap, userAppTid, dynastyTe
       const fcsTid = FCS_FILLER_NAME_TO_TID[rawOpponentName] || null
       const fcsAbbr = fcsTid != null ? (dynastyTeams?.[fcsTid]?.abbr || null) : null
       out.push({
-        week: appWeek(g.week),
+        week: isConfTitleRow(g.week, ccgWeek, homeAppTid, awayAppTid) ? APP_CCG_WEEK : g.week,
         userTeam: userAbbr,
         userTeamTid: userAppTid,
         opponent: fcsAbbr || rawOpponentName,
@@ -867,9 +875,9 @@ export function mapScheduleForTeam(rawGames, rawTeamIdMap, userAppTid, dynastyTe
     const opponentAbbr = dynastyTeams?.[opponentAppTid]?.abbr
     if (!opponentAbbr) continue
 
-    const isCCG = ccgWeek != null && g.week === ccgWeek
+    const isCCG = isConfTitleRow(g.week, ccgWeek, homeAppTid, awayAppTid)
     out.push({
-      week: appWeek(g.week),
+      week: isCCG ? APP_CCG_WEEK : g.week,
       userTeam: userAbbr,
       userTeamTid: userAppTid,
       opponent: opponentAbbr,

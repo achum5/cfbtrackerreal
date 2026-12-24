@@ -20,7 +20,7 @@ import { getTeamColors } from '../../data/teamColors'
 import { getTeamConference } from '../../data/conferenceTeams'
 import { getConferenceLogo } from '../../data/conferenceLogos'
 import { getBowlLogo } from '../../data/bowlLogos'
-import { getEditionConfig, isDynastyBlueprintEnabled, isPcAutoDynasty } from '../../editions'
+import { currentRecruitingYear, getEditionConfig, isDynastyBlueprintEnabled, isPcAutoDynasty } from '../../editions'
 import { getSeasonBudget, setSeasonBudget, getSupportStaff, isSupportStaffSet, setSupportStaff, parseDp, getFacilities, getCarriedFacilityTier } from '../../data/dynastyPointsModel'
 import { getPlayerNil, sumPlayerNil } from '../../data/playerNilModel'
 import SearchableSelect from '../../components/SearchableSelect'
@@ -6437,7 +6437,7 @@ function Dashboard() {
                   done: true,
                   title: 'Recruiting Board',
                   subtitle: 'Synced from your save',
-                  url: `${pathPrefix}/recruiting/${userTidForCommits}/${offseasonDataYear}?tab=targets`,
+                  url: `${pathPrefix}/recruiting/${userTidForCommits}/${currentRecruitingYear(currentDynasty)}?tab=targets`,
                 }))
               }
 
@@ -6552,22 +6552,12 @@ function Dashboard() {
                 // Transfer Portal / Recruiting Class Rank / Incoming Freshmen
                 // Overalls were removed as redundant (already covered by the
                 // regular Recruiting/roster views, per the user's request).
-                //
-                // Year: NOT the outer offseasonDataYear (currentYear - 1) —
-                // that offset is for the console/manual-entry flow, where a
-                // recruiting class is tagged with the year of the season it
-                // was recruited DURING. The save's own year already flips to
-                // the UPCOMING season entering this week (see the week 5->6
-                // transition in DynastyContext.jsx), and PC-synced recruiting
-                // data is tagged under THAT year — the class actually being
-                // signed here, not the one already finished. Using
-                // offseasonDataYear pointed at a year with no real data.
                 o26Todos.push(pcViewTodo({
                   key: 'national-signing-day-pc',
                   done: true,
                   title: 'National Signing Day',
                   subtitle: 'Synced from your save',
-                  url: `${pathPrefix}/recruiting/${userTidForCommits}/${currentDynasty.currentYear}?tab=commitments`,
+                  url: `${pathPrefix}/recruiting/${userTidForCommits}/${currentRecruitingYear(currentDynasty)}?tab=commitments`,
                 }))
               }
 

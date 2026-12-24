@@ -31,7 +31,7 @@ import TargetResolutionModal from '../../components/TargetResolutionModal'
 import RecruitCard from '../../components/RecruitCard'
 import { buildRevealedPool } from '../../utils/devTraitLearning'
 import { buildAttributeQualityMap } from '../../utils/devPrediction'
-import { isPcAutoDynasty } from '../../editions'
+import { currentRecruitingYear, isPcAutoDynasty } from '../../editions'
 import CommitGraphicModal from '../../components/CommitGraphicModal'
 import CommitGraphicViewer from '../../components/CommitGraphicViewer'
 import { TopClassesBody } from './TopClasses'
@@ -138,7 +138,7 @@ export default function Recruiting() {
   // not just the edition — a Console CFB 27 dynasty must not see it.
   const scoutStaffEnabled = !!currentDynasty?.scoutStaffEnabled && isPcAutoDynasty(currentDynasty)
   const viewingYear = urlYear === 'all' ? 'all' : (urlYear ? Number(urlYear) : Number(currentDynasty?.currentYear))
-  const isCurrentRecruitingYear = viewingYear !== 'all' && viewingYear === Number(currentDynasty?.currentYear)
+  const isCurrentRecruitingYear = viewingYear !== 'all' && viewingYear === currentRecruitingYear(currentDynasty)
   // isMyTarget: in a shared league every member's open targets live in the
   // same player pool, so scope this to the viewer's own team.
   const hasTargetsThisYear = isCurrentRecruitingYear && isOwnTeam

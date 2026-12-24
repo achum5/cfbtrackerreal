@@ -70,7 +70,10 @@ export default function PlayersLeaving() {
       return wasHere && !isHereNow
     })
     .map((p) => {
-      const movement = p.movementByYear?.[displayYear]
+      // Filed under the last season he was on the roster, or by older syncs
+      // under the season after.
+      const movement = [prevYear, displayYear].map((y) => p.movementByYear?.[y]).find((m) => m?.type === 'departure')
+        || p.movementByYear?.[displayYear]
       const reasonKey = movement?.departure || movement?.type
       // PC-synced transfers carry the save's own real sub-reason (e.g. "Pro
       // Potential", "Brand Exposure" — see cfb27SaveSync.js's

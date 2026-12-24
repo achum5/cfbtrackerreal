@@ -5,6 +5,7 @@ import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { getTeamLogoByTid, getMascotName, stripMascotFromName } from '../../data/teams'
 import { getTeamConference } from '../../data/conferenceTeams'
 import { getAbbrFromTid } from '../../data/teamRegistry'
+import { currentRecruitingYear } from '../../editions'
 import { formatRecruitingClassScore } from '../../utils/recruitingScore'
 import { PageHero, Card, EmptyState, TitleWithYear } from '../../components/ui'
 import nilBadge from '../../assets/nilBadge.png'
@@ -204,7 +205,7 @@ export default function TopClasses() {
   const startYear = currentDynasty.startYear || currentDynasty.currentYear
   const availableYears = []
   for (let y = currentDynasty.currentYear; y >= startYear; y--) availableYears.push(y)
-  const displayYear = urlYear ? parseInt(urlYear, 10) : currentDynasty.currentYear
+  const displayYear = urlYear ? parseInt(urlYear, 10) : currentRecruitingYear(currentDynasty)
   const handleYearChange = (y) => navigate(`${pathPrefix}/topclasses/${y}`)
 
   return (

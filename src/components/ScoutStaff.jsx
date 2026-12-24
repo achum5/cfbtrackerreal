@@ -13,6 +13,7 @@ import { flattenClassCommitments } from '../utils/recruitingScore';
 import { positionBucket, recruitingPosLabel } from '../utils/recruitAttributes';
 import { useTeamColors } from '../hooks/useTeamColors';
 import { getMascotName } from '../data/teams';
+import { currentRecruitingYear } from '../editions';
 import { computeRecentRanks } from '../utils/recruitingDatabasePool';
 import { resolveRecruitGroup } from '../utils/recruitGroup';
 import { useToast } from './ui';
@@ -255,7 +256,7 @@ export default function ScoutStaff({ year, section = 'staff', onNavigate, toolba
   // Committed recruits for the current team/year, pulled from dynasty recruiting data
   const committedRecruits = useMemo(() => {
     if (!currentDynasty?.currentTid || !currentDynasty?.currentYear) return [];
-    const raw = getRecruitingCommitments(currentDynasty, currentDynasty.currentTid, currentDynasty.currentYear);
+    const raw = getRecruitingCommitments(currentDynasty, currentDynasty.currentTid, currentRecruitingYear(currentDynasty));
     return flattenClassCommitments(raw);
   }, [currentDynasty]);
 
