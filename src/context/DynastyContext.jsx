@@ -7481,25 +7481,24 @@ export function buildConferenceChampionshipUpdate(dynasty, tid, year, patch) {
 }
 
 /**
- * Get bowl eligibility data for a given team and year
- * Checks tid-based byYear first, then team-centric, then year-only for backward compatibility
+ * A team's "Did you make a bowl?" answers for a season. The dynasty's own team
+ * uses the season-wide field; every other controlled team has its own, so one
+ * coach's answer never replaces another's.
  */
-export function getBowlEligibilityData(dynasty, teamAbbr, year) {
-  if (!dynasty) return null
+export function getBowlEligibilityData(dynasty, tid, year) {
+  const answers = isDynastyOwnTeam(dynasty, tid, year)
+    ? dynasty?.bowlEligibilityDataByYear
+    : dynasty?.bowlEligibilityDataByTeamYear?.[tid]
+  return answers?.[year] || null
+}
 
-  // Try NEW tid-based byYear structure first (Phase 7 migration)
-  const tid = getTidFromAbbr(teamAbbr, dynasty)
-  if (tid && dynasty.teams?.[tid]?.byYear?.[year]?.bowlEligibilityData) {
-    return dynasty.teams[tid].byYear[year].bowlEligibilityData
+/** updateDynasty payload that saves what getBowlEligibilityData reads. */
+export function buildBowlEligibilityUpdate(dynasty, tid, year, data) {
+  if (isDynastyOwnTeam(dynasty, tid, year)) {
+    return { bowlEligibilityDataByYear: { ...dynasty.bowlEligibilityDataByYear, [year]: data } }
   }
-
-  // Check team-centric structure (drift-aware via tid)
-  const teamYear = lookupByTeamYear(dynasty.bowlEligibilityDataByTeamYear, dynasty, tid ?? teamAbbr, year)
-  if (teamYear) return teamYear
-
-  // Fall back to year-only structure (legacy format)
-  return dynasty.bowlEligibilityDataByYear?.[year] ||
-         dynasty.bowlEligibilityDataByYear?.[String(year)] || null
+  const byTeam = dynasty.bowlEligibilityDataByTeamYear
+  return { bowlEligibilityDataByTeamYear: { ...byTeam, [tid]: { ...byTeam?.[tid], [year]: data } } }
 }
 
 /**

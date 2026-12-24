@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { backfillBowlGameShell } from '../DynastyContext'
+import { backfillBowlGameShell, getBowlEligibilityData, buildBowlEligibilityUpdate } from '../DynastyContext'
 
 const answer = { eligible: true, bowlGame: 'Sun Bowl', opponentTid: 20 }
 const dynasty = (over = {}) => ({
@@ -36,5 +36,24 @@ describe('backfillBowlGameShell', () => {
       expect(backfillBowlGameShell(dynasty({ bowlEligibilityDataByYear: { 2030: a } }))).toBeNull()
     }
     expect(backfillBowlGameShell(null)).toBeNull()
+  })
+})
+
+describe('bowl answers', () => {
+  it("keeps a second team's answer apart from the dynasty's own team's", () => {
+    const own = dynasty()
+    expect(getBowlEligibilityData(own, 10, 2030)).toEqual(answer)
+    // Viewing the second team moves currentTid to it.
+    const viewing = { ...own, currentTid: 77 }
+    expect(getBowlEligibilityData(viewing, 77, 2030)).toBeNull()
+    const saved = { ...viewing, ...buildBowlEligibilityUpdate(viewing, 77, 2030, { eligible: false }) }
+    expect(getBowlEligibilityData(saved, 77, 2030)).toEqual({ eligible: false })
+    expect(getBowlEligibilityData(saved, 10, 2030)).toEqual(answer)
+  })
+  it('replaces the own team\'s answer and leaves other seasons alone', () => {
+    const d = dynasty({ bowlEligibilityDataByYear: { 2029: answer, 2030: answer } })
+    const next = { ...d, ...buildBowlEligibilityUpdate(d, 10, 2030, { eligible: null }) }
+    expect(getBowlEligibilityData(next, 10, 2030)).toEqual({ eligible: null })
+    expect(next.bowlEligibilityDataByYear[2029]).toEqual(answer)
   })
 })

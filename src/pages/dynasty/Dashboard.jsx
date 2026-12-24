@@ -4,7 +4,7 @@ import { LAST_REGULAR_SEASON_WEEK, CONF_CHAMP_WEEK_SLOT, regularSeasonWeekOption
 import { preserveHeismanVideo, stripVideoUrl } from '../../utils/heismanVideo'
 import { saveWeeklyGamesChanges } from '../../services/dynastyService'
 import { Link, useParams, useNavigate, useLocation } from 'react-router-dom'
-import { useDynasty, getCurrentSchedule, getScheduleWithGameData, getCurrentRoster, getCurrentPreseasonSetup, getCurrentTeamRatings, getCurrentCoachingStaff, getCurrentGoogleSheet, findCurrentTeamGame, getCurrentTeamGames, GAME_TYPES, getGamesByType, getCurrentCustomConferences, MOVEMENT_TYPES, createMovement, getUserGamePerspective, isTeamInGame, getTeamGamePerspective, isFirstYearOnTeam, getCurrentTeamRecord, getTeamRecord, getCurrentTeamRanking, getTeamRanking, getEncourageTransfers, getRecruitingCommitments, buildRecruitingCommitmentUpdate, getConferenceChampionshipData, buildConferenceChampionshipUpdate, isDynastyOwnTeam, createOrUpdateCFPGameShells, createOrUpdateBowlGameShell, backfillBowlGameShell, getUserCFPGameStatus, getCFPRoundDisplayName, propagateCFPWinner, findUserCFPGameShell, isPlayerOnRoster, getPlayerClassForYear, lookupByTeamYear, getTeamConferenceForDynasty, CLASS_PROGRESSION, replacePoll, RANK_SLOT } from '../../context/DynastyContext'
+import { useDynasty, getCurrentSchedule, getScheduleWithGameData, getCurrentRoster, getCurrentPreseasonSetup, getCurrentTeamRatings, getCurrentCoachingStaff, getCurrentGoogleSheet, findCurrentTeamGame, getCurrentTeamGames, GAME_TYPES, getGamesByType, getCurrentCustomConferences, MOVEMENT_TYPES, createMovement, getUserGamePerspective, isTeamInGame, getTeamGamePerspective, isFirstYearOnTeam, getCurrentTeamRecord, getTeamRecord, getCurrentTeamRanking, getTeamRanking, getEncourageTransfers, getRecruitingCommitments, buildRecruitingCommitmentUpdate, getConferenceChampionshipData, buildConferenceChampionshipUpdate, getBowlEligibilityData, buildBowlEligibilityUpdate, isDynastyOwnTeam, createOrUpdateCFPGameShells, createOrUpdateBowlGameShell, backfillBowlGameShell, getUserCFPGameStatus, getCFPRoundDisplayName, propagateCFPWinner, findUserCFPGameShell, isPlayerOnRoster, getPlayerClassForYear, lookupByTeamYear, getTeamConferenceForDynasty, CLASS_PROGRESSION, replacePoll, RANK_SLOT } from '../../context/DynastyContext'
 import { didCoachSwitchTeams } from '../../data/coachModel'
 import { useAuth } from '../../context/AuthContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
@@ -946,7 +946,7 @@ function Dashboard() {
   // Restore bowl eligibility state from saved dynasty data (year-specific)
   useEffect(() => {
     const year = currentDynasty?.currentYear
-    const bowlData = currentDynasty?.bowlEligibilityDataByYear?.[year]
+    const bowlData = getBowlEligibilityData(currentDynasty, userTeamTid, year)
     if (bowlData) {
       setBowlEligible(bowlData.eligible ?? null)
       setSelectedBowl(bowlData.bowlGame || '')
@@ -961,7 +961,7 @@ function Dashboard() {
       setSelectedBowl('')
       setBowlOpponentTid(null)
     }
-  }, [currentDynasty?.id, currentDynasty?.currentYear, currentDynasty?.bowlEligibilityDataByYear])
+  }, [currentDynasty?.id, userTeamTid, currentDynasty?.currentYear, currentDynasty?.bowlEligibilityDataByYear, currentDynasty?.bowlEligibilityDataByTeamYear])
 
   // Dynasties whose bowl answers were saved before the answer created the game
   // itself would have no Bowl Game tile: add this season's missing game, once
@@ -4574,6 +4574,8 @@ function Dashboard() {
               {
                 const bowlYear = currentDynasty.currentYear
                 const allBowlGames = getAllBowlGamesList(currentDynasty)
+                const bowlAnswer = getBowlEligibilityData(currentDynasty, userTeamTid, bowlYear)
+                const bowlAnswerUpdate = (data) => buildBowlEligibilityUpdate(currentDynasty, userTeamTid, bowlYear, data)
 
                 // Reset back to "Did you make a bowl?": deletes the bowl game,
                 // then clears the answers.
@@ -4599,12 +4601,9 @@ function Dashboard() {
                   setBowlOpponentTid(null)
                   // Blank the year rather than drop it: cloud saves merge, so a
                   // dropped year would come back.
-                  await updateDynasty(currentDynasty.id, {
-                    bowlEligibilityDataByYear: {
-                      ...currentDynasty.bowlEligibilityDataByYear,
-                      [bowlYear]: { eligible: null, bowlGame: '', opponentTid: null, opponent: null },
-                    },
-                  })
+                  await updateDynasty(currentDynasty.id, bowlAnswerUpdate(
+                    { eligible: null, bowlGame: '', opponentTid: null, opponent: null }
+                  ))
                 }
 
                 if (userBowlGame) {
@@ -4745,18 +4744,12 @@ function Dashboard() {
                     subtitle,
                     onAction: askingBowlEligibility ? async () => {
                       setBowlEligible(true)
-                      const existingByYear = currentDynasty.bowlEligibilityDataByYear || {}
-                      await updateDynasty(currentDynasty.id, {
-                        bowlEligibilityDataByYear: { ...existingByYear, [bowlYear]: { eligible: true, bowlGame: '', opponentTid: null } },
-                      })
+                      await updateDynasty(currentDynasty.id, bowlAnswerUpdate({ eligible: true, bowlGame: '', opponentTid: null }))
                     } : (bowlEligible !== null ? resetBowl : undefined),
                     actionLabel: askingBowlEligibility ? 'Yes' : (bowlEligible !== null ? 'Edit' : undefined),
                     secondaryAction: askingBowlEligibility ? { label: 'No', onClick: async () => {
                           setBowlEligible(false)
-                          const existingByYear = currentDynasty.bowlEligibilityDataByYear || {}
-                          await updateDynasty(currentDynasty.id, {
-                            bowlEligibilityDataByYear: { ...existingByYear, [bowlYear]: { eligible: false, bowlGame: null, opponentTid: null } },
-                          })
+                          await updateDynasty(currentDynasty.id, bowlAnswerUpdate({ eligible: false, bowlGame: null, opponentTid: null }))
                         } } : null,
                     belowContent: bowlEligible === true && !selectedBowl ? (
                       <div className="max-w-xs">
@@ -4766,11 +4759,7 @@ function Dashboard() {
                           value={selectedBowl}
                           onChange={async (bowl) => {
                             setSelectedBowl(bowl)
-                            const existingByYear = currentDynasty.bowlEligibilityDataByYear || {}
-                            const currentBowlData = existingByYear[bowlYear] || {}
-                            await updateDynasty(currentDynasty.id, {
-                              bowlEligibilityDataByYear: { ...existingByYear, [bowlYear]: { ...currentBowlData, eligible: true, bowlGame: bowl } },
-                            })
+                            await updateDynasty(currentDynasty.id, bowlAnswerUpdate({ ...bowlAnswer, eligible: true, bowlGame: bowl }))
                           }}
                           placeholder="Search bowls…"
                           teamColors={teamColors}
@@ -4784,11 +4773,7 @@ function Dashboard() {
                             type="button"
                             onClick={async () => {
                               setSelectedBowl('')
-                              const existingByYear = currentDynasty.bowlEligibilityDataByYear || {}
-                              const currentBowlData = existingByYear[bowlYear] || {}
-                              await updateDynasty(currentDynasty.id, {
-                                bowlEligibilityDataByYear: { ...existingByYear, [bowlYear]: { ...currentBowlData, bowlGame: '' } },
-                              })
+                              await updateDynasty(currentDynasty.id, bowlAnswerUpdate({ ...bowlAnswer, bowlGame: '' }))
                             }}
                             className="text-[11px] uppercase font-bold text-txt-tertiary hover:text-txt-secondary underline underline-offset-2 transition-colors flex-shrink-0"
                             style={{ letterSpacing: '1.2px' }}
@@ -4806,8 +4791,6 @@ function Dashboard() {
                             const opponentTid = getTidFromTeamName(value, currentDynasty?.teams)
                             if (!opponentTid) return
                             setBowlOpponentTid(opponentTid)
-                            const existingByYear = currentDynasty.bowlEligibilityDataByYear || {}
-                            const currentBowlData = existingByYear[bowlYear] || {}
                             const updatedGames = createOrUpdateBowlGameShell(currentDynasty.games || [], {
                               bowlName: selectedBowl,
                               year: bowlYear,
@@ -4822,12 +4805,7 @@ function Dashboard() {
                             // Targeted single-game write (shell only) + eligibility record.
                             await saveGameSetChanges(currentDynasty.id, {
                               gamesToSet: shell ? [shell] : [],
-                              extraUpdates: {
-                                bowlEligibilityDataByYear: {
-                                  ...existingByYear,
-                                  [bowlYear]: { ...currentBowlData, eligible: true, bowlGame: selectedBowl, opponentTid },
-                                },
-                              },
+                              extraUpdates: bowlAnswerUpdate({ ...bowlAnswer, eligible: true, bowlGame: selectedBowl, opponentTid }),
                               localGamesArray: updatedGames,
                             })
                           }}
