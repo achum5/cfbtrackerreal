@@ -18,6 +18,7 @@ import {
   sheetExists
 } from '../services/sheetsService'
 import { splitTsv } from '../utils/tsvParse'
+import { emptyStatRows, mergeTeamStatRows, parseTeamStatRows, serializeTeamStatRows, teamStatKey } from '../utils/teamStatsPaste'
 import { getTeamLogoRobust } from '../utils/teamLogo'
 import PlayerStatsPasteGrid from './PlayerStatsPasteGrid'
 import LocalDataEntry from './ui/LocalDataEntry'
@@ -37,26 +38,6 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import { getPlayerStatsForTid, getTeamStatsForTid, getPlayerStatsSheetIdForTid, canonicalBoxScore, setScoringSummary } from '../utils/boxScoreHelpers'
 import { AI_UNIFIED_TAB, computeUnifiedTabLayout, SCORING_SUMMARY } from '../data/boxScoreConstants'
 import SheetLoadingHint from './SheetLoadingHint'
-
-// A pasted team-stats line is "<away>\t<home>", both numeric or blank. AIs
-// sometimes wrap the data in prose ("Here you go!", a trailing note); those
-// survive splitTsv as single non-numeric cells. Keep only real data rows so
-// the fixed-order index mapping (line N -> TEAM_STATS_ROWS[N]) can't be thrown
-// off by a stray sentence. A lone numeric/blank cell is a real "value\t" row
-// whose blank home value collapsed away on trim, so it stays.
-const isTeamStatsDataRow = (cells) => {
-  if (cells.length >= 2) return true
-  const v = (cells[0] ?? '').trim()
-  return v === '' || !Number.isNaN(Number(v))
-}
-
-// "First Downs" -> "firstDowns" — the camelCase key team-stats values are
-// stored under in teamStatsByTid. Matches the sheet reader + paste parser
-// exactly, so existing data round-trips back into the grid by the same key.
-const teamStatKey = (label) => label
-  .toLowerCase()
-  .replace(/[^a-z0-9]+(.)/g, (_, c) => c.toUpperCase())
-  .replace(/^./, (c) => c.toLowerCase())
 
 // Strict roster-name entry (prompt + sheet dropdown) only kicks in for teams
 // that actually have a tracked roster with plenty of players. This is the gate
@@ -123,7 +104,7 @@ export default function BoxScoreSheetModal({
   // The editable grid is the source of truth (30 {away,home} pairs). The raw
   // textarea is an optional power-user view, hidden behind the expand arrow;
   // both stay in sync. rawText holds whatever the user pasted/typed verbatim.
-  const [statRows, setStatRows] = useState(() => TEAM_STATS_ROWS.map(() => ({ away: '', home: '' })))
+  const [statRows, setStatRows] = useState(emptyStatRows)
   const [rawText, setRawText] = useState('')
   const [showRaw, setShowRaw] = useState(false)
   const [importing, setImporting] = useState(false)
@@ -1008,9 +989,16 @@ FINAL CHECK before you send
     }
 
     if (sheetType === 'teamStats') {
+      // The sheet has the stat names in column A already. The paste grid asks
+      // for them, so a missing line can't move the stats below it.
+      const named = pasteMode
+      const lead = named ? '<stat label>\\t' : ''
+      const exampleRows = ['12\\t27', '202\\t529', '53\\t46', '28\\t9', '8\\t98', '0\\t1', '19\\t34', '25\\t37', '0\\t7', '194\\t431', '5\\t6', '13\\t7', '0\\t1', '0\\t1', '0\\t0', '0\\t0', '0\\t4', '1\\t0', '100\\t44', '1\\t0', '1\\t0', '0\\t0', '0\\t21', '141\\t25', '343\\t575', '35.2\\t0.0', '1\\t1', '15\\t5', '26\\t21', '28\\t32']
+        .map((values, i) => `   ${named ? `${TEAM_STATS_ROWS[i]}\\t` : ''}${values}`)
+        .join('\n')
       return buildAIPrompt({
         title: `${baseTitle} — Team Stats`,
-        structure: `This sheet has ONE tab: "Team Stats". 30 rows × 3 columns. Column A (stat label) is PRE-FILLED and PROTECTED — never output it. Column B = AWAY team ${awayTeamAbbr}. Column C = HOME team ${homeTeamAbbr}. Your output is exactly 30 lines, each "<away_value>\\t<home_value>".
+        structure: `This sheet has ONE tab: "Team Stats". 30 rows × 3 columns. Column A (stat label) is ${named ? 'the exact label from the 30-row table below' : 'PRE-FILLED and PROTECTED — never output it'}. Column B = AWAY team ${awayTeamAbbr}. Column C = HOME team ${homeTeamAbbr}. Your output is exactly 30 lines, each "${lead}<away_value>\\t<home_value>".
 
 ═══════════════════════════════════════════════════════════
 WHAT YOU ARE LOOKING AT
@@ -1026,7 +1014,7 @@ At the top of every CFB26 Team Stats screenshot, the away team's logo+abbr appea
 CRITICAL RULES — non-negotiable
 ═══════════════════════════════════════════════════════════
 1. EXACTLY 30 rows of output. Count them before you send.
-2. EACH row = "<away>\\t<home>" — exactly ONE tab character per line. No header row, no labels, no commentary INSIDE the data.
+2. EACH row = "${lead}<away>\\t<home>" — exactly ${named ? 'TWO tab characters' : 'ONE tab character'} per line. No header row, ${named ? '' : 'no labels, '}no commentary INSIDE the data.
 3. Row order is FIXED — see the 30-row table below. Row 1 = First Downs, row 2 = Total Offense, …, row 30 = Poss Seconds. Never reorder, skip, or add.
 4. Use INTEGERS everywhere EXCEPT row 26 (Punt Avg), which is a one-decimal number like 42.7.
 5. NO COMMAS in numbers ("1234", never "1,234"). NO percent signs. NO units.
@@ -1078,7 +1066,7 @@ SPECIAL CASES — read carefully
 ═══════════════════════════════════════════════════════════
 THE 30 ROWS — exact order, exact format
 ═══════════════════════════════════════════════════════════
-Row | Stat label (Col A, pre-filled)  | What CFB26 calls it                | Format
+Row | Stat label (Col A)              | What CFB26 calls it                | Format
 ----+---------------------------------+------------------------------------+-----------------------------
   1 | First Downs                     | "First Downs"                      | integer
   2 | Total Offense                   | "Total Offense"                    | integer
@@ -1137,37 +1125,8 @@ If the screenshots showed (away → home):
    Penalties:             "1 | 15"       vs "1 | 5"
    Possession Time:       "26:28"        vs "21:32"
 
-…then your TSV output would be these 30 lines (each "<away>\\ttab\\t<home>"):
-   12\\t27
-   202\\t529
-   53\\t46
-   28\\t9
-   8\\t98
-   0\\t1
-   19\\t34
-   25\\t37
-   0\\t7
-   194\\t431
-   5\\t6
-   13\\t7
-   0\\t1
-   0\\t1
-   0\\t0
-   0\\t0
-   0\\t4
-   1\\t0
-   100\\t44
-   1\\t0
-   1\\t0
-   0\\t0
-   0\\t21
-   141\\t25
-   343\\t575
-   35.2\\t0.0
-   1\\t1
-   15\\t5
-   26\\t21
-   28\\t32
+…then your TSV output would be these 30 lines (each "${lead}<away>\\t<home>"):
+${exampleRows}
 
 (Each \\t above represents a LITERAL TAB character — use actual tab characters in your output, not the text "\\t".)
 
@@ -1175,8 +1134,8 @@ If the screenshots showed (away → home):
 REQUIRED OUTPUT FORMAT
 ═══════════════════════════════════════════════════════════
 === TEAM STATS ===
-<row1 away>\\t<row1 home>
-<row2 away>\\t<row2 home>
+${named ? 'First Downs\\t' : ''}<row1 away>\\t<row1 home>
+${named ? 'Total Offense\\t' : ''}<row2 away>\\t<row2 home>
 ... (30 total rows, in the exact order above, no header inside the data, no commentary inside the data)
 
 ═══════════════════════════════════════════════════════════
@@ -1184,9 +1143,9 @@ SELF-CHECK BEFORE YOU SEND — run every line
 ═══════════════════════════════════════════════════════════
 [ ] I confirmed which side of the screenshot is ${awayTeamAbbr} (AWAY) and which is ${homeTeamAbbr} (HOME) by reading the team headers.
 [ ] My output has EXACTLY 30 lines (I counted).
-[ ] Every line has EXACTLY ONE tab character (so 2 fields per line).
+[ ] Every line has EXACTLY ${named ? 'TWO tab characters (so 3 fields per line)' : 'ONE tab character (so 2 fields per line)'}.
 [ ] Line N matches stat row N from the table above (no reorder, no skip, no extra).
-[ ] Column B (left of the tab) is ${awayTeamAbbr}; Column C (right of the tab) is ${homeTeamAbbr}.
+[ ] Column B (the away value) is ${awayTeamAbbr}; Column C (the home value) is ${homeTeamAbbr}.
 [ ] Every pipe-separated CFB26 line was SPLIT into its sheet rows: Rushes|Yards|TDs (rows 4-6), Comp|Att|TDs (rows 7-9), 3rd Down (11-12), 4th Down (13-14), 2PT (15-16), Red Zone (17-19), Penalties (27-28), Possession (29-30).
 [ ] Row 19 (Red Zone Pct) is an integer like 44 — not "44%" or 0.44.
 [ ] Row 20 (Turnovers) is the number BEFORE the parenthesis — not the margin.
@@ -1282,7 +1241,7 @@ FINAL CHECK before you send
       includeTeamMap: true,
       dynastyTeams: currentDynasty?.teams,
     })
-  }, [sheetType, config.teamAbbr, config.opponentAbbr, config.isUserControlled, homeTeamAbbr, awayTeamAbbr, game?.week, gameYear, game?.boxScore, homeRosterObjects, awayRosterObjects, targetRosterObjects, homeTeamTid, awayTeamTid, targetTidNum, userTidForGameYear, currentDynasty?.teams])
+  }, [sheetType, config.teamAbbr, config.opponentAbbr, config.isUserControlled, homeTeamAbbr, awayTeamAbbr, game?.week, gameYear, game?.boxScore, homeRosterObjects, awayRosterObjects, targetRosterObjects, homeTeamTid, awayTeamTid, targetTidNum, userTidForGameYear, currentDynasty?.teams, pasteMode])
 
   // Scoring-summary local paste: pre-fill the grid with any scoring plays
   // already on the game, serialized to the 13-col A–M TSV order the parser
@@ -1481,7 +1440,7 @@ FINAL CHECK before you send
     if (!isOpen) {
       setShowDeletedNote(false)
       setIgnoreExistingSheetId(false)
-      setStatRows(TEAM_STATS_ROWS.map(() => ({ away: '', home: '' })))
+      setStatRows(emptyStatRows())
       setRawText('')
       setShowRaw(false)
       pastePrefilledRef.current = false
@@ -1507,54 +1466,22 @@ FINAL CHECK before you send
       return { away: fmt(away?.[k]), home: fmt(home?.[k]) }
     })
     setStatRows(grid)
-    setRawText(grid.map((r) => `${r.away}\t${r.home}`).join('\n'))
+    setRawText(serializeTeamStatRows(grid))
   }, [isOpen, pasteMode, sheetType, game, awayTeamTid, homeTeamTid])
 
   // ── Team-stats paste grid (pilot) ─────────────────────────────────────
-  // Raw TSV text <-> the editable grid, kept in sync both ways. tsvToStatRows
-  // parses pasted text (prose/fences stripped) onto the fixed 30-row order;
-  // statRowsToTsv renders the grid back to "<away>\t<home>" lines for the
-  // optional textarea.
-  const tsvToStatRows = (text) => {
-    const parsed = splitTsv(text).filter(isTeamStatsDataRow)
-    // If the AI echoed the stat-label column (rows like "First Downs\t18\t21"),
-    // key each row to its stat BY LABEL instead of by position — otherwise a
-    // label echo, a dropped line, or a reordered line silently shifts every
-    // stat onto the wrong row (the same class as the schedule paste bug).
-    const labelToIndex = new Map()
-    TEAM_STATS_ROWS.forEach((label, i) => labelToIndex.set(teamStatKey(label), i))
-    const labeledCount = parsed.filter(
-      (c) => c.length >= 3 && labelToIndex.has(teamStatKey(String(c[0] || '')))
-    ).length
-    if (labeledCount > 0 && labeledCount >= Math.min(5, parsed.length)) {
-      const out = TEAM_STATS_ROWS.map(() => ({ away: '', home: '' }))
-      for (const c of parsed) {
-        const idx = labelToIndex.get(teamStatKey(String(c[0] || '')))
-        if (idx == null) continue
-        out[idx] = { away: String(c[1] ?? '').trim(), home: String(c[2] ?? '').trim() }
-      }
-      return out
-    }
-    return TEAM_STATS_ROWS.map((_, i) => ({
-      away: (parsed[i]?.[0] ?? '').toString().trim(),
-      home: (parsed[i]?.[1] ?? '').toString().trim(),
-    }))
-  }
-  const statRowsToTsv = (grid) => grid.map((r) => `${r.away}\t${r.home}`).join('\n')
-
-  // Pasted/typed raw text -> fill the grid (textarea keeps the verbatim text).
+  // Raw text <-> the editable grid, kept in sync both ways.
   const applyRawText = (text) => {
     setRawText(text)
-    setStatRows(tsvToStatRows(text))
+    setStatRows(parseTeamStatRows(text))
   }
-
 
   // Edit one cell -> update the grid AND regenerate the raw text so the table
   // and the (optional) textarea never diverge.
   const editStatCell = (index, side, value) => {
     const next = statRows.map((r, i) => (i === index ? { ...r, [side]: value } : r))
     setStatRows(next)
-    setRawText(statRowsToTsv(next))
+    setRawText(serializeTeamStatRows(next))
   }
 
   // Tab moves DOWN the current column; at the bottom of the away column it
@@ -1599,12 +1526,16 @@ FINAL CHECK before you send
         toast.error('Clipboard is empty. Copy the AI reply first.')
         return
       }
-      applyRawText(text)
-      // If nothing parsed as two columns, tabs were likely lost in copy.
-      if (splitTsv(text).filter((r) => r.length >= 2).length === 0) {
+      const pasted = parseTeamStatRows(text)
+      if (pasted.every((r) => !r.away && !r.home)) {
+        setRawText(text)
         setShowRaw(true)
-        toast.error('Could not read away/home columns — tabs may be lost. Check the text box.')
+        toast.error('No stats could be read from that paste, so the table was not changed. Check the text box.')
+        return
       }
+      const next = mergeTeamStatRows(statRows, pasted)
+      setStatRows(next)
+      setRawText(serializeTeamStatRows(next))
     } catch {
       setShowRaw(true)
       toast.error('Could not read the clipboard. Tap the arrow and paste into the text box.')
@@ -2003,7 +1934,7 @@ FINAL CHECK before you send
               <textarea
                 value={rawText}
                 onChange={(e) => applyRawText(e.target.value)}
-                placeholder={`Paste the AI's reply here. One line per stat: away value, a tab, then home value.`}
+                placeholder={`Paste the AI's reply here. One line per stat: stat name, away value, home value, with a tab between each.`}
                 autoCorrect="off"
                 autoCapitalize="off"
                 spellCheck={false}
