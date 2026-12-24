@@ -222,13 +222,13 @@ const {
     clear: () => kept.clear(),
   }
   globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} }
-  const events = new globalThis.EventTarget()
-  globalThis.window = {
-    location: { pathname: '/' },
-    addEventListener: events.addEventListener.bind(events),
-    removeEventListener: events.removeEventListener.bind(events),
-    dispatchEvent: events.dispatchEvent.bind(events),
+  const withEvents = (extra) => {
+    const events = new globalThis.EventTarget()
+    const bound = ['addEventListener', 'removeEventListener', 'dispatchEvent'].map(k => [k, events[k].bind(events)])
+    return { ...Object.fromEntries(bound), ...extra }
   }
+  globalThis.window = withEvents({ location: { pathname: '/' } })
+  globalThis.document = withEvents({ hidden: false, querySelector: () => null })
 
   return { fsMock, lfMock, cloud, device, auth, toasts, makeToast, clone, settle: tick, plain }
 })
@@ -254,6 +254,8 @@ export async function resetStores() {
   Object.assign(auth, { user: null, isPremium: false, subscription: null })
   toasts.length = 0
   localStorage.clear()
+  Object.assign(document, { hidden: false, querySelector: () => null })
+  window.location.pathname = '/'
 }
 
 export function signIn({ premium = false, user = USER, subscription = null } = {}) {
@@ -287,6 +289,13 @@ export const putOnDevice = (...dynasties) => {
 }
 export const onDevice = () => device.stored[DEVICE_KEY] || []
 export const inCloud = (path) => cloud.docs.get(`dynasties/${path}`)
+
+/** Store these the way another tab would, and tell this one about it. */
+export function saveInAnotherTab(...dynasties) {
+  putOnDevice(...dynasties)
+  localStorage.setItem('cfb-dynasties-changed', `other tab ${Math.random()}`)
+  window.dispatchEvent(Object.assign(new globalThis.Event('storage'), { key: 'cfb-dynasties-changed' }))
+}
 
 /** Mount a component with working hooks. `app.v` is its context value. */
 export function mount(Component = DynastyProvider, props = {}) {

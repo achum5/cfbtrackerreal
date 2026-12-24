@@ -153,6 +153,8 @@ import { shapeTargetForDatabase } from '../utils/recruitAttributes'
 import { settleOrProceed } from '../utils/firestoreWriteGuard'
 import { describeInvalidFirestoreValues, findInvalidFirestoreValues } from '../utils/firestorePayloadAudit'
 import { withTimeout } from '../utils/withTimeout'
+import { mergeEdit } from '../utils/mergeEdit'
+import { noteEditsSaved, useOtherTabSaves } from '../hooks/useOtherTabSaves'
 import { isStoredInCloud, lastChangedAt, mergeDynastyLists, separateFromCloud } from '../utils/dynastyStorage'
 import { normalizeEditionKey, DEFAULT_EDITION, isPcAutoDynasty, getEditionKey } from '../editions'
 import { getSyncStamp, setSyncStamp } from '../utils/subcollectionSyncStamp'
@@ -10272,6 +10274,24 @@ export function DynastyProvider({ children }) {
     })
   }, [dynasties, loading])
 
+  // Another tab saved: show its dynasties here too. One that didn't change keeps
+  // the object that is on screen.
+  useOtherTabSaves(async () => {
+    try {
+      const onDevice = (await indexedDBStorage.readOtherTabSaves()).map(d => {
+        const shown = dynastiesStateRef.current.find(s => s.id === d.id && s.storageType === 'local')
+        if (shown && lastChangedAt(shown) === lastChangedAt(d)) return shown
+        const [ready] = applyMigrations([d])
+        storedLocalRef.current.add(ready)
+        return ready
+      })
+      setDynasties(prev => mergeDynastyLists(onDevice, prev.filter(d => d.storageType === 'cloud'), { isPremium }))
+      setCurrentDynasty(prev => (prev?.storageType === 'local' ? onDevice.find(d => d.id === prev.id) || null : prev))
+    } catch (err) {
+      console.error("[DynastyContext] could not read another tab's save:", err)
+    }
+  })
+
   // Copy the user's cloud dynasties to this device, for when premium ends.
   // Returns whether they are all here now. The cloud ones stay as a soft
   // backup: if part of this fails (network, permissions, bug) the source is
@@ -11858,6 +11878,10 @@ export function DynastyProvider({ children }) {
     }
   }
 
+  // The times this tab saved a device dynasty, and the last time another one did.
+  const ownSavesRef = useRef(new Set())
+  const otherTabSaveRef = useRef({})
+
   const updateDynasty = async (dynastyId, updates, options = {}) => {
     const { skipLastModified = false, forceOverwrite = false, skipGamesSubcollection = false, skipPlayersSubcollection = false, changedPlayerPids = null, changedGameIds = null, replaceTeams = false, replaceSeasonal = [] } = options
 
@@ -11960,10 +11984,10 @@ export function DynastyProvider({ children }) {
       // this, a shallow spread stored a literal "teams.42" field and left
       // teams[42] untouched, so editing a team on a local (free-tier) dynasty
       // looked like it "didn't save" and reverted to the original.
-      const applyLocalUpdates = (d) => {
+      const applyLocalUpdates = (d, edit) => {
         const plain = {}
         const dotted = []
-        for (const [key, value] of Object.entries(updatesWithTimestamp)) {
+        for (const [key, value] of Object.entries(edit)) {
           if (key.includes('.')) dotted.push([key, value])
           else plain[key] = value
         }
@@ -11985,16 +12009,26 @@ export function DynastyProvider({ children }) {
       // finished since. withTimeout guards against a wedged IndexedDB connection
       // (e.g. a second tab holding the DB open), which would otherwise leave
       // every "Saving…" spinner stuck until refresh.
+      ownSavesRef.current.add(updatesWithTimestamp.lastModified)
       const stored = await withTimeout(indexedDBStorage.changeDynasties(list => {
         // Fail loudly, so the caller shows a save error instead of losing the edit.
         if (!list.some(d => String(d.id) === String(dynastyId))) {
           throw new Error('This dynasty was not found on this device, so your change was not saved. Reload the page and try again.')
         }
-        return list.map(d => String(d.id) === String(dynastyId) ? applyLocalUpdates(d) : d)
+        return list.map(d => {
+          if (String(d.id) !== String(dynastyId)) return d
+          // Callers hand over whole lists built from the dynasty in this tab.
+          // If another tab saved after that, keep what it changed.
+          const storedAt = lastChangedAt(d)
+          if (!ownSavesRef.current.has(storedAt)) otherTabSaveRef.current[dynastyId] = storedAt
+          const isBehind = dynasty && lastChangedAt(dynasty) < (otherTabSaveRef.current[dynastyId] || 0)
+          return applyLocalUpdates(d, isBehind ? mergeEdit(d, dynasty, updatesWithTimestamp) : updatesWithTimestamp)
+        })
       }), 20000, 'Saving to local storage')
 
       const saved = stored.find(d => String(d.id) === String(dynastyId))
       storedLocalRef.current.add(saved)
+      noteEditsSaved()
       setDynasties(prev => prev.some(d => String(d.id) === String(dynastyId))
         ? prev.map(d => String(d.id) === String(dynastyId) ? saved : d)
         : [...prev, saved])

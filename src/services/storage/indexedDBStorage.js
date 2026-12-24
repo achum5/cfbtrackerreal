@@ -64,6 +64,29 @@ function inTurn(job) {
   return run;
 }
 
+// Every save leaves a new mark here. localStorage tells the other tabs about it
+// at once, and a tab that was asleep can compare it with the last mark it knew.
+export const CHANGE_MARK_KEY = 'cfb-dynasties-changed';
+let changedInAnotherTab = false;
+
+let knownMark = null;
+const readMark = () => {
+  try { return localStorage.getItem(CHANGE_MARK_KEY); } catch { return knownMark; }
+};
+knownMark = readMark();
+
+function checkMark() {
+  const mark = readMark();
+  if (mark !== knownMark) changedInAnotherTab = true;
+  knownMark = mark;
+}
+
+function leaveMark() {
+  checkMark();
+  knownMark = `${Date.now()}-${Math.random()}`;
+  try { localStorage.setItem(CHANGE_MARK_KEY, knownMark); } catch { /* saves are merged without it */ }
+}
+
 // Throws when the store can't be read: "couldn't read" must not look like "empty".
 async function readList() {
   const dynasties = await dynastyStore.getItem(DYNASTIES_KEY);
@@ -90,6 +113,7 @@ async function writeList(dynasties, { allowEmpty = false } = {}) {
   await maybeSnapshotBackup(list);
 
   await dynastyStore.setItem(DYNASTIES_KEY, list);
+  leaveMark();
 }
 
 /**
@@ -105,6 +129,22 @@ export const indexedDBStorage = {
    */
   async readDynasties() {
     return inTurn(readList);
+  },
+
+  /** Whether another tab saved since this one last called readOtherTabSaves(). */
+  changedInAnotherTab() {
+    checkMark();
+    return changedInAnotherTab;
+  },
+
+  async readOtherTabSaves() {
+    changedInAnotherTab = false;
+    try {
+      return await this.readDynasties();
+    } catch (error) {
+      changedInAnotherTab = true;
+      throw error;
+    }
   },
 
   /**
