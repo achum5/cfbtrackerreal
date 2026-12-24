@@ -75,6 +75,7 @@ import { attributeNamesFor } from '../utils/recruitAttributes'
 import { getCFPGameId, CFP_BRACKET_SLOTS } from './cfpConstants'
 import { mergeSimulatedDraftPicks } from './draftEngine'
 import { nextFreePid } from '../api/pids'
+import { hasPcDynastySynced } from '../editions'
 
 function normalizedNameTeamKey(name, tid) {
   const n = (name || '').toLowerCase().trim()
@@ -1164,6 +1165,17 @@ function gameDateTimeFields(g) {
   }
 }
 
+// The weeks of a season with at least one game on file between other teams.
+function weeksWithOtherTeamsGames(games, userTid, year) {
+  const weeks = new Set()
+  for (const g of games || []) {
+    if (Number(g?.year) !== year || Number(g.team1Tid) === userTid || Number(g.team2Tid) === userTid) continue
+    if (g.gameType === 'conference_championship') weeks.add(APP_CCG_WEEK)
+    else if (g.gameType === 'regular') weeks.add(Number(g.week))
+  }
+  return weeks
+}
+
 // Stable, deterministic id for a CPU-vs-CPU game — same matchup always
 // resolves to the same id across syncs (order-independent on the two tids),
 // so re-syncing never creates a duplicate record for a game already tracked.
@@ -1228,6 +1240,9 @@ export function computeGamesLockBoundary(phase, week) {
 // redesign (2026-08-28) for why: a locked week's data is the one thing
 // that can never be silently lost, and an automated process that can still
 // see it is a process that can still, someday, get it wrong.
+//
+// The one exception is a locked week with no games on file at all: there is no
+// history to protect, only a week an earlier sync never recorded.
 export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existingGames, userTid, year, gamesLockBoundary) {
   const lockedThroughWeek = Number.isFinite(gamesLockBoundary) ? gamesLockBoundary : -1
   // The save's own Conference Championship week (SeasonInfo's
@@ -1249,6 +1264,7 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
     existingByMatchup.set(`${week}:${cpuGameId(year, week, g.team1Tid, g.team2Tid)}`, g)
   }
 
+  const weeksOnFile = weeksWithOtherTeamsGames(existingGames, userTid, year)
   const toWrite = []
   let boxScoresAdded = 0
 
@@ -1281,7 +1297,7 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
     const week = isCCG ? APP_CCG_WEEK : g.week
     // Locked week — already confirmed and closed out by a prior advance.
     // Not read, not compared, not touched, no matter what this save says.
-    if (week <= lockedThroughWeek) continue
+    if (week <= lockedThroughWeek && weeksOnFile.has(week)) continue
     const matchKey = `${week}:${cpuGameId(year, week, homeAppTid, awayAppTid)}`
     const existing = existingByMatchup.get(matchKey)
     const played = g.status !== 'Unplayed'
@@ -2388,12 +2404,18 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
     mergedTeams = applyPoll(mergedTeams, currentTeams, 'cfpRankByWeek', year, pollWeek, mapPreseasonTop25(parsed.cfpRankings, rawTeamIdMap, dynastyTeams))
   }
 
+  // After a season ends its games can stay in the save under the next season's
+  // year; none of them belong to that one.
+  const lastSeasonsSchedule = postseasonYear !== year && (phase === 'offseason'
+    || (phase === 'preseason' && (parsed.games || []).some((g) => g.weekType === 'RegularSeason' && g.status !== 'Unplayed')))
+  const thisSeason = lastSeasonsSchedule ? { ...parsed, games: [] } : parsed
+
   // Schedule/scores for the user's own team — raw material for the caller's
   // computeScheduleDiff/applyScheduleDiff + isGamePlayed pass.
   const userCcgWeek = parsed.season?.conferenceChampionshipWeek ?? null
-  const scheduleForUserTeam = mapScheduleForTeam(parsed.games, rawTeamIdMap, userTid, dynastyTeams, userCcgWeek)
+  const scheduleForUserTeam = mapScheduleForTeam(thisSeason.games, rawTeamIdMap, userTid, dynastyTeams, userCcgWeek)
     .filter((entry) => !entry.isConferenceChampionship)
-  const gameScoresForUserTeam = (parsed.games || [])
+  const gameScoresForUserTeam = (thisSeason.games || [])
     .filter((g) => g.weekType === 'RegularSeason' && g.status !== 'Unplayed')
     .map((g) => {
       // TeamIndex 255 is the FCS-filler sentinel (see FCS_FILLER_NAME_TO_TID's
@@ -2424,15 +2446,18 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // separate from the whole-league pass below since it shares the existing,
   // already-verified computeScheduleDiff/applyScheduleDiff pipeline in
   // DynastyContext.jsx rather than the standalone upsert path CPU games use.
-  const boxScoresByWeek = buildBoxScoresForUserGames(parsed, rawTeamIdMap, dynastyTeams, userTid)
+  const boxScoresByWeek = buildBoxScoresForUserGames(thisSeason, rawTeamIdMap, dynastyTeams, userTid)
 
   // Every OTHER team's games (whole-league, per the user's ask) — minimal-
   // diff by construction, so a routine weekly sync only touches that week's
   // ~60-70 new results, not the full 891-game season every time. Locked to
   // weeks after gamesLockBoundary — see computeGamesLockBoundary and
   // buildWholeLeagueGames' own header comment.
-  const gamesLockBoundary = computeGamesLockBoundary(dynasty.currentPhase, dynasty.currentWeek)
-  const cpuGames = buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, dynasty.games || [], userTid, year, gamesLockBoundary)
+  // The dynasty's own phase and week only mean something for the season it was
+  // in, and only once a sync has actually recorded the weeks before them.
+  const weeksRecorded = (options.trackerYear ?? year) === year && hasPcDynastySynced(dynasty)
+  const gamesLockBoundary = weeksRecorded ? computeGamesLockBoundary(dynasty.currentPhase, dynasty.currentWeek) : -1
+  const cpuGames = buildWholeLeagueGames(thisSeason, rawTeamIdMap, dynastyTeams, dynasty.games || [], userTid, year, gamesLockBoundary)
 
   // Whole-league weekly Players of the Week (national + per-conference) —
   // pure identity (name/position/team/photo) only. The actual stat line
@@ -3128,6 +3153,17 @@ export function lastRegularSeasonWeekWithBoxScore(dynasty, { userTid, year }) {
     if (Number.isFinite(w) && (latest == null || w > latest)) latest = w
   }
   return latest
+}
+
+/**
+ * Whether an earlier week of this season has no games on file between other
+ * teams. Their box scores then still have to be fetched, however far the user's
+ * own have got.
+ */
+export function hasUnrecordedWeek(dynasty, { userTid, year, throughWeek }) {
+  const onFile = weeksWithOtherTeamsGames(dynasty?.games, Number(userTid), Number(year))
+  for (let week = 1; week <= throughWeek; week++) if (!onFile.has(week)) return true
+  return false
 }
 
 const EMPTY_CATEGORIES = () => ({

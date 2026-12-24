@@ -5,7 +5,7 @@ import { uploadAndParseCfb27Save } from '../utils/cfb27SaveUpload'
 import Modal from './ui/Modal'
 import Button from './ui/Button'
 import { hasPcDynastySynced } from '../editions'
-import { lastRegularSeasonWeekWithBoxScore } from '../data/cfb27SaveSync'
+import { hasUnrecordedWeek, lastRegularSeasonWeekWithBoxScore } from '../data/cfb27SaveSync'
 
 /**
  * "Advance Week" for a PC (CFB27) dynasty — re-uploads a newer save against
@@ -106,9 +106,9 @@ export default function CFB27SyncModal({ isOpen, onClose }) {
       // box scores stored this is null, and the server fetches every played
       // week, which is also what heals a dynasty already caught by this.
       const isRegularSeasonPhase = currentDynasty.currentPhase === 'regular_season'
-      const throughWeek = isRegularSeasonPhase
-        ? lastRegularSeasonWeekWithBoxScore(currentDynasty, { userTid: currentDynasty.currentTid, year: currentDynasty.currentYear })
-        : null
+      const season = { userTid: currentDynasty.currentTid, year: currentDynasty.currentYear }
+      const lastWeek = isRegularSeasonPhase ? lastRegularSeasonWeekWithBoxScore(currentDynasty, season) : null
+      const throughWeek = hasUnrecordedWeek(currentDynasty, { ...season, throughWeek: lastWeek }) ? null : lastWeek
       const parsed = await uploadAndParseCfb27Save(file, {
         onProgress: (stage) => setStatus(stage),
         alreadySyncedYear: throughWeek != null ? currentDynasty.currentYear : undefined,

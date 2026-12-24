@@ -55,6 +55,48 @@ describe('conference championships', () => {
   })
 })
 
+describe('weeks of a season', () => {
+  // Weeks 1-8: the user against a new opponent, and one game between others.
+  const slate = (playedThrough) => Array.from({ length: 8 }, (_, i) => i + 1).flatMap((w) => {
+    const row = w <= playedThrough ? played : game
+    return [row(w, 0, w, 20 + w, 10), row(w, 9, 9 + w, 30, 3)]
+  })
+  const weeksPlayed = (d) => ({
+    mine: mine(d).filter(g => g.isPlayed).map(g => g.week).sort(),
+    others: d.games.filter(g => g.isPlayed && ![g.team1Tid, g.team2Tid].includes(USER)).map(g => g.week).sort(),
+  })
+  const SYNCED = { cfb27SyncCompletedOnce: true }
+
+  it.each([['bowls', 'postseason', 4, 2026], ['offseason', 'offseason', 8, 2027]])(
+    'records every week when the last sync was in the %s', async (_, currentPhase, currentWeek, currentYear) => {
+      const { sync } = open({ ...SYNCED, currentPhase, currentWeek, currentYear })
+      const d = await sync(saveAt([2027, 'regular', 6], { games: slate(5) }))
+      expect(weeksPlayed(d)).toEqual({ mine: [1, 2, 3, 4, 5], others: [1, 2, 3, 4, 5] })
+      expect(d.teams[USER].byYear[2027].schedule.some(e => e.isBye)).toBe(false)
+    })
+
+  it('has the new schedule after a preseason sync', async () => {
+    const { sync } = open({ ...SYNCED, currentPhase: 'offseason', currentWeek: 8, currentYear: 2027 })
+    const d = await sync(saveAt([2027, 'preseason'], { games: slate(0) }))
+    expect(d.teams[USER].byYear[2027].schedule.map(e => e.isBye)).toEqual(Array(8).fill(false))
+  })
+
+  it("brings in other teams' earlier games on the first sync of a dynasty started mid-season", async () => {
+    const { sync } = open({ currentPhase: 'regular_season', currentWeek: 8 })
+    const d = await sync(saveAt([2026, 'regular', 8], { games: slate(7) }))
+    expect(weeksPlayed(d).others).toEqual([1, 2, 3, 4, 5, 6, 7])
+  })
+
+  it('fills in weeks an earlier sync never recorded, and leaves recorded ones alone', async () => {
+    const onFile = (id, week, a, b, over) => ({ id, year: 2026, week, gameType: 'regular', team1Tid: a, team2Tid: b, team1Score: 1, team2Score: 0, isPlayed: true, ...over })
+    const games = [onFile('mine-5', 5, USER, TID[5], { userTid: USER }), onFile('theirs-5', 5, TID[9], TID[14])]
+    const { sync } = open({ ...SYNCED, currentPhase: 'regular_season', currentWeek: 6, games })
+    const d = await sync(saveAt([2026, 'regular', 7], { games: slate(6) }))
+    expect(weeksPlayed(d)).toEqual({ mine: [1, 2, 3, 4, 5, 6], others: [1, 2, 3, 4, 5, 6] })
+    expect(d.games.find(g => g.id === 'theirs-5').team1Score).toBe(1)
+  })
+})
+
 describe('the playoff bracket', () => {
   const FIELD_2026 = [null, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
   const FIELD_2027 = [null, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
@@ -159,5 +201,15 @@ describe.each(OFFSEASON_YEAR)('the season just played, with the offseason save o
     d = await sync(saveAt([2027, 'regular', 3], { teamRankings: poll(3) }))
     const first = Object.entries(d.teams).filter(([, t]) => t.byYear?.[2027]?.rankByWeek?.[3] === 1)
     expect(first.map(([tid]) => Number(tid))).toEqual([TID[3]])
+  })
+
+  it("never puts the season's games under another year", async () => {
+    const games = [played(13, 0, 1, 20, 10), played(13, 9, 10, 30, 3)]
+    const { sync } = open({ cfb27SyncCompletedOnce: true, currentPhase: 'postseason', currentWeek: 4 })
+    let d = await sync(saveAt([year, 'offseason', 1], { games }))
+    d = await sync(saveAt([2027, 'preseason'], { games }))
+    d = await sync(saveAt([2027, 'preseason'], { games }))
+    expect(d.games.filter(g => g.year !== 2026)).toEqual([])
+    expect(d.teams[USER].byYear[2027]?.schedule).toBeUndefined()
   })
 })

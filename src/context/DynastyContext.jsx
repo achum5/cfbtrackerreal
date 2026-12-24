@@ -5067,8 +5067,12 @@ export function computeScheduleDiff(dynasty, newSchedule, userTid, year, options
 
     // Locked week — already confirmed and closed out by a prior advance.
     // Reuse whatever's already on file untouched; never add/update/remove it.
-    if (week <= lockedThroughWeek) {
-      const existingLocked = existingByWeek.get(week)
+    // Except when it's a game nobody has on file at all: an earlier sync
+    // missed that week, so there is nothing to protect and it's added below.
+    const existingLocked = week <= lockedThroughWeek ? existingByWeek.get(week) : null
+    const neverRecorded = !existingLocked && entry.opponentTid != null
+      && ![...existingByWeek.values()].some(g => Number(opponentTidOf(g)) === Number(entry.opponentTid))
+    if (week <= lockedThroughWeek && !neverRecorded) {
       updatedSchedule.push(existingLocked
         ? { ...entry, week, gameId: existingLocked.id, opponentTid: opponentTidOf(existingLocked), isBye: false }
         : { ...entry, week, isBye: true, gameId: null, opponentTid: null })
@@ -11393,12 +11397,13 @@ export function DynastyProvider({ children }) {
     // deploys/syncs of that other fix.
     const teamsForConf = plan.mergedTeams || dynasty.teams
     const customConferencesForSync = getCustomConferencesForYear({ ...dynastyForPlan, teams: teamsForConf }, syncYear)
+    const addedNow = new Set([...plan.cpuGamesToWrite, ...(scheduleDiff.toAdd || []).map((a) => a.gameRecord)].map((g) => g.id))
     mergedGames = mergedGames.map((g) => {
       if (Number(g.year) !== syncYear || (g.gameType || 'regular') !== 'regular') return g
       // Locked week — leave its classification exactly as it was written,
       // even if a mid-season conference realignment would now compute it
       // differently. See the games lock boundary above.
-      if (Number(g.week) <= plan.gamesLockBoundary) return g
+      if (Number(g.week) <= plan.gamesLockBoundary && !addedNow.has(g.id)) return g
       if (g.team1Tid == null || g.team2Tid == null) return g
       const abbr1 = getAbbrFromTid(teamsForConf, g.team1Tid)
       const abbr2 = getAbbrFromTid(teamsForConf, g.team2Tid)
