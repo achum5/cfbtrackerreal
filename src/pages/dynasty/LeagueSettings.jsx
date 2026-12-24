@@ -233,6 +233,9 @@ export default function LeagueSettings() {
     setBusyUid(uid)
     try {
       await removeMemberAtomic(currentDynasty.id, uid)
+      // The link they joined with would let them straight back in.
+      const used = invites.filter((inv) => inv.redeemedBy === uid)
+      await Promise.all(used.map((inv) => deleteInviteDoc(currentDynasty.id, inv.token)))
       toast.info('Member removed.')
     } catch (err) {
       console.error('[Members] remove failed:', err)
@@ -667,7 +670,8 @@ export default function LeagueSettings() {
     setBusyUid(uid)
     try {
       const updates = buildCommishTransfer(currentDynasty, uid)
-      await updateDynasty(currentDynasty.id, updates)
+      // The transfer rule accepts the membership fields only.
+      await updateDynasty(currentDynasty.id, updates, { skipLastModified: true })
       toast.success(`${label} is now the commish.`)
     } catch (err) {
       console.error('[Members] transfer commish failed:', err)

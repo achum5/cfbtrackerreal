@@ -15,6 +15,7 @@ import {
   adminRevokePremium,
   adminRecoverOrphan,
   deleteAccount,
+  isFreeGrant,
 } from '../services/subscriptionService'
 
 // Hard-coded admin allowlist for the dev tools panel. The server enforces
@@ -218,10 +219,13 @@ export default function Account() {
     }
   }
 
-  const billingEnd =
-    subscription?.currentPeriodEnd?.toDate?.()?.toLocaleDateString() ||
-    (subscription?.currentPeriodEnd && new Date(subscription.currentPeriodEnd).toLocaleDateString()) ||
-    'N/A'
+  const freeGrant = isPremium && isFreeGrant(subscription)
+  // currentPeriodEnd is when access stops, a few days after the renewal date.
+  const periodEnd = subscription?.subscriptionStatus === 'past_due'
+    ? subscription.currentPeriodEnd
+    : subscription?.cancelAt || subscription?.billingPeriodEnd || subscription?.currentPeriodEnd
+  const billingEnd = periodEnd ? (periodEnd.toDate?.() ?? new Date(periodEnd)).toLocaleDateString() : 'N/A'
+  const paymentFailed = subscription?.subscriptionStatus === 'past_due'
 
   if (!user) {
     return (
@@ -298,14 +302,14 @@ export default function Account() {
             unified into one card. */}
         <Card>
           <h2 className="label-sm text-txt-primary mb-3 text-center">Cloud Saves</h2>
-          {isPremium && !subscription?._devGranted ? (
+          {isPremium && !freeGrant ? (
             /* Paying subscriber */
             <p className="text-sm text-txt-secondary text-center">
               Thanks for supporting the app! Your <span className="text-txt-primary font-medium">cloud saves</span> keep
               your dynasties synced live across all your devices, with automatic backups. Everything else on the site is
               free, forever.
             </p>
-          ) : subscription?._devGranted ? (
+          ) : freeGrant ? (
             /* Comped / free-access account */
             <p className="text-sm text-txt-secondary text-center">
               Everything on the site is free, forever. Your <span className="text-txt-primary font-medium">cloud saves</span> —
@@ -335,7 +339,12 @@ export default function Account() {
                     When it ends, your cloud dynasties are auto-copied to local storage.
                   </div>
                 </div>
-              ) : subscription?._devGranted ? (
+              ) : paymentFailed ? (
+                <div style={{ color: 'var(--accent-warning)' }}>
+                  <div className="font-medium mb-1">Your last payment didn&apos;t go through</div>
+                  <div>Update your card by <span className="font-semibold tabular">{billingEnd}</span> to keep cloud saves.</div>
+                </div>
+              ) : freeGrant ? (
                 <div className="space-y-1 text-txt-secondary">
                   <div className="flex justify-between">
                     <span>Status</span>
@@ -362,7 +371,7 @@ export default function Account() {
                   </div>
                 </div>
               )}
-              {!subscription?._devGranted && (
+              {!freeGrant && (
                 <Button variant="outline" className="w-full mt-3" onClick={handleManageSubscription}>
                   Manage Subscription
                 </Button>
@@ -370,7 +379,16 @@ export default function Account() {
             </div>
           ) : (
             <div className="mt-5 pt-5" style={{ borderTop: '1px solid var(--surface-4)' }}>
-              {PAYWALL_ENABLED ? (
+              {PAYWALL_ENABLED && paymentFailed ? (
+                <>
+                  <Button variant="primary" className="w-full" onClick={handleManageSubscription}>
+                    Update payment card
+                  </Button>
+                  <p className="text-center text-txt-tertiary text-xs mt-3">
+                    Your last payment didn&apos;t go through, so cloud saves are off. Your dynasties are still there.
+                  </p>
+                </>
+              ) : PAYWALL_ENABLED ? (
                 <>
                   <Button
                     variant="primary"

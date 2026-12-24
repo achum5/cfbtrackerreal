@@ -10360,7 +10360,7 @@ export function DynastyProvider({ children }) {
   useEffect(() => {
     if (!user || !subscription) return
     // Only beta/dev grants that have lapsed but were never downgraded.
-    if (!subscription._devGranted || subscription.tier !== 'premium') return
+    if (!subscription._devGranted || subscription.subscriptionId || subscription.tier !== 'premium') return
     const cpe = subscription.currentPeriodEnd
     if (!cpe) return // no expiry recorded → legacy active grant, don't touch
     const endMs = cpe.toMillis ? cpe.toMillis() : (cpe.seconds ? cpe.seconds * 1000 : new Date(cpe).getTime())

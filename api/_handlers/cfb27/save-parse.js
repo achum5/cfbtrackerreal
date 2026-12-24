@@ -36,6 +36,11 @@ function r2Configured() {
   );
 }
 
+export const isOwnSaveKey = (key, uid) => {
+  const prefix = `cfb27-saves/${uid}/`;
+  return key.startsWith(prefix) && /^[A-Za-z0-9-]+\.bin$/.test(key.slice(prefix.length));
+};
+
 export default async function handler(req, res) {
   setCors(req, res);
   if (req.method === 'OPTIONS') return res.status(204).end();
@@ -54,8 +59,9 @@ export default async function handler(req, res) {
   const { key, alreadySyncedYear, alreadySyncedThroughWeek } = req.body || {};
   // The key must be one this same user's upload endpoint minted for them —
   // prevents parsing (and deleting) another user's uploaded save via a
-  // guessed/leaked key.
-  if (typeof key !== 'string' || !key.startsWith(`cfb27-saves/${uid}/`)) {
+  // guessed/leaked key. The whole shape is checked, not just the start: a key
+  // with `../` in it resolves to someone else's file, which is then deleted.
+  if (typeof key !== 'string' || !isOwnSaveKey(key, uid)) {
     return res.status(400).json({ error: 'Invalid or missing key' });
   }
 

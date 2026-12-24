@@ -152,7 +152,7 @@ service cloud.firestore {
                     && request.resource.data.userId in resource.data.get('editors', [])
                     && isPremiumUid(request.resource.data.userId)
                     && request.resource.data.diff(resource.data).affectedKeys()
-                         .hasOnly(['userId', 'editors', 'coCommishes', 'memberTeams', 'updatedAt']);
+                         .hasOnly(['userId', 'editors', 'coCommishes', 'memberTeams', 'updatedAt', 'lastModified']);
 
       // Co-commish write — premium NOT required (owner foots the storage
       // bill). Co-commishes shepherd the league: they may edit gameplay
@@ -584,7 +584,10 @@ service cloud.firestore {
                       && (
                         !('expiresAt' in resource.data)
                         || resource.data.expiresAt == null
-                        || resource.data.expiresAt > request.time
+                        // Older invites hold milliseconds, newer ones a timestamp.
+                        || (resource.data.expiresAt is number
+                            ? resource.data.expiresAt > request.time.toMillis()
+                            : resource.data.expiresAt > request.time)
                       )
                       && request.resource.data.redeemedBy == request.auth.uid
                       && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['redeemedBy', 'redeemedAt']);

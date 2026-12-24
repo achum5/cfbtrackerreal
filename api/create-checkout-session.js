@@ -1,8 +1,10 @@
 import Stripe from 'stripe';
 import { verifyAuth } from './_verifyAuth.js';
 import { db } from './_firebaseAdmin.js';
+import { hasFreeGrant, listSubscriptions, pickLiveSubscription, premiumFields } from './_lib/subscriptionState.js';
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+const APP_URL = process.env.NEXT_PUBLIC_APP_URL || 'https://www.dynastytracker.app';
 
 /**
  * Resolve (or create) the ONE Stripe customer that belongs to this uid and
@@ -33,21 +35,6 @@ async function getOrCreateCustomerId(userId, userEmail) {
   return customer.id;
 }
 
-// Statuses that mean "this customer is already paying (or in dunning)" —
-// creating ANOTHER checkout for them would double-charge. This is exactly
-// what happened during beta: a user whose webhook-driven premium never
-// applied kept re-running checkout and was charged three times for three
-// parallel subscriptions.
-const ALREADY_SUBSCRIBED_STATUSES = new Set(['active', 'trialing', 'past_due']);
-
-// current_period_end moved onto subscription items in recent Stripe API
-// versions (basil/clover + stripe SDK v20). Read top-level, fall back to
-// the first item. Mirrors subPeriodEndUnix in webhook.js.
-const subPeriodEnd = (sub) => {
-  const unix = sub?.current_period_end ?? sub?.items?.data?.[0]?.current_period_end ?? null;
-  return unix ? new Date(unix * 1000) : null;
-};
-
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -69,16 +56,10 @@ export default async function handler(req, res) {
     // dev-grant shield, leaving billing state drifted. The UI hides the
     // upgrade button for them, but guard the API too.
     const userSnap = await db.collection('users').doc(userId).get();
-    const userData = userSnap.exists ? userSnap.data() : null;
-    if (userData?._devGranted) {
-      const endRaw = userData.currentPeriodEnd;
-      const endMs = endRaw?.toMillis ? endRaw.toMillis()
-        : (endRaw?.seconds ? endRaw.seconds * 1000
-          : (endRaw ? new Date(endRaw).getTime() : null));
-      if (endMs == null || endMs > Date.now()) {
-        console.log(`[checkout] user ${userId} has an active free grant — no checkout created`);
-        return res.status(200).json({ alreadySubscribed: true, comped: true });
-      }
+    const userData = (userSnap.exists && userSnap.data()) || {};
+    if (hasFreeGrant(userData)) {
+      console.log(`[checkout] user ${userId} has an active free grant — no checkout created`);
+      return res.status(200).json({ alreadySubscribed: true, comped: true });
     }
 
     const customerId = await getOrCreateCustomerId(userId, userEmail);
@@ -89,30 +70,35 @@ export default async function handler(req, res) {
     // writes) and tell the client — so an account whose payment went
     // through but whose premium never applied gets FIXED here rather than
     // charged again.
-    const existingSubs = await stripe.subscriptions.list({
-      customer: customerId,
-      status: 'all',
-      limit: 20,
-    });
-    const liveSub = existingSubs.data
-      .filter((s) => ALREADY_SUBSCRIBED_STATUSES.has(s.status))
-      .sort((a, b) => b.created - a.created)[0] || null;
+    //
+    // This is what went wrong during beta: a user whose premium never applied
+    // kept re-running checkout and was charged for three subscriptions.
+    const subs = await listSubscriptions(stripe, customerId);
+    const liveSub = pickLiveSubscription(subs, userData);
+
+    if (liveSub?.status === 'past_due') {
+      // Their card was declined. Paying the open invoice is what brings premium
+      // back, not a second subscription.
+      const portal = await stripe.billingPortal.sessions.create({
+        customer: customerId,
+        return_url: `${APP_URL}/`,
+      });
+      return res.status(200).json({ url: portal.url });
+    }
 
     if (liveSub) {
       await db.collection('users').doc(userId).set({
-        tier: 'premium',
-        stripeCustomerId: customerId,
-        subscriptionId: liveSub.id,
-        subscriptionStatus: liveSub.status,
-        currentPeriodEnd: subPeriodEnd(liveSub),
-        cancelAtPeriodEnd: liveSub.cancel_at_period_end || false,
-        cancelAt: liveSub.cancel_at ? new Date(liveSub.cancel_at * 1000) : null,
-        pendingDowngrade: false,
+        ...premiumFields(liveSub, customerId, userData),
         updatedAt: new Date(),
       }, { merge: true });
       console.log(`[checkout] user ${userId} already subscribed (${liveSub.id}, ${liveSub.status}) — synced, no new checkout`);
       return res.status(200).json({ alreadySubscribed: true });
     }
+
+    // A refunded subscription can still be running in Stripe. End it before
+    // starting the new one, or they would be billed for both.
+    const refunded = subs.find((s) => s.id === userData.revokedSubscriptionId);
+    if (refunded && refunded.status !== 'canceled') await stripe.subscriptions.cancel(refunded.id);
 
     const session = await stripe.checkout.sessions.create({
       mode: 'subscription',
@@ -143,8 +129,8 @@ export default async function handler(req, res) {
       // from Stripe's subscription state — so activation does NOT depend on
       // webhook delivery (the beta failure mode: users paid, the webhook
       // never landed, premium never applied).
-      success_url: `${process.env.NEXT_PUBLIC_APP_URL || 'https://www.dynastytracker.app'}/?payment=success&session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${process.env.NEXT_PUBLIC_APP_URL || 'https://www.dynastytracker.app'}/?payment=canceled`,
+      success_url: `${APP_URL}/?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${APP_URL}/?payment=canceled`,
     });
 
     return res.status(200).json({ url: session.url });

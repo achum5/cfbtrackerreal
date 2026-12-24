@@ -16,7 +16,7 @@ import BouncingLogos from '../components/BouncingLogos'
 import { Button, Badge, Modal, Input, LoadingState } from '../components/ui'
 import { useToast } from '../components/ui/Toast'
 import { PAYWALL_ENABLED, PREMIUM_PRICE_PER_MO } from '../config/billing'
-import { confirmCheckout } from '../services/subscriptionService'
+import { confirmCheckout, isFreeGrant } from '../services/subscriptionService'
 import { getEditionConfig, getEditionKey } from '../editions'
 
 // Resolve the tid THIS viewer controls in a dynasty. In a shared/online
@@ -651,7 +651,7 @@ export default function Home() {
                     /* Comped / free-access accounts have no Stripe customer, so
                        the billing portal would error — hide the button for them
                        (they manage access on the Account page instead). */
-                    user && !subscription?._devGranted && (
+                    user && !isFreeGrant(subscription) && (
                       <button
                         type="button"
                         onClick={() => manageSubscription()}

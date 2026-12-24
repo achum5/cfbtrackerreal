@@ -49,6 +49,19 @@ export function subscribeToUserSubscription(userId, callback) {
 // a transient card decline self-heal without bricking the user immediately.
 const PAST_DUE_GRACE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
+const toMs = (v) => (v?.toDate ? v.toDate().getTime() : v ? new Date(v).getTime() : null);
+
+/**
+ * Whether this account's premium was given for free. Mirrors hasFreeGrant in
+ * api/_lib/subscriptionState.js: the flag stays set on beta testers who later
+ * subscribed, and those are paying customers.
+ */
+export function isFreeGrant(subscriptionData) {
+  if (!subscriptionData?._devGranted) return false;
+  const end = toMs(subscriptionData.currentPeriodEnd);
+  return end == null || end > Date.now() + 400 * 24 * 60 * 60 * 1000 || !subscriptionData.subscriptionId;
+}
+
 /**
  * Check if user has an active premium subscription.
  * Honors a 7-day grace window on past_due so a single failed renewal

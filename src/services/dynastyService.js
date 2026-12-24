@@ -23,7 +23,8 @@ import {
   arrayUnion,
   arrayRemove,
   waitForPendingWrites,
-  getCountFromServer
+  getCountFromServer,
+  Timestamp
 } from 'firebase/firestore'
 import { db } from '../config/firebase'
 import { indexedDBStorage } from './storage'
@@ -552,7 +553,9 @@ export async function createInviteDoc(dynastyId, invite) {
     role: invite.role || 'member',
     createdBy: invite.createdBy || null,
     createdAt: serverTimestamp(),
-    expiresAt: invite.expiresAt ?? null,
+    // Stored as a timestamp: the redemption rule compares it with the server's
+    // clock, and a plain number there refuses everyone.
+    expiresAt: invite.expiresAt ? Timestamp.fromMillis(invite.expiresAt) : null,
     label: invite.label ?? null,
     redeemedBy: null,
     redeemedAt: null,
@@ -561,19 +564,25 @@ export async function createInviteDoc(dynastyId, invite) {
   return invite.token
 }
 
+// Callers work with expiry in milliseconds (older invites are stored that way).
+const inviteFromDoc = (d) => {
+  const data = d.data()
+  return { token: d.id, ...data, expiresAt: data.expiresAt?.toMillis?.() ?? data.expiresAt ?? null }
+}
+
 /** Read one invite by token. Returns null if not found. */
 export async function getInviteDoc(dynastyId, token) {
   if (!token) return null
   const snap = await getDoc(doc(db, DYNASTIES_COLLECTION, dynastyId, INVITES_SUBCOLLECTION, token))
   if (!snap.exists()) return null
-  return { token: snap.id, ...snap.data() }
+  return inviteFromDoc(snap)
 }
 
 /** List ALL invite docs for a dynasty (editors only — server rule denies list). */
 export async function listInviteDocs(dynastyId) {
   const colRef = collection(db, DYNASTIES_COLLECTION, dynastyId, INVITES_SUBCOLLECTION)
   const snap = await getDocs(colRef)
-  return snap.docs.map(d => ({ token: d.id, ...d.data() }))
+  return snap.docs.map(inviteFromDoc)
 }
 
 /**
@@ -586,7 +595,7 @@ export function subscribeToInvites(dynastyId, callback) {
   const colRef = collection(db, DYNASTIES_COLLECTION, dynastyId, INVITES_SUBCOLLECTION)
   return onSnapshot(
     colRef,
-    (snap) => callback(snap.docs.map(d => ({ token: d.id, ...d.data() }))),
+    (snap) => callback(snap.docs.map(inviteFromDoc)),
     (err) => {
       console.error('[subscribeToInvites] failed:', err)
       callback([])

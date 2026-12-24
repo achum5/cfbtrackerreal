@@ -1,20 +1,9 @@
 import Stripe from 'stripe';
 import { verifyAuth } from './_verifyAuth.js';
 import { db } from './_firebaseAdmin.js';
+import { hasFreeGrant, listSubscriptions, pickLiveSubscription, premiumFields } from './_lib/subscriptionState.js';
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
-
-// Statuses that count as a live, premium-granting subscription. Mirrors
-// PAID_STATUSES in webhook.js.
-const PAID_STATUSES = new Set(['active', 'trialing', 'past_due']);
-
-// current_period_end moved onto subscription items in recent Stripe API
-// versions (basil/clover + stripe SDK v20). Read top-level, fall back to
-// the first item. Mirrors subPeriodEndUnix in webhook.js.
-const subPeriodEnd = (sub) => {
-  const unix = sub?.current_period_end ?? sub?.items?.data?.[0]?.current_period_end ?? null;
-  return unix ? new Date(unix * 1000) : null;
-};
 
 /**
  * POST /api/confirm-checkout  { sessionId?: string }
@@ -48,7 +37,9 @@ export default async function handler(req, res) {
 
   try {
     const userRef = db.collection('users').doc(userId);
-    let customerId = (await userRef.get()).data()?.stripeCustomerId || null;
+    const userData = (await userRef.get()).data() || {};
+    if (hasFreeGrant(userData)) return res.status(200).json({ ok: true, status: 'active' });
+    let customerId = userData.stripeCustomerId || null;
 
     // Prefer the checkout session: it works even if the stripeCustomerId
     // write at checkout-creation time failed, and it pins the confirmation
@@ -65,15 +56,7 @@ export default async function handler(req, res) {
       return res.status(404).json({ error: 'No Stripe customer on this account.' });
     }
 
-    // Read live subscription state from Stripe and pick the newest paid one.
-    const subs = await stripe.subscriptions.list({
-      customer: customerId,
-      status: 'all',
-      limit: 20,
-    });
-    const liveSub = subs.data
-      .filter((s) => PAID_STATUSES.has(s.status))
-      .sort((a, b) => b.created - a.created)[0] || null;
+    const liveSub = pickLiveSubscription(await listSubscriptions(stripe, customerId), userData);
 
     if (!liveSub) {
       // Paid checkout with no subscription yet is a transient state (or the
@@ -82,17 +65,7 @@ export default async function handler(req, res) {
       return res.status(202).json({ pending: true });
     }
 
-    await userRef.set({
-      tier: 'premium',
-      stripeCustomerId: customerId,
-      subscriptionId: liveSub.id,
-      subscriptionStatus: liveSub.status,
-      currentPeriodEnd: subPeriodEnd(liveSub),
-      cancelAtPeriodEnd: liveSub.cancel_at_period_end || false,
-      cancelAt: liveSub.cancel_at ? new Date(liveSub.cancel_at * 1000) : null,
-      pendingDowngrade: false,
-      updatedAt: new Date(),
-    }, { merge: true });
+    await userRef.set({ ...premiumFields(liveSub, customerId, userData), updatedAt: new Date() }, { merge: true });
 
     console.log(`[confirm-checkout] user ${userId} → premium (${liveSub.id}, ${liveSub.status})`);
     return res.status(200).json({ ok: true, status: liveSub.status });
