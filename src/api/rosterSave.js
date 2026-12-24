@@ -118,6 +118,7 @@ export function buildRosterSave(dynasty, rows, { teamTid, teamAbbr, year, remove
       added.push(newRosterPlayer(row, { pid, teamTid, year: season, startingRoster }))
       return
     }
+    if (row.typed?.length === 0 && onRoster(player)) return // pre-filled and untouched
     const next = {
       ...applyRosterRow(player, row, { teamTid, year: season, isCurrent: isHeadlineSeason(player) }),
       movementByYear: withoutEarlierDepartures(player.movementByYear, season, teamTid),
