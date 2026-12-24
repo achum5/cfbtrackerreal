@@ -372,6 +372,68 @@ export const findRosterPlayerByName = (players, name) => {
   return loose.length === 1 ? loose[0] : null
 }
 
+const SUFFIX = /\s+(jr|sr|ii|iii|iv|v)$/
+export const nameParts = (p) => {
+  const full = normalizePlayerName(p?.name || `${p?.firstName || ''} ${p?.lastName || ''}`)
+  const [first = '', ...rest] = full.replace(SUFFIX, '').split(' ')
+  return { full, first, last: rest.join(' ') }
+}
+
+// Equal, or one is an initial of the other ("B. Hubbard" / "Bray Hubbard").
+// Two different first names are two different people.
+const firstNamesFit = (a, b) => !a || !b || a === b
+  || (a.length <= 2 && b.startsWith(a[0])) || (b.length <= 2 && a.startsWith(b[0]))
+
+export const namesFit = (a, b) => {
+  const x = nameParts(a)
+  const y = nameParts(b)
+  return x.full === y.full || (x.last !== '' && x.last === y.last && firstNamesFit(x.first, y.first))
+}
+
+/**
+ * Who an imported row ({ playerName | name, position?, pid? }) means on one
+ * team's roster for one season. Names repeat across a dynasty (graduates, other
+ * schools, recruits), so that roster is searched first. After it, only a player
+ * with no team on record that season counts, and only when nobody shares the
+ * name. Returns a function: row -> index into `players`, or -1.
+ *
+ * `onTeam(player)` says who is on the roster.
+ */
+export function teamPlayerFinder(players, { onTeam, year }) {
+  const list = Array.isArray(players) ? players : []
+  const names = list.map((p) => normalizePlayerName(p?.name))
+  const roster = []
+  const unplaced = []
+  list.forEach((p, i) => {
+    if (!p) return
+    if (onTeam(p)) roster.push(i)
+    else if (!p.isHonorOnly && (p.teamsByYear?.[year] ?? p.teamsByYear?.[String(year)]) == null) unplaced.push(i)
+  })
+  const only = (hits) => (hits.length === 1 ? hits[0] : null)
+  // Two rows with one name are two players when the roster has two.
+  const taken = new Set()
+
+  return (row) => {
+    const name = normalizePlayerName(row?.playerName ?? row?.name)
+    const pidIndex = row?.pid == null ? -1 : list.findIndex((p) => p?.pid != null && String(p.pid) === String(row.pid))
+    if (!name || (pidIndex !== -1 && names[pidIndex] === name)) return pidIndex
+    const exact = roster.filter((i) => names[i] === name)
+    if (exact.length > 0) {
+      const open = exact.filter((i) => !taken.has(i))
+      const hit = open.find((i) => row.position && list[i].position === row.position) ?? open[0] ?? exact[0]
+      taken.add(hit)
+      return hit
+    }
+    const key = looseNameKey(name)
+    return only(roster.filter((i) => looseNameKey(names[i]) === key))
+      ?? only(roster.filter((i) => namesFit({ name }, list[i])))
+      ?? (pidIndex !== -1 ? pidIndex : null)
+      ?? only(unplaced.filter((i) => names[i] === name))
+      ?? only(unplaced.filter((i) => looseNameKey(names[i]) === key))
+      ?? -1
+  }
+}
+
 /**
  * Resolve an offseason sheet row ({ playerName | name, pid? }) to an index
  * into `players`, id-anchored where the row carries a pid.

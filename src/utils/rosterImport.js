@@ -2,7 +2,7 @@
 // it names. Used by the roster windows (who is missing from this import?) and
 // by saveRoster (who does each row update?), so both give the same answer.
 
-import { normalizePlayerName } from './playerMatching'
+import { nameParts, namesFit } from './playerMatching'
 
 const has = (v) => v != null && v !== ''
 const at = (map, year) => map?.[year] ?? map?.[String(year)]
@@ -38,24 +38,6 @@ export function rosterRowsFromGrid(gridRows, parseRow) {
     const row = parseRow(cells)
     return row && key != null ? { ...row, pid: key, ...handEdits(cells, seed) } : row
   }).filter(Boolean)
-}
-
-const SUFFIX = /\s+(jr|sr|ii|iii|iv|v)$/
-const nameParts = (p) => {
-  const full = normalizePlayerName(p?.name || `${p?.firstName || ''} ${p?.lastName || ''}`)
-  const [first = '', ...rest] = full.replace(SUFFIX, '').split(' ')
-  return { full, first, last: rest.join(' ') }
-}
-
-// Equal, or one is an initial of the other ("B. Hubbard" / "Bray Hubbard").
-// Two different first names are two different people.
-const firstNamesFit = (a, b) => !a || !b || a === b
-  || (a.length <= 2 && b.startsWith(a[0])) || (b.length <= 2 && a.startsWith(b[0]))
-
-const namesFit = (a, b) => {
-  const x = nameParts(a)
-  const y = nameParts(b)
-  return x.full === y.full || (x.last !== '' && x.last === y.last && firstNamesFit(x.first, y.first))
 }
 
 // The same player listed twice (overlapping screenshots): the names fit, no

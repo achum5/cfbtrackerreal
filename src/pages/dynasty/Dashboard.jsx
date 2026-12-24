@@ -88,7 +88,7 @@ import { calculateRecruitingClassScore, formatRecruitingClassScore, flattenClass
 import { normalizeLeavingReason } from '../../utils/leavingReason'
 import { findRosterPlayerByName } from '../../utils/playerMatching'
 import { splitBowlWeek1Games, splitBowlWeek2Games } from '../../utils/bowlEntry'
-import { targetsNotOurs } from '../../utils/importRows'
+import { requireMatches, splitUnlisted, targetsNotOurs, unmatchedNamesMessage } from '../../utils/importRows'
 import { buildPlayersLeavingSave } from '../../api/playersLeaving'
 import { buildTransferDestinationsSave } from '../../api/transferDestinations'
 import { buildPortalTransferClassSave, buildFringeCaseClassSave, getFringeCasePlayers } from '../../api/classAssignments'
@@ -1650,32 +1650,32 @@ function Dashboard() {
 
   // Handle players leaving data save (Offseason)
   // CLEAN SYSTEM: Only uses playersLeavingByYear and movements - no player-level departure fields
-  const handlePlayersLeavingSave = async (playersLeaving) => {
+  const handlePlayersLeavingSave = async (playersLeaving, options) => {
     // Pure builder in src/api — the component only does I/O + feedback.
-    const { updates, unmatchedRows } = buildPlayersLeavingSave(currentDynasty, playersLeaving)
-    await updateDynasty(currentDynasty.id, updates)
+    const { updates, unmatchedRows } = buildPlayersLeavingSave(currentDynasty, playersLeaving, options)
+    await saveMatchedRows(playersLeaving, unmatchedRows, updates)
+  }
 
-    if (unmatchedRows.length) {
-      toast.error(
-        'Saved, but ' + unmatchedRows.length + ' row' + (unmatchedRows.length === 1 ? '' : 's') +
-        ' did not match anyone on the roster: ' + unmatchedRows.join('; ') +
-        '. Those players were NOT updated — fix the name and save again.'
-      )
-    }
+  // Save an import whose rows name players, and say which names weren't found.
+  const saveMatchedRows = async (rows, unmatchedNames, updates) => {
+    requireMatches(rows, unmatchedNames)
+    await updateDynasty(currentDynasty.id, updates)
+    if (unmatchedNames.length) toast.error(unmatchedNamesMessage(unmatchedNames))
   }
 
   // Handle draft results save (Offseason - Recruiting Week 1) - team-centric
-  const handleDraftResultsSave = async (draftResults) => {
-    // Pure builder in src/api — the component only does I/O.
-    const { updates } = buildDraftResultsSave(currentDynasty, draftResults)
-    await updateDynasty(currentDynasty.id, updates)
+  const handleDraftResultsSave = async (draftResults, options) => {
+    // Pure builder in src/api — the component only does I/O + feedback.
+    const { updates, unmatchedRows } = buildDraftResultsSave(currentDynasty, draftResults, options)
+    await saveMatchedRows(draftResults, unmatchedRows, updates)
   }
 
   // Handle transfer destinations save (Offseason - National Signing Day)
   // CLEAN SYSTEM: Only updates teamsByYear and movements - no legacy departure fields
-  const handleTransferDestinationsSave = async (destinations) => {
+  const handleTransferDestinationsSave = async (destinations, options) => {
     // Pure builder in src/api — the component only does I/O + feedback.
-    const { updates, skippedRows } = buildTransferDestinationsSave(currentDynasty, destinations)
+    const { updates, skippedRows, unmatchedRows } = buildTransferDestinationsSave(currentDynasty, destinations, options)
+    requireMatches(destinations, unmatchedRows)
     await updateDynasty(currentDynasty.id, updates)
 
     if (skippedRows.length) {
@@ -1702,7 +1702,7 @@ function Dashboard() {
   // ledger in nationalCommitsByYear[year] that carries each row's created pid,
   // so re-opening the modal edits the SAME players (no duplicates) and removing
   // a row deletes its player.
-  const handleNationalCommitsSave = async (commits) => {
+  const handleNationalCommitsSave = async (commits, { removedNames = null } = {}) => {
     const isAfterYearFlip = currentDynasty.currentPhase === 'offseason' && currentDynasty.currentWeek >= 6
     const year = isAfterYearFlip ? currentDynasty.currentYear - 1 : currentDynasty.currentYear
     const enrollmentYear = year + 1
@@ -1756,10 +1756,12 @@ function Dashboard() {
       isPortal: false,
     })
 
-    const ledger = []
+    // Recruits the import doesn't name stay, unless the user removed their row.
+    const { kept } = splitUnlisted(priorLedger, commits, removedNames)
+    const ledger = [...kept]
     const updatesByPid = new Map()
     const newPlayers = []
-    const keptPids = new Set()
+    const keptPids = new Set(kept.map(c => c.pid))
     let unresolved = 0
 
     for (const row of commits) {
@@ -1770,12 +1772,13 @@ function Dashboard() {
         // Edit of an existing national-commit player — update it in place.
         keptPids.add(row.pid)
         const existing = existingPlayers.find(p => p.pid === row.pid)
+        const prior = priorLedger.find(c => c.pid === row.pid)
         if (existing) {
           updatesByPid.set(row.pid, {
             ...existing,
             name: row.name,
-            position: row.position || '',
-            stars: row.stars || 0,
+            position: row.position || existing.position || '',
+            stars: row.stars || existing.stars || 0,
             team: committedTid ?? existing.team ?? null,
             teamsByYear: {
               ...(existing.teamsByYear || {}),
@@ -1783,7 +1786,13 @@ function Dashboard() {
             },
           })
         }
-        ledger.push({ pid: row.pid, name: row.name, position: row.position || '', stars: row.stars ?? null, committedTo: row.committedTo || '' })
+        ledger.push({
+          pid: row.pid,
+          name: row.name,
+          position: row.position || prior.position || '',
+          stars: row.stars ?? prior.stars ?? null,
+          committedTo: row.committedTo || prior.committedTo || '',
+        })
       } else if (committedTid != null) {
         // New row with a recognized school → create a real recruit player.
         const pid = nextPID++
@@ -1840,26 +1849,26 @@ function Dashboard() {
   }
 
   // Handle training results save (Offseason Week 6)
-  const handleTrainingResultsSave = async (results) => {
-    // Pure builder in src/api — the component only does I/O.
-    const { updates } = buildTrainingResultsSave(currentDynasty, results)
-    await updateDynasty(currentDynasty.id, updates)
+  const handleTrainingResultsSave = async (results, options) => {
+    // Pure builder in src/api — the component only does I/O + feedback.
+    const { updates, unmatchedRows } = buildTrainingResultsSave(currentDynasty, results, options)
+    await saveMatchedRows(results, unmatchedRows, updates)
   }
 
   // Full-attribute Training Results save (CFB 27): entries are
   // [{ playerName, position, overall, attributes }]. Updates each matched
   // player's overall + overallByYear[year] AND merges attributesByYear[year].
   const handleTrainingResultsAttributesSave = async (entries) => {
-    // Pure builder in src/api — the component only does I/O.
-    const { updates } = buildTrainingResultsAttributesSave(currentDynasty, entries)
-    await updateDynasty(currentDynasty.id, updates)
+    // Pure builder in src/api — the component only does I/O + feedback.
+    const { updates, unmatchedRows } = buildTrainingResultsAttributesSave(currentDynasty, entries)
+    await saveMatchedRows(entries, unmatchedRows, updates)
   }
 
   // Handle recruiting class overalls save
   const handleRecruitOverallsSave = async (results) => {
-    // Pure builder in src/api — the component only does I/O.
-    const { updates } = buildRecruitOverallsSave(currentDynasty, results)
-    await updateDynasty(currentDynasty.id, updates)
+    // Pure builder in src/api — the component only does I/O + feedback.
+    const { updates, unmatchedRows } = buildRecruitOverallsSave(currentDynasty, results)
+    await saveMatchedRows(results, unmatchedRows, updates)
   }
 
   // Full-attribute Recruit Overalls save (CFB 27): entries are
@@ -1867,9 +1876,9 @@ function Dashboard() {
   // name + recruitYear and updates overall + overallByYear[freshmanYear] AND
   // merges attributesByYear[freshmanYear].
   const handleRecruitOverallsAttributesSave = async (entries) => {
-    // Pure builder in src/api — the component only does I/O.
-    const { updates } = buildRecruitOverallsAttributesSave(currentDynasty, entries)
-    await updateDynasty(currentDynasty.id, updates)
+    // Pure builder in src/api — the component only does I/O + feedback.
+    const { updates, unmatchedRows } = buildRecruitOverallsAttributesSave(currentDynasty, entries)
+    await saveMatchedRows(entries, unmatchedRows, updates)
   }
 
   // Handle portal transfer class assignment save

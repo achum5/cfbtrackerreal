@@ -44,4 +44,21 @@ describe('buildDraftResultsSave', () => {
     buildDraftResultsSave(dynasty, [{ playerName: 'Star QB', draftRound: '1st Round' }])
     expect(JSON.stringify(dynasty)).toBe(snap)
   })
+
+  it('undoes the draft of a player taken off the list and restores why he left', () => {
+    const wrong = buildDraftResultsSave(dynasty, [{ playerName: 'Star QB', draftRound: '1st Round' }]).updates
+    const saved = { ...dynasty, ...wrong, playersLeavingByYear: { 2027: [{ pid: 1, playerName: 'Star QB', reason: 'NIL' }] } }
+    const fix = [{ playerName: 'Backup', draftRound: '1st Round' }]
+    const { updates } = buildDraftResultsSave(saved, fix, { removedNames: ['Star QB'] })
+    const qb = updates.players.find(x => x.pid === 1)
+    expect(qb.draftYear).toBeUndefined()
+    expect(qb.draftRound).toBeUndefined()
+    expect(qb.movementByYear[2027]).toEqual({ type: 'departure', departure: 'transfer_out', toTid: null, reason: 'NIL' })
+    expect(updates.draftResultsByTeamYear.UK[2027].map(r => r.pid)).toEqual([2])
+
+    // Left out of a paste is not removed.
+    const kept = buildDraftResultsSave(saved, fix, { removedNames: [] }).updates
+    expect(kept.players.find(x => x.pid === 1).draftRound).toBe('1st Round')
+    expect(kept.draftResultsByTeamYear.UK[2027].map(r => r.pid)).toEqual([1, 2])
+  })
 })

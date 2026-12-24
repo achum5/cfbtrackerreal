@@ -22,6 +22,7 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { removedByHand, requireImportRows } from '../utils/importRows'
 import { getTeamNameOptions, getTeamNameLabel, getTeamNameAliases } from '../data/teamRegistry'
 import { getSortableLastName } from '../utils/playerNames'
 
@@ -424,9 +425,11 @@ FINAL CHECK before you send
   // two columns the parser reads as row[0]/row[1], so the split rows map
   // straight through. Downstream save matches by player name, so omitting
   // players with unknown destinations leaves them unchanged.
-  const handleLocalImport = async (text) => {
+  const handleLocalImport = async (text, meta) => {
     const destinations = await readTransferDestinationsFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows: splitTsv(text) })
-    await onSave(destinations)
+    const removedNames = removedByHand(meta).map((r) => r.seed[0])
+    if (!removedNames.length) requireImportRows(destinations)
+    await onSave(destinations, { removedNames })
     onClose()
   }
 

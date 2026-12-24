@@ -95,4 +95,36 @@ describe('buildTransferDestinationsSave', () => {
     buildTransferDestinationsSave(dynasty, [{ playerName: 'Ben Roberts', newTeam: 'OSU', newTeamTid: OSU }])
     expect(JSON.stringify(dynasty)).toBe(snapshot)
   })
+
+  it('saving the same destination again leaves the transfer as it was', () => {
+    const row = { playerName: 'Ben Roberts', newTeam: 'OSU', newTeamTid: OSU }
+    const once = { ...dynasty, ...buildTransferDestinationsSave(dynasty, [row]).updates }
+    const { updates } = buildTransferDestinationsSave(once, [row])
+    expect(updates.players.find(x => x.pid === 1)).toBe(once.players[0])
+  })
+
+  it('a wrong destination can be corrected to another school or to a recommit', () => {
+    const once = { ...dynasty, ...buildTransferDestinationsSave(dynasty, [{ playerName: 'Ben Roberts', newTeam: 'OSU', newTeamTid: OSU }]).updates }
+    const back = buildTransferDestinationsSave(once, [{ playerName: 'Ben Roberts', newTeam: 'UK', newTeamTid: UK }]).updates.players[0]
+    expect(back).toMatchObject({ team: UK, movementByYear: { 2027: { type: 'recommit' } } })
+    expect(back.teamsByYear['2028']).toBe(UK)
+  })
+
+  it('keeps earlier destinations a paste leaves out', () => {
+    const once = { ...dynasty, ...buildTransferDestinationsSave(dynasty, [{ playerName: 'Ben Roberts', newTeam: 'OSU', newTeamTid: OSU }]).updates }
+    const next = [{ playerName: "D'Andre Smith Jr.", newTeam: 'OSU', newTeamTid: OSU }]
+    const names = (options) => buildTransferDestinationsSave(once, next, options).updates.teams[UK].byYear[2027].transferDestinations.map(r => r.playerName)
+    expect(names({ removedNames: [] })).toEqual(['Ben Roberts', "D'Andre Smith Jr."])
+    expect(names({ removedNames: ['Ben Roberts'] })).toEqual(["D'Andre Smith Jr."])
+  })
+
+  it("saving a recommit again, or changing a destination, keeps next season's own overall", () => {
+    const row = { playerName: 'Ben Roberts', newTeam: 'UK', newTeamTid: UK }
+    const first = buildTransferDestinationsSave(dynasty, [row]).updates.players[0]
+    const trained = { ...dynasty, players: [{ ...first, overallByYear: { 2027: 80, 2028: 86 } }] }
+    expect(buildTransferDestinationsSave(trained, [row]).updates.players[0]).toBe(trained.players[0])
+    const moved = buildTransferDestinationsSave(trained, [{ ...row, newTeam: 'OSU', newTeamTid: OSU }]).updates.players[0]
+    expect(moved.team).toBe(OSU)
+    expect(moved.overallByYear['2028']).toBe(86)
+  })
 })

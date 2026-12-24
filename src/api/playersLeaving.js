@@ -6,19 +6,37 @@
 
 import { getCurrentTeamTid, getCurrentTeamAbbr, getTidFromAbbr } from '../data/teamRegistry'
 import { normalizeLeavingReason } from '../utils/leavingReason'
-import { findRosterPlayerByName } from '../utils/playerMatching'
+import { splitByTeam, splitUnlisted } from '../utils/importRows'
+import { teamPlayerFinder } from '../utils/playerMatching'
+import { isPlayerOnRoster } from '../context/DynastyContext'
+
+/** What a leaving reason puts on the player. Every reason but the first two means the portal. */
+export const leavingMovement = (reason) => (
+  reason === 'Pro Draft'
+    ? { type: 'departure', departure: 'pro_draft' }
+    : reason === 'Graduating'
+      ? { type: 'departure', departure: 'graduated' }
+      // Destination unknown until Transfer Destinations fills it in.
+      : { type: 'departure', departure: 'transfer_out', toTid: null, reason }
+)
 
 /**
  * @param {object} dynasty
  * @param {Array<{playerName:string, reason:string}>} playersLeaving
+ * @param {{removedNames?: string[]|null}} [options] see splitUnlisted: names the
+ *   user removed; null when `playersLeaving` is the whole list
  * @returns {{ updates: object, unmatchedRows: string[], year: number }}
  */
-export function buildPlayersLeavingSave(dynasty, playersLeaving) {
+export function buildPlayersLeavingSave(dynasty, playersLeaving, { removedNames = null } = {}) {
   const year = dynasty.currentYear
+  const teamTid = getCurrentTeamTid(dynasty)
+  const teamAbbr = getCurrentTeamAbbr(dynasty) || dynasty.teamName
+  const roster = { onTeam: (p) => isPlayerOnRoster(p, teamTid ?? teamAbbr, year, dynasty), year }
+  const findPlayer = teamPlayerFinder(dynasty.players, roster)
 
   const unmatchedRows = []
-  const playersWithPids = (playersLeaving || []).map(entry => {
-    const player = findRosterPlayerByName(dynasty.players, entry.playerName)
+  const imported = (playersLeaving || []).map(entry => {
+    const player = dynasty.players?.[findPlayer(entry)]
     if (!player && entry.playerName) unmatchedRows.push(entry.playerName)
     return {
       playerName: entry.playerName,
@@ -27,44 +45,46 @@ export function buildPlayersLeavingSave(dynasty, playersLeaving) {
     }
   })
 
-  const leavingPids = new Set(playersWithPids.map(p => p.pid).filter(Boolean))
+  const leavingPids = new Set(imported.map(p => p.pid).filter(Boolean))
   const reasonByPid = {}
-  for (const p of playersWithPids) if (p.pid) reasonByPid[p.pid] = p.reason
+  for (const p of imported) if (p.pid) reasonByPid[p.pid] = p.reason
 
-  const teamTid = getCurrentTeamTid(dynasty)
-  const teamAbbr = getCurrentTeamAbbr(dynasty) || dynasty.teamName
-
-  const previousLeavingPids = new Set(
-    (dynasty.playersLeavingByYear?.[year] || []).map(p => p.pid).filter(Boolean)
-  )
+  const { own, others } = splitByTeam(dynasty.playersLeavingByYear?.[year], dynasty.players, roster)
+  const { kept, dropped } = splitUnlisted(own, imported, removedNames)
+  const playersWithPids = [...kept, ...imported]
+  const savedReasonByPid = new Map(own.map(p => [p.pid, normalizeLeavingReason(p.reason)]))
+  const droppedPids = new Set(dropped.map(p => p.pid).filter(Boolean))
 
   const updatedPlayers = (dynasty.players || []).map(player => {
     if (leavingPids.has(player.pid)) {
       const reason = reasonByPid[player.pid] || 'Unknown'
-      // Every reason other than Graduating / Pro Draft means "entered the
-      // portal", destination unknown until Transfer Destinations fills it in.
-      const movementByYearEntry = reason === 'Pro Draft'
-        ? { type: 'departure', departure: 'pro_draft' }
-        : reason === 'Graduating'
-          ? { type: 'departure', departure: 'graduated' }
-          : { type: 'departure', departure: 'transfer_out', toTid: null, reason }
+      const existingMovement = player.movementByYear?.[Number(year)] ?? player.movementByYear?.[String(year)]
+      // An unchanged row (the window opens on the saved list) leaves what has
+      // been recorded since: a draft round, a destination, a recommitment.
+      if (existingMovement && savedReasonByPid.get(player.pid) === reason) return player
+      const movementByYearEntry = leavingMovement(reason)
 
       // Preserve a more specific recorded outcome (drafted / graduated) —
       // re-saving the sheet must not knock a drafted player back into the
       // portal.
-      const existingMovement = player.movementByYear?.[Number(year)] ?? player.movementByYear?.[String(year)]
       const isMoreSpecific = existingMovement
         && existingMovement.type === 'departure'
         && (existingMovement.departure === 'pro_draft' || existingMovement.departure === 'graduated')
       const isWritingGenericTransferOut = movementByYearEntry.departure === 'transfer_out' && movementByYearEntry.toTid == null
       if (isMoreSpecific && isWritingGenericTransferOut) return player
+      // Same kind of departure: keep the draft round or destination already on it.
+      const alreadyRecorded = existingMovement?.type === 'departure' && existingMovement.departure === movementByYearEntry.departure
+      const { reason: newReason } = movementByYearEntry
 
       return {
         ...player,
-        movementByYear: { ...(player.movementByYear || {}), [Number(year)]: movementByYearEntry },
+        movementByYear: {
+          ...(player.movementByYear || {}),
+          [Number(year)]: alreadyRecorded ? { ...existingMovement, ...(newReason ? { reason: newReason } : {}) } : movementByYearEntry,
+        },
       }
     }
-    if (previousLeavingPids.has(player.pid)) {
+    if (droppedPids.has(player.pid)) {
       // Previously marked leaving this year, not any more: clear the entry.
       const updatedMovementByYear = { ...(player.movementByYear || {}) }
       delete updatedMovementByYear[Number(year)]
@@ -79,7 +99,7 @@ export function buildPlayersLeavingSave(dynasty, playersLeaving) {
   const tid = getTidFromAbbr(teamAbbr, dynasty)
 
   const updates = {
-    playersLeavingByYear: { ...existingByYear, [year]: playersWithPids },
+    playersLeavingByYear: { ...existingByYear, [year]: [...others, ...playersWithPids] },
     playersLeavingByTeamYear: {
       ...existingByTeamYear,
       [teamAbbr]: { ...(existingByTeamYear[teamAbbr] || {}), [year]: playersWithPids },
@@ -102,9 +122,5 @@ export function buildPlayersLeavingSave(dynasty, playersLeaving) {
     }
   }
 
-  // teamTid is resolved for parity with the original handler (it was only
-  // used to fall back an abbr-typed player.team, which the movement write no
-  // longer needs). Kept out of the return to avoid implying it matters.
-  void teamTid
   return { updates, unmatchedRows, year }
 }

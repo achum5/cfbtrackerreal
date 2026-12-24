@@ -5,6 +5,7 @@ import SheetModalHeader from './ui/SheetModalHeader'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { buildAIPrompt } from '../utils/aiPrompt'
 import { splitTsv } from '../utils/tsvParse'
+import { removedByHand, requireImportRows } from '../utils/importRows'
 import { normalizePlayerName } from '../utils/playerMatching'
 
 // National Commits — a free-form "247 Top 100" style tracker: record notable
@@ -112,8 +113,11 @@ FINAL CHECK before you send
 
   if (!isOpen) return null
 
-  const handleImport = async (text) => {
-    await onSave(parseNationalCommitRows(splitTsv(text), existingCommits))
+  const handleImport = async (text, meta) => {
+    const removedNames = removedByHand(meta).map((r) => r.seed[0])
+    const commits = parseNationalCommitRows(splitTsv(text), existingCommits)
+    if (!removedNames.length) requireImportRows(commits)
+    await onSave(commits, { removedNames })
     onClose()
   }
 
