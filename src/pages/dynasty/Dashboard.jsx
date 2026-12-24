@@ -88,6 +88,7 @@ import { calculateRecruitingClassScore, formatRecruitingClassScore, flattenClass
 import { normalizeLeavingReason } from '../../utils/leavingReason'
 import { findRosterPlayerByName } from '../../utils/playerMatching'
 import { splitBowlWeek1Games, splitBowlWeek2Games } from '../../utils/bowlEntry'
+import { targetsNotOurs } from '../../utils/importRows'
 import { buildPlayersLeavingSave } from '../../api/playersLeaving'
 import { buildTransferDestinationsSave } from '../../api/transferDestinations'
 import { buildPortalTransferClassSave, buildFringeCaseClassSave, getFringeCasePlayers } from '../../api/classAssignments'
@@ -1909,7 +1910,7 @@ function Dashboard() {
 
   // Handle recruiting commitments save - TEAM-CENTRIC
   // This function detects potential returning players AND players from other teams who might be transferring
-  const handleRecruitingCommitmentsSave = async (recruits) => {
+  const handleRecruitingCommitmentsSave = async (recruits, { mode = 'append', removed = [] } = {}) => {
     // On Signing Day (week 6), year has already flipped, so use previous year for recruiting data
     const isAfterYearFlip = currentDynasty.currentPhase === 'offseason' && currentDynasty.currentWeek >= 6
     const year = isAfterYearFlip ? currentDynasty.currentYear - 1 : currentDynasty.currentYear
@@ -2030,6 +2031,8 @@ function Dashboard() {
       setPendingRecruitingData({
         recruits: commitRows,
         targetRows,
+        // null: a Google Sheet lists the whole week, so it replaces the list.
+        removed: mode === 'replace' ? null : removed,
         year,
         commitmentKey,
         potentialReturning,
@@ -2043,11 +2046,11 @@ function Dashboard() {
     }
 
     // No potential returning players - process directly
-    await processRecruitingCommitmentsSave(commitRows, year, commitmentKey, [], [], targetRows)
+    await processRecruitingCommitmentsSave(commitRows, year, commitmentKey, [], [], targetRows, mode === 'replace' ? null : removed)
   }
 
   // Process recruiting save after all confirmations are complete
-  const processRecruitingCommitmentsSave = async (recruits, year, commitmentKey, confirmedReturning, confirmedNew, targetRows = []) => {
+  const processRecruitingCommitmentsSave = async (recruits, year, commitmentKey, confirmedReturning, confirmedNew, targetRows = [], removed = []) => {
     // CRITICAL: Get tid directly - tid is the ONLY source of truth
     const teamTid = getCurrentTeamTid(currentDynasty)
     const teamAbbr = getCurrentTeamAbbr(currentDynasty) || currentDynasty.teamName // For display/key lookups only
@@ -2468,6 +2471,7 @@ function Dashboard() {
     // become tracked player records only (never recruitingCommitments — M1).
     let finalPlayers = updatedPlayers
     const committedRecruitsWithTargets = [...allCommittedRecruits]
+    let leavingClass = removed
     if (targetRows && targetRows.length) {
       const rec = reconcileRecruitingRows({
         rows: targetRows,
@@ -2481,11 +2485,12 @@ function Dashboard() {
       finalPlayers = rec.players
       nextPID = rec.nextPID
       committedRecruitsWithTargets.push(...rec.committedToUs)
+      if (removed) leavingClass = [...removed, ...targetsNotOurs(targetRows, rec.committedToUs)]
     }
 
     // Save if there are any recruits to record OR if player data changed
     const hasPlayerChanges = returningPlayerRecruits.length > 0 || newPlayers.length > 0 || (targetRows && targetRows.length > 0)
-    if (committedRecruitsWithTargets.length > 0 || hasPlayerChanges) {
+    if (committedRecruitsWithTargets.length > 0 || hasPlayerChanges || removed?.length) {
       // Write this week's bucket via the shared helper — it preserves every
       // other bucket (union base) and writes both stores so they can't drift.
       const updates = {
@@ -2493,7 +2498,7 @@ function Dashboard() {
         nextPID: nextPID,
         ...buildRecruitingCommitmentUpdate(currentDynasty, {
           tid: teamTid, teamAbbr, year,
-          bucket: commitmentKey, records: committedRecruitsWithTargets,
+          bucket: commitmentKey, records: committedRecruitsWithTargets, removed: leavingClass,
         }),
       }
 
@@ -2515,6 +2520,7 @@ function Dashboard() {
     const {
       recruits,
       targetRows = [],
+      removed = [],
       year,
       commitmentKey,
       potentialReturning,
@@ -2556,7 +2562,8 @@ function Dashboard() {
         commitmentKey,
         newConfirmedReturning,
         newConfirmedNew,
-        targetRows
+        targetRows,
+        removed
       )
     }
   }

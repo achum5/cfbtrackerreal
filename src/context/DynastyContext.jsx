@@ -7617,7 +7617,9 @@ export function getRecruitingCommitments(dynasty, tidOrAbbr, year) {
  *   • It sets exactly ONE bucket (`bucket` → `records`) and leaves every other
  *     bucket intact. Pass `replaceAllBuckets: true` for the deliberate
  *     Google-Sheet consolidation, where the sheet is the authoritative full
- *     class and every recruit lands back in `edit`.
+ *     class and every recruit lands back in `edit`. Pass `removed` (recruits
+ *     whose row the user deleted, [] for none) to merge an import instead:
+ *     nobody else leaves the class. See mergeCommitments.
  *   • It writes BOTH stores with the SAME object — the tid-based teams store
  *     AND recruitingCommitmentsByTeamYear, dual-keyed under abbr + tid — so the
  *     two are re-synced on every write and any prior drift self-heals.
@@ -7658,14 +7660,16 @@ function buildCommitmentsFragment(dynasty, resolvedTid, resolvedAbbr, year, next
   return fragment
 }
 
-export function buildRecruitingCommitmentUpdate(dynasty, { tid, teamAbbr, year, bucket, records, replaceAllBuckets = false }) {
+export function buildRecruitingCommitmentUpdate(dynasty, { tid, teamAbbr, year, bucket, records, replaceAllBuckets = false, removed = null }) {
   const resolvedTid = tid != null ? tid : getTidFromAbbr(teamAbbr, dynasty)
   const resolvedAbbr = teamAbbr || (resolvedTid != null ? getAbbrFromTid(dynasty?.teams, resolvedTid) : null)
 
   const current = getRecruitingCommitments(dynasty, resolvedTid ?? resolvedAbbr, year) || {}
   const nextCommitments = replaceAllBuckets
     ? { [bucket]: records }
-    : { ...current, [bucket]: records }
+    : removed
+      ? mergeCommitments(current, records, { bucket, removed })
+      : { ...current, [bucket]: records }
 
   return buildCommitmentsFragment(dynasty, resolvedTid, resolvedAbbr, year, nextCommitments)
 }

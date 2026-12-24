@@ -20,6 +20,7 @@ import TeamPermissionBanner from '../../components/TeamPermissionBanner'
 import { partitionRecruitingRows, reconcileRecruitingRows, isOpenTarget, isMyTarget, resolveTargetCommitment, buildCommitmentRecord } from '../../utils/recruitingTargets'
 import { nextFreePid } from '../../api/pids'
 import { applyCommitRows } from '../../utils/applyCommitRows'
+import { targetsNotOurs } from '../../utils/importRows'
 import { playersArrivingForTeamYear, classOriginTid } from '../../utils/classArrivals'
 import { findRecommitDuplicate, findRecommitOriginal, isExplicitRecommit, recommitRecruitProfile } from '../../utils/portalRecommit'
 import { carryRecruitingNilForward } from '../../data/playerNilModel'
@@ -451,7 +452,7 @@ export default function Recruiting() {
     })
   }
 
-  const handleRecruitingSave = async (recruits, { mode = 'append' } = {}) => {
+  const handleRecruitingSave = async (recruits, { mode = 'append', removed = [] } = {}) => {
     if (!currentDynasty?.id) return
 
     const existingPlayers = currentDynasty.players || []
@@ -500,31 +501,10 @@ export default function Recruiting() {
     // commit rows plus any tracked target that resolved to us. Open / elsewhere
     // targets are excluded so they never inflate the class score.
     //
-    // MERGE, don't replace. The TSV-paste flow sends ONLY the new rows (the
-    // prompt tells the AI "output ONLY the NEW rows"), so replacing the store
-    // with just this batch wiped every previously-added recruit off the board.
-    // We merge the incoming rows onto the existing commitments, keyed by name
-    // (a re-paste of the same recruit updates in place). The Google-Sheet flow
-    // passes mode:'replace' because its sheet is prefilled with the full class,
-    // so the sheet IS authoritative and a removed row should delete.
+    // A paste holds only the new rows, so it merges onto the class (see
+    // mergeCommitments). The Google-Sheet flow passes mode:'replace': its sheet
+    // is prefilled with the full class, so a row missing from it was deleted.
     const incomingCommits = [...commitRows, ...committedToUs]
-    // Compute the new `edit` bucket, then let buildRecruitingCommitmentUpdate do
-    // the store writing — it reads the current union, preserves every sibling
-    // bucket, and writes both stores so they can't drift or clobber. Replace
-    // mode (Google Sheet = authoritative full class) consolidates to edit.
-    let editRecords
-    if (mode === 'replace') {
-      editRecords = incomingCommits
-    } else {
-      // Paste flow: the AI sends ONLY the new rows. Merge them into `edit`,
-      // keyed by name, on top of the existing edit bucket.
-      const prevEdit = getRecruitingCommitments(currentDynasty, selectedTid ?? teamAbbr, selectedYear)?.edit || []
-      const normName = (n) => String(n || '').toLowerCase().trim()
-      const byName = new Map()
-      for (const c of prevEdit) { const k = normName(c?.name); if (k) byName.set(k, c) }
-      for (const c of incomingCommits) { const k = normName(c?.name); if (k) byName.set(k, c) }
-      editRecords = Array.from(byName.values())
-    }
 
     // Persist only the players that actually changed (new signees + updated
     // records), not the whole roster. handleRecruitingSave never removes a
@@ -542,7 +522,8 @@ export default function Recruiting() {
       nextPID: nextPID,
       ...buildRecruitingCommitmentUpdate(currentDynasty, {
         tid: selectedTid, teamAbbr, year: selectedYear,
-        bucket: 'edit', records: editRecords, replaceAllBuckets: mode === 'replace',
+        bucket: 'edit', records: incomingCommits, replaceAllBuckets: mode === 'replace',
+        removed: [...removed, ...targetsNotOurs(targetRows, committedToUs)],
       }),
     }
 

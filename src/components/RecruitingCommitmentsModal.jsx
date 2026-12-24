@@ -33,6 +33,7 @@ import { recruitPrefillTsv, commitTeamNames } from '../utils/recruitPrefillRows'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { requireImportRows, removedByHand } from '../utils/importRows'
 import { isMyTarget } from '../utils/recruitingTargets'
 
 const isMobileDevice = () => {
@@ -208,6 +209,10 @@ export default function RecruitingCommitmentsModal({
   const prefillText = useMemo(
     () => recruitPrefillTsv(prefillRecruits, currentDynasty?.teams),
     [prefillRecruits, currentDynasty?.teams],
+  )
+  const prefillPids = useMemo(
+    () => prefillRecruits.filter((r) => String(r?.name ?? '').trim()).map((r) => r.pid ?? null),
+    [prefillRecruits],
   )
   const recruitingPrompt = useMemo(() => buildAIPrompt({
     title: `${currentYear} Recruiting: ${recruitingLabel || ''}`.trim(),
@@ -482,19 +487,13 @@ FINAL CHECK
     }
   }, [commitmentKey])
 
-  // Local paste import: the AI emits one self-contained row per NEW recruit
-  // (columns A→P, plus optional Q), each keyed by player name — exactly what
-  // the parser reads. onSave reconciles by name/pid against existing players
-  // (a merge, not a replace), so pasting only the new rows is correct and
-  // matches the prompt ("output ONLY the NEW rows"). No pre-filled columns and
-  // no positional alignment, so no normalization.
-  const handleLocalImport = async (text) => {
-    const recruits = await readRecruitingFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows: splitTsv(text), ...parseOpts })
-    // When the grid was seeded with the existing class it is authoritative
-    // (same as the prefilled Google Sheet), so a row the user deleted should
-    // delete. With nothing to seed from, the paste is still just the AI's new
-    // rows and has to MERGE onto whatever is already stored.
-    await onSave(recruits, { mode: prefillText ? 'replace' : 'append' })
+  // Local paste import. The prompt asks for NEW recruits only and a paste
+  // replaces the pre-filled grid, so an import adds to the class; a recruit
+  // leaves it only when his own pre-filled row was deleted.
+  const handleLocalImport = async (text, meta) => {
+    const recruits = requireImportRows(await readRecruitingFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows: splitTsv(text), ...parseOpts }))
+    const removed = removedByHand(meta).map(({ seed, key }) => ({ name: seed[0], pid: key }))
+    await onSave(recruits, { mode: 'append', removed })
     onClose()
   }
 
@@ -649,6 +648,7 @@ FINAL CHECK
             comboboxAliases={teamNameAliases}
             normalizeRows={normalizeRows}
             initialText={prefillText}
+            initialKeys={prefillPids}
           />
         ) : isLoading ? (
           <div className="flex-1 flex items-center justify-center">
