@@ -11756,6 +11756,7 @@ export function DynastyProvider({ children }) {
     const SYNC_FIELD_LABELS = {
       teams: 'team data',
       games: 'games',
+      players: 'roster',
       currentWeek: 'calendar advance',
       currentPhase: 'calendar advance',
       currentYear: 'calendar advance',
@@ -11870,8 +11871,11 @@ export function DynastyProvider({ children }) {
         ...honorsUpdate, ...userJobChangeUpdate, ...userCoachPortraitUpdate, ...userCoachCareerStatsUpdate,
         ...coachOffersUpdate, ...playersLeavingUpdate, ...leagueDraftResultsUpdate, ...trainingSnapshotUpdate, platform: 'pc',
         cfb27SyncCompletedOnce: true,
+        // Already saved above; this only puts them on screen, last, so a
+        // background read during the other chunks can't swap the old ones back.
+        players: mergedPlayers,
       }
-      const chunks = chunkUpdateObject(fullUpdate, { lastKeys: ['currentYear', 'currentPhase', 'currentWeek'] })
+      const chunks = chunkUpdateObject(fullUpdate, { lastKeys: ['players', 'currentYear', 'currentPhase', 'currentWeek'] })
 
       // This chunked sequence fires far more updateDynasty calls than a
       // normal save — bump the realtime-listener skip window to its cap for
