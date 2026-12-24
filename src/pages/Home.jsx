@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useMemo } from 'react'
-import { Link, useSearchParams, useNavigate } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useDynasty, getTeamConferenceForDynasty } from '../context/DynastyContext'
 import { useAuth } from '../context/AuthContext'
 import { getTeamLogo } from '../data/teams'
@@ -20,6 +20,7 @@ import { confirmCheckout } from '../services/subscriptionService'
 import { getEditionConfig, getEditionKey } from '../editions'
 import { getSubcollectionServerCount } from '../services/dynastyService'
 import { findPossibleDuplicates } from '../utils/duplicateDynasties'
+import { takeDynastyCopy } from '../utils/dynastyCopy'
 
 // Resolve the tid THIS viewer controls in a dynasty. In a shared/online
 // league the dynasty-doc currentTid + teamName track the OWNER's team, so a
@@ -109,11 +110,10 @@ function getWeekPhaseDisplay(dynasty) {
 }
 
 export default function Home() {
-  const { dynasties, deleteDynasty, importDynasty, importDynastyFromUrl, exportDynasty, updateDynasty, createDynasty, migrateDynastyStorage, loading, cloudSyncing } = useDynasty()
+  const { dynasties, deleteDynasty, importDynasty, importDynastyFromUrl, importDynastyData, exportDynasty, updateDynasty, migrateDynastyStorage, loading, cloudSyncing } = useDynasty()
   const { user, isPremium, upgradeToPremium, manageSubscription, subscription } = useAuth()
   const { toast } = useToast()
   const [searchParams, setSearchParams] = useSearchParams()
-  const navigate = useNavigate()
   const [upgrading, setUpgrading] = useState(false)
   const [storageSwitchDynasty, setStorageSwitchDynasty] = useState(null)
 
@@ -223,51 +223,35 @@ export default function Home() {
   const duplicateGroups = useMemo(() => findPossibleDuplicates(dynasties, user?.uid), [dynasties, user?.uid])
   const possibleDuplicates = duplicateGroups.reduce((sum, g) => sum + g.length - 1, 0)
 
-  // Effect 1: consume localStorage immediately when ?importCopy=true fires —
-  // does NOT depend on createDynasty so the ref is always set and the payload
-  // always consumed before createDynasty is ready, preventing the old race
-  // where "if (!createDynasty) return" exited without latching the ref and
-  // the effect re-fired (and re-read localStorage) on the next render.
-  const importCopyRanRef = useRef(false)
-  const [pendingCopyData, setPendingCopyData] = useState(null)
+  // "Copy Dynasty" on a share link lands here. Waits for the dynasties already
+  // on this device, so the copy is added to them.
   useEffect(() => {
-    if (searchParams.get('importCopy') !== 'true') return
-    if (importCopyRanRef.current) return
-    importCopyRanRef.current = true
-
-    const raw = localStorage.getItem('dynastyCopyData')
-    localStorage.removeItem('dynastyCopyData')
-    setSearchParams({}, { replace: true })
-    if (!raw) return
-    try {
-      setPendingCopyData(JSON.parse(raw))
-    } catch (err) {
-      console.error('Error parsing dynasty copy data:', err)
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchParams])
-
-  // Effect 2: create dynasty once both pending payload and createDynasty are ready.
-  useEffect(() => {
-    if (!pendingCopyData || !createDynasty) return
-    const data = pendingCopyData
-    setPendingCopyData(null)
-    createDynasty(data)
-      .then((newDynasty) => { if (newDynasty?.id) navigate(`/dynasty/${newDynasty.id}`) })
+    if (loading) return
+    const copy = takeDynastyCopy()
+    if (!copy) return
+    setImporting(true)
+    setImportProgress({ stage: 'starting', message: 'Copying dynasty...', progress: 0 })
+    importDynastyData(copy, setImportProgress)
+      .then(() => toast.success('Dynasty copied.'))
       .catch((error) => {
-        console.error('Error creating copied dynasty:', error)
-        toast.error('Failed to copy dynasty. Please try again.')
+        console.error('Error copying dynasty:', error)
+        toast.error(`Could not copy the dynasty. ${error?.message || 'Please try again.'}`)
+      })
+      .finally(() => {
+        setImporting(false)
+        setImportProgress(null)
       })
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingCopyData, createDynasty])
+  }, [loading])
 
   // A shared dynasty the current user does NOT own. For these, the trash
   // action LEAVES the league rather than deleting it — only the commish
   // (owner) can delete a dynasty (enforced by Firestore rules and the
   // deleteDynasty guard in DynastyContext). Label it honestly so a member
-  // doesn't think they're wiping the whole league.
+  // doesn't think they're wiping the whole league. Only cloud dynasties are
+  // shared: one on this device is deleted for good, whoever it came from.
   const isSharedMember = (dynasty) =>
-    !!user && !!dynasty?.userId && String(dynasty.userId) !== String(user.uid)
+    dynasty?.storageType === 'cloud' && !!user && !!dynasty?.userId && String(dynasty.userId) !== String(user.uid)
 
   const handleDeleteClick = (e, dynasty) => {
     e.preventDefault()

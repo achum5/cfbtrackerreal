@@ -9,6 +9,7 @@ import ShareDynastyModal from './ShareDynastyModal'
 import { useToast } from './ui'
 import { preloadByNavName } from '../routes/lazyPages'
 import { useAuth } from '../context/AuthContext'
+import { holdDynastyCopy } from '../utils/dynastyCopy'
 import { isDynastyBlueprintEnabled } from '../editions'
 import {
   DndContext, MouseSensor, TouchSensor, KeyboardSensor,
@@ -82,7 +83,6 @@ export default function Sidebar({ isOpen, onClose, dynastyId, teamColors, curren
   const currentDynasty = dynastyProp || contextDynasty
   const { isPremium, user } = useAuth()
   const [showShareModal, setShowShareModal] = useState(false)
-  const [copying, setCopying] = useState(false)
 
   // Sidebar reordering (per-device). `navOrder` is the saved name order;
   // `reordering` flips the main nav into drag mode; `locking` drives the
@@ -149,20 +149,16 @@ export default function Sidebar({ isOpen, onClose, dynastyId, teamColors, curren
   }
 
   const handleCopyDynasty = () => {
-    if (!currentDynasty || copying) return
-    setCopying(true)
-
-    const dynastyCopy = { ...currentDynasty }
-    delete dynastyCopy.id
-    delete dynastyCopy.shareCode
-    delete dynastyCopy.isPublic
-    delete dynastyCopy.userId
-    delete dynastyCopy.createdAt
-    delete dynastyCopy.lastModified
-
-    localStorage.setItem('dynastyCopyData', JSON.stringify(dynastyCopy))
-    navigate('/?importCopy=true')
-    setCopying(false)
+    if (!currentDynasty) return
+    if (!user) {
+      // Login sends them back to this page afterwards.
+      try { sessionStorage.setItem('postLoginRedirect', location.pathname) } catch { /* storage unavailable */ }
+      toast.info('Sign in to copy this dynasty.')
+      navigate('/login')
+      return
+    }
+    holdDynastyCopy(currentDynasty)
+    navigate('/')
   }
 
   const pathPrefix = isViewOnly ? `/view/${shareCode}` : `/dynasty/${dynastyId}`
@@ -485,14 +481,13 @@ export default function Sidebar({ isOpen, onClose, dynastyId, teamColors, curren
               <>
                 <button
                   onClick={handleCopyDynasty}
-                  disabled={copying}
                   className="w-full flex items-center justify-center px-3 py-2.5 rounded-md text-sm font-semibold transition-colors disabled:opacity-70 hover:opacity-90"
                   style={{
                     backgroundColor: 'var(--text-primary)',
                     color: 'var(--surface-1)',
                   }}
                 >
-                  {copying ? 'Copying…' : 'Copy Dynasty'}
+                  Copy Dynasty
                 </button>
 
                 <Link

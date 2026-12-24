@@ -146,7 +146,7 @@ import { CFB27_CONFERENCES } from '../data/cfb27Conferences'
 import { CFB27_NIL_BUDGETS } from '../data/cfb27NilBudgets'
 import { normalizeAwardName, COACH_AWARD_KEYS } from '../utils/playerHeal'
 import { getFirstRoundSlotId, getSlotIdFromBowlName, getCFPGameId, CFP_BRACKET_SLOTS, DEFAULT_BOWL_CONFIG, getBowlForSlot, CFP_BRACKET_FLOW, getBracketFlowConfig } from '../data/cfpConstants'
-import { migrateDynastyToEditors, needsEditorsMigration, getMemberTeams, snapshotAllMembersForYear, getCoachNameForUid, canManageMembers, getMemberPhoto, setMemberPhotoValue } from '../data/leagueModel'
+import { migrateDynastyToEditors, needsEditorsMigration, getMemberTeams, snapshotAllMembersForYear, getCoachNameForUid, canManageMembers, getMemberPhoto, setMemberPhotoValue, claimDynasty } from '../data/leagueModel'
 import { migrateDynastyToCoaches, makeCoach, deriveMemberTeamsIndex, getCoaches, getCoachesControlledBy, getCurrentTeamsForControlledCoaches, getActiveCoachForTeam, setCoachSeason, carryForwardControlledCoaches, applyStaffMovesToCoaches, syncCoordinatorCoachesForTeamYear, assignCoachToRole, deriveCoachingStaffNames, reconcileOwnerCoachWithSeasonRecord } from '../data/coachModel'
 import { migrateTeamNameParts } from '../data/teams'
 import { isSameWeek, isSameYear } from '../utils/compareUtils'
@@ -8130,6 +8130,17 @@ export function DynastyProvider({ children }) {
     return Math.max(toMs(d?.updatedAt), toMs(d?.lastModified))
   }
 
+  // The dynasties on this device, for a save that adds one. Always read fresh:
+  // another tab may have saved since this one loaded. A failed read comes back
+  // empty, and saving after that would wipe everything else on the device.
+  const readDeviceDynasties = async () => {
+    const stored = await withTimeout(indexedDBStorage.getDynasties(), 10000, 'Reading local dynasties') || []
+    if (stored.length === 0 && dynasties.some(d => d.storageType !== 'cloud')) {
+      throw new Error('Could not read the dynasties saved on this device. Reload the page and try again.')
+    }
+    return stored
+  }
+
   // Helper to find dynasty by ID - checks state first (both local + cloud), then IndexedDB as fallback
   // This ensures cloud dynasties work even if user's premium expired (read-only mode)
   // Also returns the dynasty's storage type for proper routing
@@ -10855,16 +10866,13 @@ export function DynastyProvider({ children }) {
 
       // Immediately save to IndexedDB before updating state
       // IMPORTANT: Only save local dynasties to IndexedDB (filter out cloud ones)
-      const existingLocalDynasties = dynasties.filter(d => d.storageType !== 'cloud')
-      const updatedLocalDynasties = [...existingLocalDynasties, newDynasty]
+      const updatedLocalDynasties = [...await readDeviceDynasties(), newDynasty]
       if (seededPlayers.length > 0) await report(`Saving ${seededPlayers.length.toLocaleString()} players…`, 55)
       await indexedDBStorage.saveDynasties(updatedLocalDynasties)
       await report('Finalizing…', 98)
 
       // Update state with all dynasties (local + cloud)
-      const updatedDynasties = [...dynasties, newDynasty]
-
-      setDynasties(updatedDynasties)
+      setDynasties(prev => [...prev, newDynasty])
       setCurrentDynasty(newDynasty)
       return newDynasty
     }
@@ -20138,7 +20146,7 @@ export function DynastyProvider({ children }) {
       return merged
     }
     // A cloud dynasty's feed is never on `target`, so compare with the server's.
-    const isCloud = socialIsCloud(target, dynastyId)
+    const isCloud = target.storageType === 'cloud'
     let liveFeed = target.socialFeedByYear
     let liveRecaps = target.weekRecapsByYear
     if (isCloud) {
@@ -20274,7 +20282,7 @@ export function DynastyProvider({ children }) {
       // diff against the CURRENT live roster) and instead does a full
       // rewrite with deleteOrphans, so anything live has that the backup
       // doesn't is actually removed.
-      if (socialIsCloud(target, dynastyId)) {
+      if (target.storageType === 'cloud') {
         const { weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers, ...rest } = updates
         const keep = new Set((rest.games || []).map(g => String(g?.id)))
         const removedGames = rest.games ? (target.games || []).filter(g => g?.id != null && !keep.has(String(g.id))) : []
@@ -21026,7 +21034,6 @@ export function DynastyProvider({ children }) {
     // This ensures the imported dynasty is a completely separate entity
     const {
       id: oldId,
-      userId: oldUserId,
       lastModified: oldLastModified,
       createdAt: oldCreatedAt,
       shareCode: oldShareCode,
@@ -21034,8 +21041,9 @@ export function DynastyProvider({ children }) {
       googleSheetsByTeam: oldGoogleSheets,
       favorite: oldFavorite, // Don't carry over starred status
       _scoutStaffData: importedScoutStaffData, // legacy backups only; migrated onto scoutStaff below
-      ...cleanDynastyData
+      ...importedFields
     } = dynastyData
+    let cleanDynastyData = importedFields
 
     // Legacy backups stored Scout Staff config under _scoutStaffData (a separate
     // local IndexedDB store). It now lives on dynasty.scoutStaff, so lift an old
@@ -21096,6 +21104,9 @@ export function DynastyProvider({ children }) {
       }
     }
 
+    // The copy belongs to the importer alone.
+    cleanDynastyData = claimDynasty(cleanDynastyData, importerUid)
+
     // Save the dynasty using createDynasty logic
     const useLocalStorage = !storageService.isPremium()
 
@@ -21113,8 +21124,7 @@ export function DynastyProvider({ children }) {
         storageType: 'local'
       }
 
-      const currentDynasties = await indexedDBStorage.getDynasties() || []
-      const updatedDynasties = [...currentDynasties, importedDynasty]
+      const updatedDynasties = [...await readDeviceDynasties(), importedDynasty]
 
       // CRITICAL: Apply migrations to all dynasties (including the imported one)
       // This ensures roster data, movements, and tid structures are properly set up
@@ -21122,7 +21132,7 @@ export function DynastyProvider({ children }) {
       const migratedDynasties = applyMigrations(updatedDynasties)
 
       await indexedDBStorage.saveDynasties(migratedDynasties)
-      setDynasties(migratedDynasties)
+      setDynasties(prev => [...migratedDynasties, ...prev.filter(d => d.storageType === 'cloud')])
 
       reportProgress('complete', 'Import complete!', 100)
     } else {
@@ -21399,6 +21409,10 @@ export function DynastyProvider({ children }) {
       reader.readAsText(jsonFile)
     })
   }
+
+  /** Import a dynasty that is already loaded, e.g. one opened from a share link. */
+  const importDynastyData = (dynastyData, onProgress = null) =>
+    processImportData(dynastyData, (stage, message, progress, detail = null) => onProgress?.({ stage, message, progress, detail }))
 
   /**
    * Import a dynasty from a URL (e.g., Dropbox, GitHub raw)
@@ -22810,6 +22824,7 @@ export function DynastyProvider({ children }) {
     exportDynasty,
     importDynasty,
     importDynastyFromUrl,
+    importDynastyData,
     processHonorPlayers,
     analyzeDocumentSize,
     optimizeDocumentSize,
