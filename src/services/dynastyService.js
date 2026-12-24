@@ -2361,6 +2361,34 @@ export async function getSocialFeedSubcollection(dynastyId, options = {}) {
   }
 }
 
+/**
+ * Move a social feed that ended up on the main dynasty doc into its own
+ * collection, then take it off the main doc, which is capped at 1 MiB. Weeks
+ * the collection already has win. Safe to repeat; throws without clearing
+ * anything if a read or write fails.
+ */
+export async function migrateSocialFeedToSubcollection(dynastyId, legacyFeed) {
+  const existing = await getSocialFeedSubcollection(dynastyId, { serverFirst: true })
+  const writes = []
+  for (const [yearKey, byWeek] of Object.entries(legacyFeed || {})) {
+    const year = Number(yearKey)
+    if (!Number.isFinite(year)) continue
+    for (const [weekKey, posts] of Object.entries(byWeek || {})) {
+      if (!Array.isArray(posts) || posts.length === 0 || (existing[year] && weekKey in existing[year])) continue
+      const week = Number.isFinite(Number(weekKey)) ? Number(weekKey) : weekKey
+      const batch = writeBatch(db)
+      batch.set(
+        doc(db, DYNASTIES_COLLECTION, dynastyId, SOCIAL_FEED_SUBCOLLECTION, socialFeedDocId(year, week)),
+        sanitizeForFirestore({ year, week, posts, updatedAt: Date.now() }),
+      )
+      writes.push(commitBatch(batch))
+    }
+  }
+  await Promise.all(writes)
+  await waitForPendingWrites(db)
+  await updateDoc(doc(db, DYNASTIES_COLLECTION, dynastyId), { socialFeedByYear: deleteField(), socialUpdatedAt: Date.now() })
+}
+
 /** Write the imported universe as immutable shards (replaces any prior import). */
 export async function saveSocialCharacterShards(dynastyId, charactersById) {
   const entries = Object.entries(charactersById || {})

@@ -61,7 +61,8 @@ import {
   clearSocialCharacterOverrides,
   saveSocialCharacterOverrides,
   getSocialCharactersSubcollection,
-  migrateOrphanedSocialFeedDoc
+  migrateOrphanedSocialFeedDoc,
+  migrateSocialFeedToSubcollection
 } from '../services/dynastyService'
 import {
   PER_YEAR_FIELDS,
@@ -7922,7 +7923,7 @@ export function DynastyProvider({ children }) {
   // and the user starts seeing resource-exhausted errors in console.
   // Once per session per dynasty is the right cadence — a permanent failure
   // requires a code fix anyway.
-  const migrationsAttemptedRef = useRef({ recaps: new Set(), seasonal: new Set(), recruitingDatabase: new Set(), teamsByYearDuplicates: new Set(), teamFuture: new Set(), seasonTeamShards: new Set(), socialFeedOrphan: new Set() })
+  const migrationsAttemptedRef = useRef({ recaps: new Set(), seasonal: new Set(), recruitingDatabase: new Set(), teamsByYearDuplicates: new Set(), teamFuture: new Set(), seasonTeamShards: new Set(), socialFeedOrphan: new Set(), socialFeedOnMainDoc: new Set() })
   // Mirror of currentDynasty?.id readable from the dynasties listener
   // closure without forcing the listener to re-subscribe every time the
   // user opens a different dynasty. Keeping this listener stable across
@@ -8236,6 +8237,17 @@ export function DynastyProvider({ children }) {
     return dynasty?.players || []
   }
 
+  // "Restore from Backup" used to write the whole social feed onto the main doc,
+  // where nothing reads it and it can push the doc over its 1 MiB cap.
+  const moveSocialFeedOffMainDoc = (dynasty) => {
+    const tried = migrationsAttemptedRef.current.socialFeedOnMainDoc
+    if (Object.keys(dynasty.socialFeedByYear || {}).length === 0 || tried.has(dynasty.id)) return
+    tried.add(dynasty.id)
+    migrateSocialFeedToSubcollection(dynasty.id, dynasty.socialFeedByYear).catch(err => {
+      console.warn(`[social feed migration] failed for ${dynasty.id}:`, err?.code || err?.message || err)
+    })
+  }
+
   // Lazy load subcollection data for a cloud dynasty on demand
   // This reduces Firestore reads by only loading data when user opens a dynasty
   const loadDynastyData = async (dynastyId) => {
@@ -8491,6 +8503,7 @@ export function DynastyProvider({ children }) {
           console.warn(`[recap migration] failed for ${dynastyId}:`, err?.code || err?.message || err)
         })
       }
+      moveSocialFeedOffMainDoc(dynasty)
 
       // Rehydrate seasonal fields — same merge-then-migrate pattern as
       // the listener's path. Sub wins per-(field, year) on overlap so
@@ -9783,6 +9796,7 @@ export function DynastyProvider({ children }) {
                 console.warn(`[recap migration] failed for ${dynasty.id}:`, err?.code || err?.message || err)
               })
             }
+            moveSocialFeedOffMainDoc(dynasty)
 
             // Season-scoped fields: same merge-then-migrate pattern as
             // weekRecaps. The season subcollection holds every per-year
@@ -20011,6 +20025,23 @@ export function DynastyProvider({ children }) {
     return { success: true, added, total: merged.length, sourceCount: srcPlayers.length }
   }
 
+  // Recaps, the social universe and the Recruiting Database have their own cloud
+  // collections. updateDynasty doesn't route them there: it would put them on the
+  // main doc, which is capped at 1 MiB.
+  const saveOffMainDocFields = async (dynastyId, { weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers }) => {
+    const eachWeek = (byYear, save) => Object.entries(byYear || {}).flatMap(([year, byWeek]) =>
+      Object.entries(byWeek || {}).map(([week, value]) => save(Number(year), Number.isFinite(Number(week)) ? Number(week) : week, value)))
+    await Promise.all([
+      ...eachWeek(weekRecapsByYear, (year, week, recap) => recap?.text && Number.isFinite(week) && saveWeekRecapToSubcollection(dynastyId, year, week, recap)),
+      ...eachWeek(socialFeedByYear, (year, week, posts) => Array.isArray(posts) && posts.length > 0 && saveSocialFeedToSubcollection(dynastyId, year, week, posts)),
+    ])
+    if (Object.keys(socialCharacters || {}).length > 0) {
+      await clearSocialCharacterOverrides(dynastyId)
+      await saveSocialCharacterShards(dynastyId, socialCharacters)
+    }
+    if (recruitingDatabasePlayers?.length > 0) await saveRecruitingDatabaseSubcollection(dynastyId, recruitingDatabasePlayers)
+  }
+
   // Restore from a downloaded backup file (exportDynasty's own JSON output)
   // back INTO the current, live dynasty — as opposed to importDynasty, which
   // always creates a brand-new, separate dynasty from a file. Same safety
@@ -20106,8 +20137,28 @@ export function DynastyProvider({ children }) {
       }
       return merged
     }
-    const socialFeedByYear = fillNestedGaps(backup.socialFeedByYear, target.socialFeedByYear)
-    const weekRecapsByYear = fillNestedGaps(backup.weekRecapsByYear, target.weekRecapsByYear)
+    // A cloud dynasty's feed is never on `target`, so compare with the server's.
+    const isCloud = socialIsCloud(target, dynastyId)
+    let liveFeed = target.socialFeedByYear
+    let liveRecaps = target.weekRecapsByYear
+    if (isCloud) {
+      try {
+        [liveFeed, liveRecaps] = await Promise.all([
+          getSocialFeedSubcollection(dynastyId, { serverFirst: true }),
+          getWeekRecapsSubcollection(dynastyId, { serverFirst: true }),
+        ])
+        // Older dynasties can still have recaps on the main doc.
+        liveRecaps = { ...liveRecaps }
+        for (const [year, byWeek] of Object.entries(target.weekRecapsByYear || {})) {
+          liveRecaps[year] = { ...byWeek, ...liveRecaps[year] }
+        }
+      } catch (err) {
+        console.error('[restoreDynastyFromBackup] could not read the current recaps and posts:', err)
+        return { success: false, error: 'Could not check what this dynasty already has. Nothing was changed. Try again.' }
+      }
+    }
+    const socialFeedByYear = fillNestedGaps(backup.socialFeedByYear, liveFeed)
+    const weekRecapsByYear = fillNestedGaps(backup.weekRecapsByYear, liveRecaps)
     const allAmericansByYear = fillGaps(backup.allAmericansByYear, target.allAmericansByYear)
     const awardsByYear = fillGaps(backup.awardsByYear, target.awardsByYear)
 
@@ -20119,21 +20170,25 @@ export function DynastyProvider({ children }) {
       // updateDynasty routes full players/games arrays correctly for both
       // tiers (subcollection for cloud, inline for local). Both unions
       // INCLUDE every existing target record, so cloud's orphan-cleanup path
-      // never finds anything to delete either way. The other fields are
-      // already-established main-doc/subcollection fields updateDynasty
-      // routes on its own (see OFF_MAIN_DOC), so handing it the merged
-      // objects is enough — no separate write path needed here.
+      // never finds anything to delete either way.
+      if (isCloud) {
+        const added = (merged, live) => Object.fromEntries(Object.entries(merged).map(([year, byWeek]) =>
+          [year, Object.fromEntries(Object.entries(byWeek).filter(([week, v]) => v !== live?.[year]?.[week]))]))
+        await saveOffMainDocFields(dynastyId, {
+          socialFeedByYear: added(socialFeedByYear, liveFeed),
+          weekRecapsByYear: added(weekRecapsByYear, liveRecaps),
+        })
+      }
       await updateDynasty(dynastyId, {
         players: mergedPlayers,
         games: mergedGamesResult,
-        socialFeedByYear,
-        weekRecapsByYear,
+        ...(isCloud ? {} : { socialFeedByYear, weekRecapsByYear }),
         allAmericansByYear,
         awardsByYear,
       })
     } catch (err) {
       console.error('[restoreDynastyFromBackup] write failed:', err)
-      return { success: false, error: 'Failed while writing the restored data into this dynasty.' }
+      return { success: false, error: err?.message || 'Failed while writing the restored data into this dynasty.' }
     }
 
     return { success: true, playersAdded, gamesAdded, extraFieldsFilled, playersTotal: mergedPlayers.length, gamesTotal: mergedGamesResult.length }
@@ -20219,10 +20274,18 @@ export function DynastyProvider({ children }) {
       // diff against the CURRENT live roster) and instead does a full
       // rewrite with deleteOrphans, so anything live has that the backup
       // doesn't is actually removed.
-      await updateDynasty(dynastyId, updates, { forceOverwrite: true })
+      if (socialIsCloud(target, dynastyId)) {
+        const { weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers, ...rest } = updates
+        const keep = new Set((rest.games || []).map(g => String(g?.id)))
+        const removedGames = rest.games ? (target.games || []).filter(g => g?.id != null && !keep.has(String(g.id))) : []
+        await updateDynasty(dynastyId, rest, { forceOverwrite: true, confirmedRemovals: { gameIds: removedGames.map(g => g.id) } })
+        await saveOffMainDocFields(dynastyId, { weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers })
+      } else {
+        await updateDynasty(dynastyId, updates, { forceOverwrite: true })
+      }
     } catch (err) {
       console.error('[restoreDynastyFromBackupReplace] write failed:', err)
-      return { success: false, error: 'Failed while writing the restored data into this dynasty.' }
+      return { success: false, error: err?.message || 'Failed while writing the restored data into this dynasty.' }
     }
 
     return {
