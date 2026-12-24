@@ -156,8 +156,7 @@ export default function TeamEditModal({
     if (!canSave) return
     setSaving(true)
     try {
-      const tasks = []
-
+      // One after the other: both change the same team.
       if (infoChanged) {
         const info = {}
         if (autoRecord) {
@@ -179,32 +178,27 @@ export default function TeamEditModal({
           }
         }
         if (Object.keys(info).length > 0) {
-          tasks.push(
-            saveTeamYearInfo(currentDynasty.id, team?.abbr, year, info)
-              .then(() => onSavedInfo?.(info))
-          )
+          await saveTeamYearInfo(currentDynasty.id, team?.abbr, year, info)
+          onSavedInfo?.(info)
         }
       }
 
       if (brandingChanged) {
-        tasks.push((async () => {
-          const result = await updateTeambuilderTeam(currentDynasty.id, tid, {
-            name: name.trim(),
-            teamName: teamName.trim(),
-            nickname: nickname.trim(),
-            abbreviation: abbr.toUpperCase(),
-            primaryColor: primary,
-            secondaryColor: secondary,
-            logoUrl,
-          })
-          if (!result?.success) {
-            throw new Error(result?.message || 'Failed to update team')
-          }
-          onSavedBranding?.({ name: name.trim(), abbr: abbr.toUpperCase() })
-        })())
+        const result = await updateTeambuilderTeam(currentDynasty.id, tid, {
+          name: name.trim(),
+          teamName: teamName.trim(),
+          nickname: nickname.trim(),
+          abbreviation: abbr.toUpperCase(),
+          primaryColor: primary,
+          secondaryColor: secondary,
+          logoUrl,
+        })
+        if (!result?.success) {
+          throw new Error(result?.message || 'Failed to update team')
+        }
+        onSavedBranding?.({ name: name.trim(), abbr: abbr.toUpperCase() })
       }
 
-      await Promise.all(tasks)
       toast.success('Saved')
       onClose()
     } catch (err) {

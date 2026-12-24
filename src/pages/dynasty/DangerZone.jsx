@@ -1,13 +1,13 @@
 import { useState, useRef, useEffect } from 'react'
 import { useParams, Link } from 'react-router-dom'
-import { useDynasty, propagateCFPWinner, GAME_TYPES, isPlayerOnRoster, rebuildRankByWeekFromCurrentState, syncGameRanksFromRankByWeek, getCustomConferencesForYear, getPlayerClassForYear, getRecruitingCommitments, computeScheduleDiff, applyScheduleDiff, getScheduleForTeam } from '../../context/DynastyContext'
+import { useDynasty, propagateCFPWinner, GAME_TYPES, isPlayerOnRoster, migrateRanksToRankByWeek, removeGameStats, syncGameRanksFromRankByWeek, getPlayerClassForYear, getRecruitingCommitments, computeScheduleDiff, applyScheduleDiff, getScheduleForTeam } from '../../context/DynastyContext'
 import { useAuth } from '../../context/AuthContext'
 import { useToast } from '../../components/ui/Toast'
 import { useConfirm } from '../../components/ui/ConfirmDialog'
 import { useTeamColors } from '../../hooks/useTeamColors'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { getTeamName } from '../../data/teamAbbreviations'
-import { TEAMS, getOriginalTeamAbbr, getTidFromAbbr, getAbbrFromTid, resolveTid, getUserTeamTid, addCareerEntry } from '../../data/teamRegistry'
+import { TEAMS, getOriginalTeamAbbr, getTidFromAbbr, getAbbrFromTid, resolveTid, getUserTeamTid } from '../../data/teamRegistry'
 import { getTeamConference } from '../../data/conferenceTeams'
 import { storageService, STORAGE_TIER, indexedDBStorage } from '../../services/storage'
 import { swapBoxScoreTeams, hasAnyPlayerStats, hasAnyTeamStats } from '../../utils/boxScoreHelpers'
@@ -15,6 +15,11 @@ import TeambuilderEditModal from '../../components/TeambuilderEditModal'
 import { SEED_TO_SLOT, getCFPGameId, DEFAULT_BOWL_CONFIG, getBowlForSlot } from '../../data/cfpConstants'
 import { findMatchingPlayer, normalizePlayerName } from '../../utils/playerMatching'
 import { findDuplicatePlayerGroups, mergeDuplicatePlayers, playedForDifferentTeams, repointMergedPlayers } from '../../utils/playerMerge'
+import { findGhostYears, removeRosterYears } from '../../utils/ghostYears'
+import { buildCfb27Reset } from '../../utils/cfb27Reset'
+import { findDuplicateGames } from '../../utils/duplicateGames'
+import { buildNcaa11Migration } from '../../utils/ncaa11'
+import { winnerTidByScore, undoIdClashes } from '../../utils/cfpRepair'
 import { migrateDynastyToV2 } from '../../data/migrateDynastyV2'
 import { buildIntegrityReport, formatIntegrityReport } from '../../utils/integrityReport'
 import { syncDerivedFieldsFromV2 } from '../../data/rosterModel'
@@ -36,50 +41,13 @@ import { doc, getDocFromServer, collection, getDocsFromServer } from 'firebase/f
 import { db } from '../../config/firebase'
 import { saveWeeklyGamesChanges } from '../../services/dynastyService'
 
-// ── NCAA 11 (2010-era) conference alignment ─────────────────────────────────
-// Used by the "Migrate to NCAA 11" tool so dynasties built from older-game
-// rosters (NCAA 11 on PS2/Xbox360) match that season's conferences instead of
-// the modern 2024-25 default. Conference names reuse the app's canonical
-// labels where the conference still exists (so logos / championships keep
-// working); Big East and WAC are revived for this era. Teams that did not
-// exist as FBS programs in 2010 (e.g. DEL, APP, CHAR, JMU, ODU, SHSU, KENN,
-// LIB, GASO, GSU, JKST, CCU, TXST, USA, UTSA, MZST, MASS) are intentionally
-// left unassigned — they show under "Other" rather than forcing the user to
-// place phantom teams.
-const NCAA11_CONFERENCES = {
-  'ACC': ['BC', 'CLEM', 'DUKE', 'FSU', 'GT', 'UMD', 'MIA', 'UNC', 'NCST', 'UVA', 'VT', 'WAKE'],
-  'Big East': ['UC', 'CONN', 'LOU', 'PITT', 'RUTG', 'USF', 'SYR', 'WVU'],
-  'Big 12': ['BU', 'COLO', 'ISU', 'KU', 'KSU', 'MIZ', 'NEB', 'OU', 'OKST', 'TEX', 'TAMU', 'TTU'],
-  'Big Ten': ['ILL', 'IU', 'IOWA', 'MICH', 'MSU', 'MINN', 'NU', 'OSU', 'PSU', 'PUR', 'WIS'],
-  'Conference USA': ['ECU', 'UAB', 'UCF', 'UH', 'MRSH', 'MEM', 'RICE', 'SMU', 'USM', 'TULN', 'TLSA', 'UTEP'],
-  'Independent': ['ND', 'NAVY', 'ARMY'],
-  'MAC': ['AKR', 'BALL', 'BGSU', 'BUFF', 'CMU', 'EMU', 'KENT', 'M-OH', 'NIU', 'OHIO', 'TEM', 'TOL', 'WMU'],
-  'Mountain West': ['AFA', 'BYU', 'CSU', 'UNM', 'SDSU', 'TCU', 'UTAH', 'WYO', 'UNLV'],
-  'Pac-12': ['ARIZ', 'ASU', 'CAL', 'ORE', 'ORST', 'STAN', 'UCLA', 'USC', 'WASH', 'WSU'],
-  'SEC': ['BAMA', 'ARK', 'AUB', 'FLA', 'UGA', 'UK', 'LSU', 'MISS', 'MSST', 'SCAR', 'UT', 'VAN'],
-  'Sun Belt': ['ARST', 'FAU', 'FIU', 'MTSU', 'UNT', 'TROY', 'UL', 'ULM', 'WKU'],
-  'WAC': ['BOIS', 'FRES', 'HAW', 'IDHO', 'LT', 'NEV', 'NMSU', 'SJSU', 'USU'],
-}
-
-// Idaho Vandals — dropped to FCS after the NCAA 11 era, so the team has no
-// slot in the modern registry. The migration injects it into dynasty.teams at
-// a fresh tid (it is NOT added to the global TEAMS list, so modern dynasties
-// stay clean). Colors: Vandal Gold (#B3A369) and black.
-const IDAHO_TEAM = {
-  abbr: 'IDHO',
-  name: 'Idaho Vandals',
-  primaryColor: '#B3A369',
-  secondaryColor: '#000000',
-  logo: 'https://i.imgur.com/Fk9sVs0.png',
-}
-
 // Firestore's per-document cap, and the size the storage report starts
 // warning at (90%).
 const FIRESTORE_DOC_CAP_BYTES = 1024 * 1024
 const SEASON_DOC_WARN_BYTES = Math.round(FIRESTORE_DOC_CAP_BYTES * 0.9)
 
 export default function DangerZone() {
-  const { currentDynasty, dynasties, analyzeDocumentSize, optimizeDocumentSize, migrateToSubcollections, migrateConferencesToPerTeam, updateDynasty, updateTeambuilderTeam, exportDynasty, isViewOnly, syncAllPlayersStats, saveWeekRecap, deleteWeekRecap, addGame, recoverRecruitData, recoverRosterData, restoreDynastyFromBackup, restoreDynastyFromBackupReplace } = useDynasty()
+  const { currentDynasty, dynasties, analyzeDocumentSize, optimizeDocumentSize, migrateToSubcollections, migrateConferencesToPerTeam, updateDynasty, updateTeambuilderTeam, exportDynasty, isViewOnly, syncAllPlayersStats, saveWeekRecap, deleteWeekRecap, addGame, deleteGame, recoverRecruitData, recoverRosterData, restoreDynastyFromBackup, restoreDynastyFromBackupReplace } = useDynasty()
   const { user } = useAuth()
   const { toast } = useToast()
   const { confirm } = useConfirm()
@@ -841,27 +809,9 @@ export default function DangerZone() {
     }
   }
 
-  // Remove "ghost" roster years: seasons a player is still rostered AFTER a
-  // recorded departure they never returned from. Past builds of the season
-  // advance only consulted the Players Leaving list (not movementByYear), so
-  // players whose departure lived only in movement records — Draft Results
-  // rounds, player-editor transfers/graduations — got carried forward again
-  // ("my players who would have left ended up just coming back"). The
-  // advance is fixed; this repairs dynasties that already have the ghosts.
-  //
-  // Departure/return is judged by MOVEMENT records only — teamsByYear can't
-  // vouch for a return here because the ghost years ARE the false evidence.
-  // Only member-controlled teams are touched, and the class/OVR/dev-trait
-  // per-year entries written alongside a ghost year are cleaned with it.
+  // Remove "ghost" roster years: seasons a player is still rostered after a
+  // recorded departure he never returned from. See utils/ghostYears.js.
   const handleRemoveResurrected = async () => {
-    const ok = await confirm({
-      title: 'Remove returned departures?',
-      message: 'This removes roster years that a departed player (graduated, drafted, transferred out) wrongly got back after advancing the season. Players who truly returned via a recorded recommit or transfer-in are kept. Export a backup first if you want a safety net. Continue?',
-      confirmLabel: 'Remove Ghost Years',
-      variant: 'danger',
-    })
-    if (!ok) return
-
     setRemoveResurrectedStatus('running')
     try {
       const memberTids = new Set()
@@ -878,73 +828,29 @@ export default function DangerZone() {
       }
 
       const toTid = (v) => v == null ? null : (typeof v === 'number' ? v : getTidFromAbbr(v, currentDynasty))
-      const DEP_TYPES = new Set(['departure', 'entered_portal', 'transferred_out', 'graduated', 'declared_for_draft', 'encouraged_to_transfer'])
-      const ARR_TYPES = new Set(['arrival', 'recommit', 'recommitted', 'recruited', 'transfer', 'portal_in', 'added'])
-      const V2_DEP_SHAPES = new Set(['transfer_out', 'graduated', 'pro_draft'])
-      const V2_ARR_SHAPES = new Set(['recruit', 'transfer_in', 'walk_on', 'juco'])
-
-      // Earliest departure from homeTid with no later movement-recorded
-      // return. Returns null when the player never left or came back.
-      const unresolvedDepartureYear = (player, homeTid) => {
-        const entries = []
-        for (const [y, m] of Object.entries(player.movementByYear || {})) entries.push([Number(y), m])
-        for (const m of (Array.isArray(player.movements) ? player.movements : [])) entries.push([Number(m?.year), m])
-        let dep = null
-        for (const [y, m] of entries) {
-          if (!Number.isFinite(y)) continue
-          const isDep = (m?.type && DEP_TYPES.has(m.type)) || (m?.departure && V2_DEP_SHAPES.has(m.departure))
-          if (!isDep) continue
-          // A transfer_out whose destination is THIS team is an arrival
-          // mis-stored by an import, not a departure from us.
-          if (m?.departure === 'transfer_out' && toTid(m?.toTid) === homeTid) continue
-          if (dep == null || y < dep) dep = y
-        }
-        if (dep == null) return null
-        const returned = entries.some(([y, m]) => {
-          if (!Number.isFinite(y) || y <= dep) return false
-          if (m?.type && ARR_TYPES.has(m.type)) return true
-          if (m?.arrival && V2_ARR_SHAPES.has(m.arrival)) return true
-          return false
-        })
-        return returned ? null : dep
-      }
-
-      let strippedPlayers = 0, strippedYears = 0
-      const sampleNames = []
-      const updated = (currentDynasty.players || []).map(player => {
-        if (player.isHonorOnly || player.isRecruit) return player
-        const tby = { ...(player.teamsByYear || {}) }
-        const cls = { ...(player.classByYear || {}) }
-        const ovr = { ...(player.overallByYear || {}) }
-        const dev = { ...(player.devTraitByYear || {}) }
-        let changed = false
-        for (const [yStr, v] of Object.entries(player.teamsByYear || {})) {
-          const y = Number(yStr)
-          if (!Number.isFinite(y)) continue
-          const tid = toTid(v)
-          if (tid == null || !memberTids.has(tid)) continue
-          const dep = unresolvedDepartureYear(player, tid)
-          if (dep == null || y <= dep) continue
-          delete tby[yStr]
-          delete cls[yStr]
-          delete ovr[yStr]
-          delete dev[yStr]
-          changed = true
-          strippedYears++
-        }
-        if (!changed) return player
-        strippedPlayers++
-        if (sampleNames.length < 8 && player.name) sampleNames.push(player.name)
-        return { ...player, teamsByYear: tby, classByYear: cls, overallByYear: ovr, devTraitByYear: dev }
-      })
-
-      if (strippedPlayers === 0) {
+      const ghosts = findGhostYears(currentDynasty, memberTids, toTid)
+      if (ghosts.length === 0) {
         setRemoveResurrectedStatus({ success: true, message: 'No ghost roster years found — no departed player is still on a later roster.' })
         return
       }
+
+      const ok = await confirm({
+        title: `Remove ${ghosts.length} player${ghosts.length === 1 ? '' : 's'} from later rosters?`,
+        message: `These players have a recorded departure, but are still on your roster in the seasons shown and never played in them. Those roster years will be removed, with the class, OVR and dev trait saved for them. Export a backup first if you want a safety net.\n\n${ghosts.map(g => `${g.name} (${g.years.join(', ')})`).join('\n')}`,
+        confirmLabel: 'Remove Ghost Years',
+        variant: 'danger',
+      })
+      if (!ok) {
+        setRemoveResurrectedStatus(null)
+        return
+      }
+
+      const yearsByPid = new Map(ghosts.map(g => [g.pid, g.years]))
+      const updated = (currentDynasty.players || []).map(p =>
+        yearsByPid.has(p?.pid) ? removeRosterYears(p, yearsByPid.get(p.pid)) : p)
       await updateDynasty(currentDynasty.id, { players: updated })
-      const names = sampleNames.length ? ` (${sampleNames.join(', ')}${strippedPlayers > sampleNames.length ? ', …' : ''})` : ''
-      setRemoveResurrectedStatus({ success: true, message: `Removed ${strippedYears} ghost roster year(s) from ${strippedPlayers} player(s)${names}. Reload to see the corrected roster.` })
+      const removedYears = ghosts.reduce((sum, g) => sum + g.years.length, 0)
+      setRemoveResurrectedStatus({ success: true, message: `Removed ${removedYears} ghost roster year(s) from ${ghosts.length} player(s). Reload to see the corrected roster.` })
     } catch (error) {
       setRemoveResurrectedStatus({ success: false, message: 'Repair failed: ' + (error?.message || 'unknown error') })
     }
@@ -1144,7 +1050,7 @@ export default function DangerZone() {
     setClearRosterStatus('running')
     try {
       const remaining = players.filter(p => !removePids.has(p.pid))
-      await updateDynasty(currentDynasty.id, { players: remaining })
+      await updateDynasty(currentDynasty.id, { players: remaining }, { confirmedRemovals: { pids: [...removePids] } })
       setClearRosterStatus({ success: true, message: `Cleared ${removePids.size} player(s). Re-import via the Enter Roster task (use its Edit button).` })
     } catch (error) {
       setClearRosterStatus({ success: false, message: 'Clear failed: ' + error.message })
@@ -1181,36 +1087,8 @@ export default function DangerZone() {
 
     setResetCfb27Status('running')
     try {
-      const teams = currentDynasty?.teams || {}
-      const clearedTeams = {}
-      for (const [tid, team] of Object.entries(teams)) {
-        clearedTeams[tid] = {
-          ...team,
-          byYear: {},
-          pendingUserId: null,
-          coachPosition: team.userId ? team.coachPosition : null,
-        }
-      }
-
-      await updateDynasty(currentDynasty.id, {
-        players: [],
-        games: [],
-        teams: clearedTeams,
-        currentWeek: 0,
-        currentPhase: 'preseason',
-        playersOfWeekByYear: {},
-        heismanWatchByYear: {},
-        allAmericansByYear: {},
-        awardsByYear: {},
-        cfpSeedsByYear: {},
-        cfpSeedsByYearTid: {},
-        cfpBowlConfigByYear: {},
-        draftResultsByTeamYear: {},
-        coachOffers: [],
-        newJobData: null,
-        playersLeavingByYear: {},
-        playersLeavingByTeamYear: {},
-      })
+      const { updates, options } = buildCfb27Reset(currentDynasty)
+      await updateDynasty(currentDynasty.id, updates, options)
       setResetCfb27Status({ success: true, message: 'All CFB27 sync data cleared. Use "Advance Week" with the correct save file to rebuild.' })
     } catch (error) {
       setResetCfb27Status({ success: false, message: 'Reset failed: ' + error.message })
@@ -1311,15 +1189,10 @@ export default function DangerZone() {
   }
 
   // Re-align an entire dynasty to the NCAA 11 (2010-era) conference layout and
-  // add the Idaho Vandals to the WAC. Writes the alignment directly into the
-  // dynasty's bulk conference store (customConferencesByYear) so it bypasses
-  // the Conference Realignment modal's "place every team" requirement. Best
-  // run on a brand-new dynasty before games are entered.
+  // add the Idaho Vandals to the WAC. See utils/ncaa11.js. Best run on a
+  // brand-new dynasty before games are entered.
   const handleMigrateToNCAA11 = async () => {
     if (!currentDynasty) return
-    const startYear = Number(currentDynasty.startYear) || 2024
-    const currentYear = Number(currentDynasty.currentYear) || startYear
-
     const ok = await confirm({
       title: 'Migrate this dynasty to NCAA 11?',
       message: `Re-aligns every conference to the 2010 NCAA 11 layout (revives the Big East and WAC, restores the old Big 12 / Pac-12 / Mountain West) and adds the Idaho Vandals to the WAC.${playAsIdaho ? ' Your controlled team is switched to the Idaho Vandals.' : ''} It also clears ${playAsIdaho ? "the auto-seeded roster" : "your team's auto-seeded roster"} so you can import a fresh roster from the old game. Best run on a brand-new dynasty before entering games. Programs that were not FBS in 2010 (App State, Delaware, Charlotte, UTSA, etc.) are removed from the dynasty entirely. This cannot be undone automatically.`,
@@ -1330,127 +1203,8 @@ export default function DangerZone() {
 
     setNcaa11Status('running')
     try {
-      const teams = { ...(currentDynasty.teams || {}) }
-
-      // 1. Inject Idaho if it isn't already present (match by abbr).
-      let idahoTid = Object.keys(teams).find(tid => teams[tid]?.abbr === IDAHO_TEAM.abbr)
-      if (!idahoTid) {
-        const maxTid = Object.keys(teams).reduce((m, tid) => Math.max(m, Number(tid) || 0), 0)
-        idahoTid = String(Math.max(maxTid + 1, 142))
-        teams[idahoTid] = {
-          ...IDAHO_TEAM,
-          tid: Number(idahoTid),
-          byYear: {},
-          isCustom: true,
-        }
-      }
-      idahoTid = String(idahoTid)
-
-      // Determine the controlled team up front so we never delete it.
-      const oldUserTid = getUserTeamTid(currentDynasty)
-      const oldPosition = (oldUserTid && teams[oldUserTid]?.coachPosition)
-        || currentDynasty.coachPosition || 'HC'
-      const controlledTid = playAsIdaho ? idahoTid : (oldUserTid != null ? String(oldUserTid) : null)
-
-      // 2. Remove every FBS program that wasn't in NCAA 11 (App State,
-      //    Charlotte, UTSA, Delaware, etc.) from the dynasty entirely. Because
-      //    every team list in the app derives from dynasty.teams, deleting the
-      //    slots hides them everywhere — Teams page, schedule/opponent pickers,
-      //    standings, recruiting. FCS generics (137-141) stay for scheduling,
-      //    and the user's controlled team is never removed even if it isn't an
-      //    NCAA 11 program.
-      const placedAbbrs = new Set(Object.values(NCAA11_CONFERENCES).flat())
-      const removedAbbrs = new Set()
-      for (const tid of Object.keys(teams)) {
-        const t = teams[tid]
-        if (t?.isFCS || !t?.abbr) continue
-        if (placedAbbrs.has(t.abbr)) continue
-        if (String(tid) === String(controlledTid)) continue
-        removedAbbrs.add(t.abbr)
-        delete teams[tid]
-      }
-
-      // 3. Build the conference snapshot and apply it from startYear →
-      //    currentYear so the base map covers the whole dynasty regardless of
-      //    where getCustomConferencesForYear's walk-back lands. Any pre-existing
-      //    (modern) yearly snapshots are overwritten.
-      const snapshot = {}
-      for (const [conf, abbrs] of Object.entries(NCAA11_CONFERENCES)) {
-        snapshot[conf] = [...abbrs]
-      }
-      const customConferencesByYear = { ...(currentDynasty.customConferencesByYear || {}) }
-      for (const y of Object.keys(customConferencesByYear)) {
-        customConferencesByYear[y] = snapshot
-      }
-      for (let y = startYear; y <= currentYear; y++) {
-        customConferencesByYear[y] = snapshot
-      }
-
-      // 4. Belt-and-suspenders: set each placed team's top-level conference so
-      //    the per-team overlay agrees with the bulk map (Idaho included).
-      const abbrToConf = {}
-      for (const [conf, abbrs] of Object.entries(NCAA11_CONFERENCES)) {
-        for (const a of abbrs) abbrToConf[a] = conf
-      }
-      for (const tid of Object.keys(teams)) {
-        const conf = abbrToConf[teams[tid]?.abbr]
-        if (conf) teams[tid] = { ...teams[tid], conference: conf }
-      }
-
-      const updates = { teams, customConferencesByYear }
-
-      // Clear the auto-seeded roster on the team we're leaving (or keeping, if
-      // not switching) so a fresh NCAA 11 roster can be imported without the
-      // default roster repopulating, and drop anyone on a team that no longer
-      // exists. Honor-only players are preserved.
-      const players = currentDynasty.players || []
-      if (players.length > 0) {
-        const remaining = players.filter(p => {
-          if (p.isHonorOnly) return true
-          if (oldUserTid != null && isPlayerOnRoster(p, oldUserTid, currentYear, currentDynasty)) return false
-          if (p.team && removedAbbrs.has(p.team)) return false
-          return true
-        })
-        if (remaining.length !== players.length) updates.players = remaining
-      }
-
-      if (playAsIdaho) {
-        // Move the userId flag off every other slot and onto Idaho.
-        for (const tid of Object.keys(teams)) {
-          if (teams[tid]?.userId === 'currentUser' && tid !== idahoTid) {
-            const { userId, ...rest } = teams[tid]
-            teams[tid] = rest
-          }
-        }
-        teams[idahoTid] = { ...teams[idahoTid], userId: 'currentUser', coachPosition: oldPosition }
-
-        updates.currentTid = Number(idahoTid)
-        updates.teamName = IDAHO_TEAM.name
-        updates.coachTeamByYear = {
-          ...(currentDynasty.coachTeamByYear || {}),
-          [currentYear]: { tid: Number(idahoTid), team: IDAHO_TEAM.abbr, teamName: IDAHO_TEAM.name },
-        }
-        updates.coachCareer = addCareerEntry(currentDynasty.coachCareer || [], currentYear, Number(idahoTid), oldPosition)
-
-        if (user?.uid) {
-          updates.memberTeams = { ...(currentDynasty.memberTeams || {}), [user.uid]: [Number(idahoTid)] }
-          updates.memberTeamHistory = {
-            ...(currentDynasty.memberTeamHistory || {}),
-            [user.uid]: {
-              ...((currentDynasty.memberTeamHistory || {})[user.uid] || {}),
-              [currentYear]: [Number(idahoTid)],
-            },
-          }
-        }
-      }
-
-      // Keep dynasty.conference in sync with the controlled team's new league.
-      const controlledConf = controlledTid && abbrToConf[teams[controlledTid]?.abbr]
-      if (controlledConf) updates.conference = controlledConf
-
-      // replaceTeams: deleting the non-NCAA-11 slots only sticks if local state
-      // replaces the teams map wholesale — deepMerge alone can't drop keys.
-      await updateDynasty(currentDynasty.id, updates, { replaceTeams: true })
+      const { updates, options } = buildNcaa11Migration(currentDynasty, { playAsIdaho, uid: user?.uid })
+      await updateDynasty(currentDynasty.id, updates, options)
 
       setNcaa11Status({
         success: true,
@@ -1609,181 +1363,16 @@ export default function DangerZone() {
           console.warn('[DuplicateCleanup] Server read failed, falling back to React state:', serverReadErr)
         }
       }
-      const seenGames = new Map()
-      const duplicateIds = []
-
-      // Log all games for debugging
-      console.log('[DuplicateCleanup] Total games:', games.length)
-      console.log('[DuplicateCleanup] All games:', games.map(g => ({
-        id: g.id,
-        year: g.year,
-        week: g.week,
-        gameType: g.gameType || 'regular',
-        team1Tid: g.team1Tid,
-        team2Tid: g.team2Tid,
-        source: g.source,
-        hasBoxScore: !!(g.boxScore && Object.keys(g.boxScore).length > 0),
-        team1Score: g.team1Score,
-        team2Score: g.team2Score,
-        updatedAt: g.updatedAt,
-        isConferenceChampionship: g.isConferenceChampionship
-      })))
-
-      // Helper to normalize game type for key generation
-      const normalizeGameType = (game) => {
-        if (game.isConferenceChampionship || game.gameType === 'conference_championship') return 'ccg'
-        if (game.isCFPFirstRound || game.gameType === 'cfp_first_round') return 'cfp_r1'
-        if (game.isCFPQuarterfinal || game.gameType === 'cfp_quarterfinal') return 'cfp_qf'
-        if (game.isCFPSemifinal || game.gameType === 'cfp_semifinal') return 'cfp_sf'
-        if (game.isCFPChampionship || game.gameType === 'cfp_championship') return 'cfp_nc'
-        if (game.isBowlGame || game.gameType === 'bowl') return 'bowl'
-        return 'regular'
-      }
-
-      // Helper to get a game's "quality score" - higher is better, we keep the better one
-      const getGameQuality = (game) => {
-        let score = 0
-        // Has actual scores (not 0-0 or null)
-        if (game.team1Score > 0 || game.team2Score > 0) score += 100
-        // Has any score set at all (even if 0)
-        if (game.team1Score !== null && game.team1Score !== undefined) score += 10
-        // Has box score data
-        if (game.boxScore && Object.keys(game.boxScore).length > 0) score += 50
-        // Has team tids (better than legacy abbr-only)
-        if (game.team1Tid && game.team2Tid) score += 5
-        // Prefer manually-entered games over auto-imported weekly-scores rows.
-        // When a user corrects a weekly-scores entry via addGame, we want
-        // to keep their manual edit (the more intentional record), not the
-        // auto-import. Use updatedAt as tiebreaker so the most recent save wins.
-        if (game.source !== 'weekly-scores') score += 3
-        // Fractional tiebreaker from updatedAt so the most recently saved record wins
-        // on equal quality (safe: always < 1, so can't flip the primary categories)
-        if (game.updatedAt || game.createdAt) {
-          const ts = new Date(game.updatedAt || game.createdAt).getTime()
-          if (!isNaN(ts)) score += Math.min(ts / 1e15, 0.9)
-        }
-        return score
-      }
-
-      // Helper to check if game has real scores
-      const hasScores = (game) => {
-        return (game.team1Score > 0 || game.team2Score > 0) ||
-               (game.team1Score === 0 && game.team2Score === 0 &&
-                game.team1Score !== null && game.team1Score !== undefined)
-      }
-
-      // Helper to get teams in consistent order (lower tid first) for key generation
-      // Handles both tid fields and legacy abbreviation fields
-      const getTeamPair = (game) => {
-        // Get team 1 tid - check tid fields first, then convert from abbreviation
-        let t1 = game.team1Tid || game.userTid || 0
-        if (!t1 && game.userTeam) {
-          t1 = getTidFromAbbr(game.userTeam, currentDynasty) || 0
-        }
-        if (!t1 && game.team1) {
-          t1 = getTidFromAbbr(game.team1, currentDynasty) || 0
-        }
-
-        // Get team 2 tid - check tid fields first, then convert from abbreviation
-        let t2 = game.team2Tid || game.opponentTid || 0
-        if (!t2 && game.opponent) {
-          t2 = getTidFromAbbr(game.opponent, currentDynasty) || 0
-        }
-        if (!t2 && game.team2) {
-          t2 = getTidFromAbbr(game.team2, currentDynasty) || 0
-        }
-
-        return t1 < t2 ? `${t1}-${t2}` : `${t2}-${t1}`
-      }
-
-      // PASS 1: Find exact duplicates (same week/type/teams)
-      games.forEach(game => {
-        const gameType = normalizeGameType(game)
-        const teamPair = getTeamPair(game)
-
-        // Build key based on game type
-        let key
-        if (gameType === 'bowl') {
-          key = `${game.year ?? 0}-bowl-${(game.bowlName || '').toLowerCase()}-${teamPair}`
-        } else if (gameType === 'ccg') {
-          key = `${game.year ?? 0}-ccg-${teamPair}`
-        } else if (gameType.startsWith('cfp_')) {
-          key = game.cfpSlot
-            ? `${game.year ?? 0}-${game.cfpSlot}`
-            : `${game.year ?? 0}-${gameType}-${teamPair}`
-        } else {
-          key = `${game.year ?? 0}-week${game.week ?? 0}-${teamPair}`
-        }
-
-        if (seenGames.has(key)) {
-          const existingId = seenGames.get(key)
-          const existingGame = games.find(g => g.id === existingId)
-          const existingQuality = existingGame ? getGameQuality(existingGame) : 0
-          const currentQuality = getGameQuality(game)
-
-          if (currentQuality > existingQuality) {
-            duplicateIds.push(existingId)
-            seenGames.set(key, game.id)
-          } else {
-            duplicateIds.push(game.id)
-          }
-        } else {
-          seenGames.set(key, game.id)
-        }
-      })
-
-      // PASS 2: Find orphan games - empty games where a scored game exists vs same opponent
-      // This catches cases like: Week 13 vs Penn State (no scores) when CCG vs Penn State (34-27) exists
-      const gamesByYearAndOpponent = new Map()
-      console.log('[DuplicateCleanup] Pass 2 - Checking for orphan games...')
-      games.forEach(game => {
-        if (duplicateIds.includes(game.id)) return // Skip already marked duplicates
-        const teamPair = getTeamPair(game)
-        const key = `${game.year ?? 0}-${teamPair}`
-        if (!gamesByYearAndOpponent.has(key)) {
-          gamesByYearAndOpponent.set(key, [])
-        }
-        gamesByYearAndOpponent.get(key).push(game)
-      })
-
-      // Log groups with multiple games for debugging
-      gamesByYearAndOpponent.forEach((gamesInGroup, key) => {
-        if (gamesInGroup.length > 1) {
-          console.log(`[DuplicateCleanup] Found ${gamesInGroup.length} games for key "${key}":`,
-            gamesInGroup.map(g => ({
-              id: g.id,
-              week: g.week,
-              gameType: g.gameType,
-              team1Score: g.team1Score,
-              team2Score: g.team2Score,
-              hasScores: hasScores(g)
-            }))
-          )
-        }
-      })
-
-      // For each year+opponent group, if there are multiple games and some have scores while others don't,
-      // remove the ones without scores (they're orphan shells)
-      gamesByYearAndOpponent.forEach((gamesInGroup) => {
-        if (gamesInGroup.length <= 1) return
-
-        const scoredGames = gamesInGroup.filter(g => hasScores(g))
-        const unscoredGames = gamesInGroup.filter(g => !hasScores(g))
-
-        // If we have at least one scored game, remove all unscored ones as orphans
-        if (scoredGames.length > 0 && unscoredGames.length > 0) {
-          console.log(`[DuplicateCleanup] Marking ${unscoredGames.length} orphan game(s) for removal`)
-          unscoredGames.forEach(g => {
-            if (!duplicateIds.includes(g.id)) {
-              duplicateIds.push(g.id)
-            }
-          })
-        }
-      })
-
-      if (duplicateIds.length === 0) {
+      const duplicates = findDuplicateGames(games, currentDynasty)
+      if (duplicates.length === 0) {
         setDuplicateGameCleanupStatus({ success: true, message: 'No duplicates found!' })
         return
+      }
+
+      const cleanedGames = games.filter(g => !duplicates.includes(g))
+      const cleaned = {
+        games: cleanedGames,
+        players: removeGameStats(currentDynasty.players || [], duplicates, cleanedGames),
       }
 
       // Use targeted delete (saveWeeklyGamesChanges with empty inserts + duplicate IDs
@@ -1792,15 +1381,13 @@ export default function DangerZone() {
       // safety block that fires on large dynasties and silently skips the deletion.
       // Targeted delete bypasses that check because we're only removing known bad docs.
       if (looksLikeCloud) {
-        await saveWeeklyGamesChanges(currentDynasty.id, [], duplicateIds)
+        await saveWeeklyGamesChanges(currentDynasty.id, [], duplicates.map(g => g.id))
         // Sync React state to match what we just deleted from Firestore.
-        const cleanedGames = games.filter(g => !duplicateIds.includes(g.id))
-        await updateDynasty(currentDynasty.id, { games: cleanedGames }, { skipGamesSubcollection: true })
+        await updateDynasty(currentDynasty.id, cleaned, { skipGamesSubcollection: true })
       } else {
-        const cleanedGames = games.filter(g => !duplicateIds.includes(g.id))
-        await updateDynasty(currentDynasty.id, { games: cleanedGames })
+        await updateDynasty(currentDynasty.id, cleaned)
       }
-      setDuplicateGameCleanupStatus({ success: true, message: `Removed ${duplicateIds.length} duplicate(s)` })
+      setDuplicateGameCleanupStatus({ success: true, message: `Removed ${duplicates.length} duplicate(s)` })
     } catch (error) {
       setDuplicateGameCleanupStatus({ success: false, message: 'Cleanup failed: ' + error.message })
     }
@@ -1820,19 +1407,11 @@ export default function DangerZone() {
 
     setGameDeletionStatus('running')
     try {
-      const games = currentDynasty.games || []
-      // String-coerce BOTH sides. gameId arrives from a <select>, whose value
-      // is always a string, while a legacy game.id may be a number — a raw
-      // !== between the two is always true, so the filter removed nothing and
-      // the success message below fired anyway. Silent no-op, which reads to
-      // the user as "the delete button does nothing." Matches the context's
-      // deleteGame, which already compares this way.
-      const cleanedGames = games.filter(g => String(g.id) !== String(gameId))
-      if (cleanedGames.length === games.length) {
+      if (!(currentDynasty.games || []).some(g => String(g.id) === String(gameId))) {
         setGameDeletionStatus({ success: false, message: 'That game was not found — nothing was deleted.' })
         return
       }
-      await updateDynasty(currentDynasty.id, { games: cleanedGames })
+      await deleteGame(currentDynasty.id, gameId)
       setGameDeletionStatus({ success: true, message: 'Game deleted successfully' })
       setSelectedGameToDelete(null)
     } catch (error) {
@@ -1972,7 +1551,7 @@ export default function DangerZone() {
       }
 
       // PHASE 2: Fix CFP games - add tid fields and fix slots
-      const updatedGames = games.map(game => {
+      const repairedGames = games.map(game => {
         // Helper: detect if a game is CFP based on cfpSlot, id pattern, or boolean flags
         const isCFPGame = () => {
           if (game.isCFPQuarterfinal || game.isCFPSemifinal || game.isCFPChampionship || game.isCFPFirstRound) return true
@@ -2069,20 +1648,12 @@ export default function DangerZone() {
           }
         }
 
-        // Add winnerTid if missing but winner exists
-        if (!updatedGame.winnerTid && updatedGame.winner) {
-          const tid = getTidFromAbbr(updatedGame.winner, currentDynasty)
+        // Fill in a missing winner: from the scores, else from the stored name.
+        if (!updatedGame.winnerTid) {
+          const tid = winnerTidByScore(updatedGame)
+            ?? (updatedGame.winner ? getTidFromAbbr(updatedGame.winner, currentDynasty) : null)
           if (tid) {
             updatedGame.winnerTid = tid
-            gameModified = true
-          }
-        }
-
-        // Also try to compute winner from scores if not set
-        if (!updatedGame.winner && updatedGame.team1Score !== null && updatedGame.team2Score !== null) {
-          updatedGame.winner = updatedGame.team1Score > updatedGame.team2Score ? updatedGame.team1 : updatedGame.team2
-          if (updatedGame.winner) {
-            updatedGame.winnerTid = getTidFromAbbr(updatedGame.winner, currentDynasty)
             gameModified = true
           }
         }
@@ -2210,6 +1781,9 @@ export default function DangerZone() {
 
         return game
       })
+
+      const { games: updatedGames, undone } = undoIdClashes(games, repairedGames)
+      fixedCount -= undone
 
       // PHASE 3: Re-propagate winners from all completed CFP games
       // This ensures SF/NC shells have correct teams after slot fixes
@@ -2345,23 +1919,14 @@ export default function DangerZone() {
   const handleRankByWeekMigration = async () => {
     setRankByWeekStatus('running')
     try {
-      // SAFE rebuild: reads each game's CURRENT team1Rank / team2Rank
-      // (which after migration IS the entering rank — no shift) and
-      // rewrites rankByWeek straight from those values. Re-applies
-      // preseason poll seeds at week 0/1 and final-poll seeds at
-      // week 105. Idempotent — running it any number of times
-      // produces the same result.
-      //
-      // (We deliberately DO NOT force-re-run migrateRanksToRankByWeek
-      // here. That migration assumes raw post-game-rank data; on a
-      // dynasty that's already been migrated, re-running would
-      // shift already-shifted entering ranks by another +1 and
-      // corrupt the data.)
-      const newTeams = rebuildRankByWeekFromCurrentState(currentDynasty)
-      await updateDynasty(currentDynasty.id, { teams: newTeams })
-      setRankByWeekStatus({ success: true, message: 'Per-team-per-week ranks rebuilt from current game records.' })
+      // Fills only the weeks that have no poll. A stored poll can't be rebuilt
+      // from the games: ranked teams on a bye have no game that week.
+      const { teams } = migrateRanksToRankByWeek({ ...currentDynasty, _rankByWeekMigratedV5: false })
+      if (!teams) throw new Error('No teams found')
+      await updateDynasty(currentDynasty.id, { teams })
+      setRankByWeekStatus({ success: true, message: 'Filled in the weeks that had no Top 25. Weeks that already have one were left as they are.' })
     } catch (error) {
-      setRankByWeekStatus({ success: false, message: 'Rebuild failed: ' + error.message })
+      setRankByWeekStatus({ success: false, message: 'Could not fill in the weeks: ' + error.message })
     }
   }
 
@@ -3543,7 +3108,7 @@ export default function DangerZone() {
           <ActionCard
             danger
             title="Remove Returned Departures"
-            description="Fixes rosters where graduated/drafted/transferred-out players came back after advancing to a new season. Removes the roster years a departed player wrongly regained (and the class/OVR entries added with them). Players who genuinely returned via a recorded recommit or transfer-in are kept. Reload after running."
+            description="Fixes rosters where graduated/drafted/transferred-out players came back after advancing to a new season. Removes the roster years a departed player wrongly regained (and the class/OVR entries added with them). Transfers in, players who came back, and anyone with stats or an award in those seasons are kept. Shows you the names before removing anything."
             buttonText="Remove Ghost Years"
             onClick={handleRemoveResurrected}
             status={removeResurrectedStatus}
@@ -3762,22 +3327,13 @@ export default function DangerZone() {
           )}
         </Card>
 
-        {/* Per-team-per-week ranks migration. Force-rebuilds
-            dynasty.teams[tid].byYear[year].rankByWeek from every
-            stored game's team1Rank/team2Rank with the EA shift rule
-            (CPU games' rank → entering next week; user games'
-            rank → entering this week). Use when the displayed rank
-            on a game card looks wrong and a hard refresh hasn't
-            fixed it. Idempotent — running it again only overwrites
-            with the freshly recomputed values. */}
         <Card className="p-4 sm:p-5">
           <div className="space-y-3">
             <div>
-              <div className="font-display text-lg text-txt-primary font-semibold">Rebuild per-team-per-week ranks</div>
+              <div className="font-display text-lg text-txt-primary font-semibold">Fill in missing Top 25 weeks</div>
               <p className="text-xs text-txt-secondary mt-1">
-                Recomputes <code>dynasty.teams[tid].byYear[year].rankByWeek</code> from every stored game.
-                Each game's stored rank IS the entering rank, so no shift is applied.
-                Use when the Top 25 page disagrees with what each game record shows — this trusts the GAMES.
+                Fills in weeks that have no Top 25, using the ranks stored on each game plus the preseason and final polls.
+                Weeks that already have a Top 25 are never changed.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 pt-2" style={{ borderTop: '1px solid var(--surface-4)' }}>
@@ -3787,7 +3343,7 @@ export default function DangerZone() {
                 onClick={handleRankByWeekMigration}
                 disabled={rankByWeekStatus === 'running'}
               >
-                {rankByWeekStatus === 'running' ? 'Rebuilding...' : 'Rebuild Ranks (from games)'}
+                {rankByWeekStatus === 'running' ? 'Filling in...' : 'Fill Missing Weeks'}
               </Button>
               <Button
                 variant="primary"

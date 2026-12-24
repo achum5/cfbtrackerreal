@@ -1455,29 +1455,25 @@ export function getCoachContext(dynasty, teamAbbr, year) {
   const hcName = (currentStaff?.hcName || '').trim()
   if (!hcName) return null
 
-  // Walk backwards from current year, find the earliest consecutive year
-  // this same HC was on staff. Allow gaps where coachingStaff is missing
-  // for a year (carries over) but stop the moment a different name appears.
+  // Walk back to the first season this coach is on record here, skipping
+  // seasons with no staff entered, until a different name appears.
+  const firstYear = Math.max(Number(dynasty.startYear) || 0, yearNum - 30)
   let stintStart = yearNum
-  for (let y = yearNum - 1; y >= 0; y -= 1) {
-    const st = byYear[y]?.coachingStaff
-    if (!st) {
-      // No record for this year — assume continuity (coach carries) and
-      // keep walking. Bail only if we go more than ~2 years without
-      // seeing the same name (defends against stale years way in the past).
-      if (yearNum - y > 30) break
-      stintStart = y
-      continue
-    }
-    const name = (st.hcName || '').trim()
-    if (!name) {
-      stintStart = y
-      continue
-    }
-    if (name !== hcName) break
+  let replacedSomeone = false
+  for (let y = yearNum - 1; y >= firstYear; y -= 1) {
+    const name = (byYear[y]?.coachingStaff?.hcName || '').trim()
+    if (!name) continue
+    if (name !== hcName) { replacedSomeone = true; break }
     stintStart = y
   }
   const yearAtSchool = yearNum - stintStart + 1
+  // A coach already in place when the records begin may have been there for
+  // years. Only a predecessor on record, or a user taking the job, proves
+  // when he started.
+  const tenureKnown = replacedSomeone
+    || Number(dynasty.coachTeamByYear?.[stintStart]?.tid) === Number(teamTid)
+    || Object.values(dynasty.coaches || {}).some(c =>
+      c?.controlledBy && Number(c.byYear?.[stintStart]?.teamTid) === Number(teamTid))
 
   // Career record at THIS school during the current stint.
   let wins = 0, losses = 0, confWins = 0, confLosses = 0
@@ -1513,12 +1509,13 @@ export function getCoachContext(dynasty, teamAbbr, year) {
   // genuinely supports the angle; otherwise returns null so the prompt
   // doesn't manufacture drama from a quiet middle-tier season.
   let framingCue = null
+  const yearLabel = tenureKnown ? `year ${yearAtSchool}` : `at least ${yearAtSchool} years in`
   if (yearAtSchool === 1) {
-    framingCue = `first season as ${teamAbbr} head coach`
+    if (tenureKnown) framingCue = `first season as ${teamAbbr} head coach`
   } else if (yearAtSchool >= 4 && wins + losses >= 8 && wins / Math.max(1, wins + losses) < 0.45) {
-    framingCue = `year ${yearAtSchool} at ${teamAbbr} with a sub-.500 stint record (${wins}-${losses}) — pressure mounting`
+    framingCue = `${yearLabel} at ${teamAbbr} with a sub-.500 stint record (${wins}-${losses}) — pressure mounting`
   } else if (yearAtSchool >= 3 && wins / Math.max(1, wins + losses) >= 0.75) {
-    framingCue = `year ${yearAtSchool} at ${teamAbbr} with a ${wins}-${losses} stint record — building a real era`
+    framingCue = `${yearLabel} at ${teamAbbr} with a ${wins}-${losses} stint record — building a real era`
   }
 
   return {
@@ -1526,6 +1523,7 @@ export function getCoachContext(dynasty, teamAbbr, year) {
     ocName: (currentStaff.ocName || '').trim() || null,
     dcName: (currentStaff.dcName || '').trim() || null,
     yearAtSchool,
+    tenureKnown,
     stintStartYear: stintStart,
     stintWins: wins,
     stintLosses: losses,
@@ -4984,7 +4982,7 @@ COACHING STAFF
       if (team1DC) prompt += `\n  Defensive Coordinator: ${team1DC}`
       if (ctx.team1CoachContext && ctx.team1CoachContext.yearAtSchool > 0) {
         const c = ctx.team1CoachContext
-        prompt += `\n  Tenure: year ${c.yearAtSchool} at ${ctx.team1FullName} (since ${c.stintStartYear}); stint record ${c.stintWins}-${c.stintLosses}${c.stintConfWins || c.stintConfLosses ? `, ${c.stintConfWins}-${c.stintConfLosses} conf` : ''}.`
+        prompt += `\n  Tenure: ${c.tenureKnown ? `year ${c.yearAtSchool} at ${ctx.team1FullName} (since ${c.stintStartYear})` : `in the job since ${c.stintStartYear} or earlier (start date not known)`}; stint record ${c.stintWins}-${c.stintLosses}${c.stintConfWins || c.stintConfLosses ? `, ${c.stintConfWins}-${c.stintConfLosses} conf` : ''}.`
         if (c.framingCue) prompt += `\n  Framing cue: ${c.framingCue}.`
       }
     }
@@ -4995,7 +4993,7 @@ COACHING STAFF
       if (team2DC) prompt += `\n  Defensive Coordinator: ${team2DC}`
       if (ctx.team2CoachContext && ctx.team2CoachContext.yearAtSchool > 0) {
         const c = ctx.team2CoachContext
-        prompt += `\n  Tenure: year ${c.yearAtSchool} at ${ctx.team2FullName} (since ${c.stintStartYear}); stint record ${c.stintWins}-${c.stintLosses}${c.stintConfWins || c.stintConfLosses ? `, ${c.stintConfWins}-${c.stintConfLosses} conf` : ''}.`
+        prompt += `\n  Tenure: ${c.tenureKnown ? `year ${c.yearAtSchool} at ${ctx.team2FullName} (since ${c.stintStartYear})` : `in the job since ${c.stintStartYear} or earlier (start date not known)`}; stint record ${c.stintWins}-${c.stintLosses}${c.stintConfWins || c.stintConfLosses ? `, ${c.stintConfWins}-${c.stintConfLosses} conf` : ''}.`
         if (c.framingCue) prompt += `\n  Framing cue: ${c.framingCue}.`
       }
     }

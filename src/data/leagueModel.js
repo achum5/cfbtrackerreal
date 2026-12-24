@@ -169,6 +169,65 @@ export function migrateDynastyToEditors(dynasty) {
 }
 
 // ─────────────────────────────────────────────────────────────────────
+// Taking over a copy — an imported file, a copied share link.
+// ─────────────────────────────────────────────────────────────────────
+
+const PER_PERSON_MAPS = ['memberTeams', 'memberLabels', 'memberTeamHistory', 'memberPhotos', 'memberCoachingStaff']
+
+// A share link leaves out who the owner is, so fall back to whoever coaches the
+// dynasty's own team, then to the only person on record.
+function findCopyOwner(dynasty) {
+  if (dynasty.userId || dynasty.editors?.[0]) return dynasty.userId || dynasty.editors[0]
+  const own = Object.values(dynasty.coaches || {}).find(c =>
+    c?.controlledBy && Number(c.byYear?.[dynasty.currentYear]?.teamTid) === Number(dynasty.currentTid))
+  if (own) return own.controlledBy
+  const people = new Set(PER_PERSON_MAPS.flatMap(f => Object.keys(dynasty[f] || {})).filter(id => !isLocalCoachId(id)))
+  return people.size === 1 ? [...people][0] : null
+}
+
+/**
+ * Make `uid` the owner and the only editor of a copy, so nobody from the
+ * original league can open or change it. Someone who was already in that league
+ * keeps their own team; anyone else takes over the old owner's team, name and
+ * career. The other members stay on record as coaches, without access. Signed
+ * out (no uid), the copy keeps the old owner's id until somebody signs in.
+ */
+export function claimDynasty(dynasty, uid) {
+  const { coCommishes: _coCommishes, lastRedemption: _lastRedemption, ...copy } = dynasty
+  const oldOwner = findCopyOwner(dynasty)
+  const owner = uid || oldOwner
+  const next = { ...copy, userId: owner, editors: owner ? [owner] : [] }
+  if (!uid || !oldOwner || uid === oldOwner) return next
+
+  const myCoaches = Object.values(dynasty.coaches || {}).filter(c => c?.controlledBy === uid)
+  if (myCoaches.length > 0 || dynasty.memberTeams?.[uid]?.length > 0) {
+    // The season record is the owner's: it holds the old owner's teams, and
+    // gaps in the owner's career are filled from it.
+    const seasons = {}
+    for (const [year, tids] of Object.entries(dynasty.memberTeamHistory?.[uid] || {})) {
+      if (tids?.[0] != null) seasons[year] = { tid: Number(tids[0]), position: 'HC' }
+    }
+    for (const [year, rec] of myCoaches.flatMap(c => Object.entries(c.byYear || {}))) {
+      if (rec?.teamTid != null) seasons[year] = { tid: Number(rec.teamTid), position: rec.role || 'HC' }
+    }
+    next.coachTeamByYear = seasons
+    return next
+  }
+
+  for (const field of PER_PERSON_MAPS) {
+    if (dynasty[field]?.[oldOwner] === undefined) continue
+    const { [oldOwner]: mine, ...others } = dynasty[field]
+    next[field] = { ...others, [uid]: mine }
+  }
+  const handOver = (map, field) => Object.fromEntries(Object.entries(map).map(([key, entry]) =>
+    [key, entry?.[field] === oldOwner ? { ...entry, [field]: uid } : entry]))
+  if (dynasty.coaches) next.coaches = handOver(dynasty.coaches, 'controlledBy')
+  if (dynasty.localCoaches) next.localCoaches = handOver(dynasty.localCoaches, 'owner')
+  if (dynasty.teams) next.teams = handOver(dynasty.teams, 'userId')
+  return next
+}
+
+// ─────────────────────────────────────────────────────────────────────
 // Editors[] mutations — pure functions returning a new array.
 // ─────────────────────────────────────────────────────────────────────
 

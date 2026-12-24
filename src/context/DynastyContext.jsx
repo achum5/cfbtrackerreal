@@ -61,7 +61,8 @@ import {
   clearSocialCharacterOverrides,
   saveSocialCharacterOverrides,
   getSocialCharactersSubcollection,
-  migrateOrphanedSocialFeedDoc
+  migrateOrphanedSocialFeedDoc,
+  migrateSocialFeedToSubcollection
 } from '../services/dynastyService'
 import {
   PER_YEAR_FIELDS,
@@ -147,7 +148,7 @@ import { CFB27_CONFERENCES } from '../data/cfb27Conferences'
 import { CFB27_NIL_BUDGETS } from '../data/cfb27NilBudgets'
 import { normalizeAwardName, COACH_AWARD_KEYS } from '../utils/playerHeal'
 import { getFirstRoundSlotId, getSlotIdFromBowlName, getCFPGameId, CFP_BRACKET_SLOTS, DEFAULT_BOWL_CONFIG, getBowlForSlot, CFP_BRACKET_FLOW, getBracketFlowConfig } from '../data/cfpConstants'
-import { migrateDynastyToEditors, needsEditorsMigration, getMemberTeams, snapshotAllMembersForYear, getCoachNameForUid, canManageMembers, getMemberPhoto, setMemberPhotoValue } from '../data/leagueModel'
+import { migrateDynastyToEditors, needsEditorsMigration, getMemberTeams, snapshotAllMembersForYear, getCoachNameForUid, canManageMembers, getMemberPhoto, setMemberPhotoValue, claimDynasty } from '../data/leagueModel'
 import { migrateDynastyToCoaches, makeCoach, deriveMemberTeamsIndex, getCoaches, getCoachesControlledBy, getCurrentTeamsForControlledCoaches, getActiveCoachForTeam, setCoachSeason, carryForwardControlledCoaches, applyStaffMovesToCoaches, syncCoordinatorCoachesForTeamYear, assignCoachToRole, deriveCoachingStaffNames, reconcileOwnerCoachWithSeasonRecord } from '../data/coachModel'
 import { migrateTeamNameParts } from '../data/teams'
 import { isSameWeek, isSameYear } from '../utils/compareUtils'
@@ -2795,93 +2796,6 @@ export function healPostseasonPollSlots(dynasty) {
     nextTeams[tidKey] = byYear === team?.byYear ? team : { ...team, byYear }
   }
   return { ...dynasty, teams: nextTeams }
-}
-
-/**
- * Safe rebuild for already-migrated dynasties. Walks every game and
- * rewrites dynasty.teams[*].byYear[*].rankByWeek using each game's
- * CURRENT team1Rank/team2Rank — which after migration IS the entering
- * rank, no shift required. Re-applies preseason poll seeds at week 0/1
- * and final poll seeds at week 105.
- *
- * The Danger Zone "Rebuild" button uses this one: it starts from nothing,
- * where migrateRanksToRankByWeek only fills in what is missing. No shifts, so
- * it is safe to run any number of times.
- */
-export function rebuildRankByWeekFromCurrentState(dynasty) {
-  if (!dynasty) return dynasty?.teams || {}
-
-  // Start with a teams object where every team's byYear.rankByWeek
-  // is wiped — we're rebuilding from scratch, no merging.
-  const teamsCopy = {}
-  for (const [tidKey, team] of Object.entries(dynasty.teams || {})) {
-    if (!team) { teamsCopy[tidKey] = team; continue }
-    const byYear = {}
-    for (const [yearKey, yEntry] of Object.entries(team.byYear || {})) {
-      if (!yEntry) { byYear[yearKey] = yEntry; continue }
-      // Drop rankByWeek; keep everything else (coachingStaff, etc.).
-      const { rankByWeek: _drop, ...rest } = yEntry
-      byYear[yearKey] = rest
-    }
-    teamsCopy[tidKey] = { ...team, byYear }
-  }
-
-  const writeRank = (tid, year, weekKey, rank) => {
-    if (tid == null || year == null || weekKey == null) return
-    if (typeof rank !== 'number' || rank < 1 || rank > 25) return
-    const tidKey = String(tid)
-    const yearKey = String(year)
-    const team = teamsCopy[tidKey] || teamsCopy[tid] || {}
-    const byYear = { ...(team.byYear || {}) }
-    const yearEntry = { ...(byYear[yearKey] || byYear[year] || {}) }
-    const rankByWeek = { ...(yearEntry.rankByWeek || {}) }
-    rankByWeek[weekKey] = rank
-    yearEntry.rankByWeek = rankByWeek
-    byYear[yearKey] = yearEntry
-    teamsCopy[tidKey] = { ...team, byYear }
-  }
-
-  // One slot numbering for every game — see rankSlotForGame. CFP rounds
-  // land on the bowl week they're played in (17–20), never on 101–104.
-  const weekKeyOf = (g) => rankSlotForGame(g)
-
-  // Walk every game; team1Rank/team2Rank ARE the entering rank by now.
-  for (const g of (dynasty.games || [])) {
-    if (!g || g.year == null) continue
-    const wk = weekKeyOf(g)
-    if (wk == null) continue
-    if (g.team1Tid != null && typeof g.team1Rank === 'number') {
-      writeRank(Number(g.team1Tid), g.year, wk, g.team1Rank)
-    }
-    if (g.team2Tid != null && typeof g.team2Rank === 'number') {
-      writeRank(Number(g.team2Tid), g.year, wk, g.team2Rank)
-    }
-  }
-
-  // Re-seed preseason at week 0/1 and final poll at week 105 from
-  // their canonical stores.
-  const presByYear = dynasty.preseasonRankingsByYear || {}
-  for (const [year, polls] of Object.entries(presByYear)) {
-    if (!Array.isArray(polls)) continue
-    for (const p of polls) {
-      const tid = p?.tid != null ? Number(p.tid) : (p?.team ? getTidFromAbbr(p.team, dynasty) : null)
-      if (tid == null || typeof p.rank !== 'number') continue
-      writeRank(tid, year, 0, p.rank)
-      writeRank(tid, year, 1, p.rank)
-    }
-  }
-  const finalPollsByYear = dynasty.finalPollsByYear || {}
-  for (const [year, polls] of Object.entries(finalPollsByYear)) {
-    const media = polls?.media
-    if (!Array.isArray(media)) continue
-    for (const e of media) {
-      const tid = e?.tid != null ? Number(e.tid) : (e?.team ? getTidFromAbbr(e.team, dynasty) : null)
-      if (tid == null || typeof e.rank !== 'number') continue
-      writeRank(tid, year, 105, e.rank)
-    }
-  }
-
-  return teamsCopy
 }
 
 /**
@@ -7976,7 +7890,7 @@ export function DynastyProvider({ children }) {
   // and the user starts seeing resource-exhausted errors in console.
   // Once per session per dynasty is the right cadence — a permanent failure
   // requires a code fix anyway.
-  const migrationsAttemptedRef = useRef({ recaps: new Set(), seasonal: new Set(), recruitingDatabase: new Set(), teamsByYearDuplicates: new Set(), teamFuture: new Set(), seasonTeamShards: new Set(), socialFeedOrphan: new Set() })
+  const migrationsAttemptedRef = useRef({ recaps: new Set(), seasonal: new Set(), recruitingDatabase: new Set(), teamsByYearDuplicates: new Set(), teamFuture: new Set(), seasonTeamShards: new Set(), socialFeedOrphan: new Set(), socialFeedOnMainDoc: new Set() })
   // Mirror of currentDynasty?.id readable from the dynasties listener
   // closure without forcing the listener to re-subscribe every time the
   // user opens a different dynasty. Keeping this listener stable across
@@ -8183,6 +8097,17 @@ export function DynastyProvider({ children }) {
     return Math.max(toMs(d?.updatedAt), toMs(d?.lastModified))
   }
 
+  // The dynasties on this device, for a save that adds one. Always read fresh:
+  // another tab may have saved since this one loaded. A failed read comes back
+  // empty, and saving after that would wipe everything else on the device.
+  const readDeviceDynasties = async () => {
+    const stored = await withTimeout(indexedDBStorage.getDynasties(), 10000, 'Reading local dynasties') || []
+    if (stored.length === 0 && dynasties.some(d => d.storageType !== 'cloud')) {
+      throw new Error('Could not read the dynasties saved on this device. Reload the page and try again.')
+    }
+    return stored
+  }
+
   // Helper to find dynasty by ID - checks state first (both local + cloud), then IndexedDB as fallback
   // This ensures cloud dynasties work even if user's premium expired (read-only mode)
   // Also returns the dynasty's storage type for proper routing
@@ -8288,6 +8213,17 @@ export function DynastyProvider({ children }) {
     }
 
     return dynasty?.players || []
+  }
+
+  // "Restore from Backup" used to write the whole social feed onto the main doc,
+  // where nothing reads it and it can push the doc over its 1 MiB cap.
+  const moveSocialFeedOffMainDoc = (dynasty) => {
+    const tried = migrationsAttemptedRef.current.socialFeedOnMainDoc
+    if (Object.keys(dynasty.socialFeedByYear || {}).length === 0 || tried.has(dynasty.id)) return
+    tried.add(dynasty.id)
+    migrateSocialFeedToSubcollection(dynasty.id, dynasty.socialFeedByYear).catch(err => {
+      console.warn(`[social feed migration] failed for ${dynasty.id}:`, err?.code || err?.message || err)
+    })
   }
 
   // Lazy load subcollection data for a cloud dynasty on demand
@@ -8545,6 +8481,7 @@ export function DynastyProvider({ children }) {
           console.warn(`[recap migration] failed for ${dynastyId}:`, err?.code || err?.message || err)
         })
       }
+      moveSocialFeedOffMainDoc(dynasty)
 
       // Rehydrate seasonal fields — same merge-then-migrate pattern as
       // the listener's path. Sub wins per-(field, year) on overlap so
@@ -9837,6 +9774,7 @@ export function DynastyProvider({ children }) {
                 console.warn(`[recap migration] failed for ${dynasty.id}:`, err?.code || err?.message || err)
               })
             }
+            moveSocialFeedOffMainDoc(dynasty)
 
             // Season-scoped fields: same merge-then-migrate pattern as
             // weekRecaps. The season subcollection holds every per-year
@@ -10895,16 +10833,13 @@ export function DynastyProvider({ children }) {
 
       // Immediately save to IndexedDB before updating state
       // IMPORTANT: Only save local dynasties to IndexedDB (filter out cloud ones)
-      const existingLocalDynasties = dynasties.filter(d => d.storageType !== 'cloud')
-      const updatedLocalDynasties = [...existingLocalDynasties, newDynasty]
+      const updatedLocalDynasties = [...await readDeviceDynasties(), newDynasty]
       if (seededPlayers.length > 0) await report(`Saving ${seededPlayers.length.toLocaleString()} players…`, 55)
       await indexedDBStorage.saveDynasties(updatedLocalDynasties)
       await report('Finalizing…', 98)
 
       // Update state with all dynasties (local + cloud)
-      const updatedDynasties = [...dynasties, newDynasty]
-
-      setDynasties(updatedDynasties)
+      setDynasties(prev => [...prev, newDynasty])
       setCurrentDynasty(newDynasty)
       return newDynasty
     }
@@ -11882,7 +11817,7 @@ export function DynastyProvider({ children }) {
   }
 
   const updateDynasty = async (dynastyId, updates, options = {}) => {
-    const { skipLastModified = false, forceOverwrite = false, skipGamesSubcollection = false, skipPlayersSubcollection = false, changedPlayerPids = null, changedGameIds = null, replaceTeams = false, replaceSeasonal = [] } = options
+    const { skipLastModified = false, forceOverwrite = false, skipGamesSubcollection = false, skipPlayersSubcollection = false, changedPlayerPids = null, changedGameIds = null, replaceTeams = false, replaceSeasonal = [], confirmedRemovals = null } = options
 
     // Read-only chokepoint: most mutations route through updateDynasty,
     // so guarding here catches every modal whose parent forgot to gate
@@ -12055,6 +11990,15 @@ export function DynastyProvider({ children }) {
         setCurrentDynasty(updatedDynasty)
       }
       return
+    }
+
+    // { pids, gameIds } the user has confirmed deleting. The save layer refuses
+    // mass deletions because they usually mean a half-loaded roster; these exact
+    // ids are exempt. A dynasty that hasn't fully loaded can't name them all.
+    const confirmedPids = new Set((confirmedRemovals?.pids || []).map(String))
+    const confirmedGameIds = new Set((confirmedRemovals?.gameIds || []).map(String))
+    if (confirmedRemovals && !loadedDynastyIdsRef.current.has(dynastyId)) {
+      throw new Error('This dynasty is still loading. Wait a moment and try again.')
     }
 
     // Cloud storage: update Firestore
@@ -12340,7 +12284,7 @@ export function DynastyProvider({ children }) {
             const removedPids = comparable
               ? [...priorByPid.keys()].filter(k => !newPids.has(k))
               : []
-            if (comparable && removedPids.length <= 25) {
+            if (comparable && removedPids.filter(k => !confirmedPids.has(k)).length <= 25) {
               diffApplied = true
               console.log(`[updateDynasty] players diff: ${changedPlayers.length} changed, ${removedPids.length} removed (of ${normalizedPlayers.length})`)
               if (changedPlayers.length > 0 || removedPids.length > 0) {
@@ -12365,7 +12309,7 @@ export function DynastyProvider({ children }) {
               console.error('[updateDynasty] Refusing forced roster overwrite: in-memory roster is empty or not fully hydrated — saving with safety guards instead')
             }
             subcollectionPromises.push(
-              savePlayersToSubcollection(dynastyId, normalizedPlayers, { deleteOrphans: true, forceOverwrite: forceOverwrite && !forcedUnsafe })
+              savePlayersToSubcollection(dynastyId, normalizedPlayers, { deleteOrphans: true, removePids: [...confirmedPids], forceOverwrite: forceOverwrite && !forcedUnsafe })
             )
           }
         }
@@ -12441,7 +12385,7 @@ export function DynastyProvider({ children }) {
           const removedIds = comparable
             ? [...priorById.keys()].filter(k => !newIds.has(k))
             : []
-          if (comparable && removedIds.length <= 25) {
+          if (comparable && removedIds.filter(k => !confirmedGameIds.has(k)).length <= 25) {
             gamesDiffApplied = true
             console.log(`[updateDynasty] games diff: ${changedGames.length} changed, ${removedIds.length} removed (of ${mainDocUpdates.games.length})`)
             if (changedGames.length > 0 || removedIds.length > 0) {
@@ -12453,7 +12397,7 @@ export function DynastyProvider({ children }) {
         }
         if (!gamesDiffApplied) {
           subcollectionPromises.push(
-            saveGamesToSubcollection(dynastyId, mainDocUpdates.games, { deleteOrphans: true })
+            saveGamesToSubcollection(dynastyId, mainDocUpdates.games, { deleteOrphans: true, removeIds: [...confirmedGameIds] })
           )
         }
         }
@@ -12690,10 +12634,14 @@ export function DynastyProvider({ children }) {
         // For fields the caller is REPLACING (not just adding to), inject
         // deleteField() sentinels for entries removed vs the current value —
         // a merge-write can't otherwise clear a key that's simply absent now.
+        // Per-team values saved this session sit only on teams[tid].byYear, so
+        // when that map is replaced too, look for removed entries in both.
+        const inlineBefore = replaceTeams && updates.teams ? stripTeamsByYearFlatFields(dynasty?.teams).extracted : {}
         for (const field of replaceSeasonal) {
           if (!(field in seasonalCollect)) continue
-          const delPatch = diffSeasonalDeletions(field, dynasty?.[field], seasonalCollect[field])
-          for (const [yr, fields] of Object.entries(delPatch)) {
+          const delPatch = [dynasty?.[field], inlineBefore[field]]
+            .flatMap(before => Object.entries(diffSeasonalDeletions(field, before, seasonalCollect[field])))
+          for (const [yr, fields] of delPatch) {
             if (!byYear[yr]) byYear[yr] = {}
             for (const [sf, teamMap] of Object.entries(fields)) {
               if (teamMap && typeof teamMap === 'object' && !Array.isArray(teamMap) && byYear[yr][sf] && typeof byYear[yr][sf] === 'object') {
@@ -12876,6 +12824,12 @@ export function DynastyProvider({ children }) {
         // this field already sends the full picture, so a wholesale replace
         // is always correct.
         if ('schemeBuilder' in expandedUpdates) merged.schemeBuilder = expandedUpdates.schemeBuilder
+        // Same for these: a whole-map save replaces them on the server, so
+        // resetting a rivalry or clearing a name has to drop it here too, or the
+        // next save would write the old value back.
+        for (const field of ['rivalryOverrides', 'memberLabels', 'memberCoachingStaff', 'scoutStaff']) {
+          if (field in updatesWithTimestamp) merged[field] = updatesWithTimestamp[field]
+        }
         return merged
       }
 
@@ -13072,7 +13026,7 @@ export function DynastyProvider({ children }) {
     if (!dynasty) throw new Error('Dynasty not found')
     const cur = { ...(dynasty.playoffPreviewByYear || {}) }
     delete cur[yearN]
-    await updateDynasty(dynastyId, { playoffPreviewByYear: cur })
+    await updateDynasty(dynastyId, { playoffPreviewByYear: cur }, { replaceSeasonal: ['playoffPreviewByYear'] })
   }
 
   // Same shape/reasoning as savePlayoffPreview/deletePlayoffPreview above —
@@ -13099,7 +13053,7 @@ export function DynastyProvider({ children }) {
     if (!dynasty) throw new Error('Dynasty not found')
     const cur = { ...(dynasty.weekOnePreviewByYear || {}) }
     delete cur[yearN]
-    await updateDynasty(dynastyId, { weekOnePreviewByYear: cur })
+    await updateDynasty(dynastyId, { weekOnePreviewByYear: cur }, { replaceSeasonal: ['weekOnePreviewByYear'] })
   }
 
   // ─── Social Media feature ──────────────────────────────────────────────────
@@ -19940,6 +19894,23 @@ export function DynastyProvider({ children }) {
     return { success: true, added, total: merged.length, sourceCount: srcPlayers.length }
   }
 
+  // Recaps, the social universe and the Recruiting Database have their own cloud
+  // collections. updateDynasty doesn't route them there: it would put them on the
+  // main doc, which is capped at 1 MiB.
+  const saveOffMainDocFields = async (dynastyId, { weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers }) => {
+    const eachWeek = (byYear, save) => Object.entries(byYear || {}).flatMap(([year, byWeek]) =>
+      Object.entries(byWeek || {}).map(([week, value]) => save(Number(year), Number.isFinite(Number(week)) ? Number(week) : week, value)))
+    await Promise.all([
+      ...eachWeek(weekRecapsByYear, (year, week, recap) => recap?.text && Number.isFinite(week) && saveWeekRecapToSubcollection(dynastyId, year, week, recap)),
+      ...eachWeek(socialFeedByYear, (year, week, posts) => Array.isArray(posts) && posts.length > 0 && saveSocialFeedToSubcollection(dynastyId, year, week, posts)),
+    ])
+    if (Object.keys(socialCharacters || {}).length > 0) {
+      await clearSocialCharacterOverrides(dynastyId)
+      await saveSocialCharacterShards(dynastyId, socialCharacters)
+    }
+    if (recruitingDatabasePlayers?.length > 0) await saveRecruitingDatabaseSubcollection(dynastyId, recruitingDatabasePlayers)
+  }
+
   // Restore from a downloaded backup file (exportDynasty's own JSON output)
   // back INTO the current, live dynasty — as opposed to importDynasty, which
   // always creates a brand-new, separate dynasty from a file. Same safety
@@ -20035,8 +20006,28 @@ export function DynastyProvider({ children }) {
       }
       return merged
     }
-    const socialFeedByYear = fillNestedGaps(backup.socialFeedByYear, target.socialFeedByYear)
-    const weekRecapsByYear = fillNestedGaps(backup.weekRecapsByYear, target.weekRecapsByYear)
+    // A cloud dynasty's feed is never on `target`, so compare with the server's.
+    const isCloud = target.storageType === 'cloud'
+    let liveFeed = target.socialFeedByYear
+    let liveRecaps = target.weekRecapsByYear
+    if (isCloud) {
+      try {
+        [liveFeed, liveRecaps] = await Promise.all([
+          getSocialFeedSubcollection(dynastyId, { serverFirst: true }),
+          getWeekRecapsSubcollection(dynastyId, { serverFirst: true }),
+        ])
+        // Older dynasties can still have recaps on the main doc.
+        liveRecaps = { ...liveRecaps }
+        for (const [year, byWeek] of Object.entries(target.weekRecapsByYear || {})) {
+          liveRecaps[year] = { ...byWeek, ...liveRecaps[year] }
+        }
+      } catch (err) {
+        console.error('[restoreDynastyFromBackup] could not read the current recaps and posts:', err)
+        return { success: false, error: 'Could not check what this dynasty already has. Nothing was changed. Try again.' }
+      }
+    }
+    const socialFeedByYear = fillNestedGaps(backup.socialFeedByYear, liveFeed)
+    const weekRecapsByYear = fillNestedGaps(backup.weekRecapsByYear, liveRecaps)
     const allAmericansByYear = fillGaps(backup.allAmericansByYear, target.allAmericansByYear)
     const awardsByYear = fillGaps(backup.awardsByYear, target.awardsByYear)
 
@@ -20048,21 +20039,25 @@ export function DynastyProvider({ children }) {
       // updateDynasty routes full players/games arrays correctly for both
       // tiers (subcollection for cloud, inline for local). Both unions
       // INCLUDE every existing target record, so cloud's orphan-cleanup path
-      // never finds anything to delete either way. The other fields are
-      // already-established main-doc/subcollection fields updateDynasty
-      // routes on its own (see OFF_MAIN_DOC), so handing it the merged
-      // objects is enough — no separate write path needed here.
+      // never finds anything to delete either way.
+      if (isCloud) {
+        const added = (merged, live) => Object.fromEntries(Object.entries(merged).map(([year, byWeek]) =>
+          [year, Object.fromEntries(Object.entries(byWeek).filter(([week, v]) => v !== live?.[year]?.[week]))]))
+        await saveOffMainDocFields(dynastyId, {
+          socialFeedByYear: added(socialFeedByYear, liveFeed),
+          weekRecapsByYear: added(weekRecapsByYear, liveRecaps),
+        })
+      }
       await updateDynasty(dynastyId, {
         players: mergedPlayers,
         games: mergedGamesResult,
-        socialFeedByYear,
-        weekRecapsByYear,
+        ...(isCloud ? {} : { socialFeedByYear, weekRecapsByYear }),
         allAmericansByYear,
         awardsByYear,
       })
     } catch (err) {
       console.error('[restoreDynastyFromBackup] write failed:', err)
-      return { success: false, error: 'Failed while writing the restored data into this dynasty.' }
+      return { success: false, error: err?.message || 'Failed while writing the restored data into this dynasty.' }
     }
 
     return { success: true, playersAdded, gamesAdded, extraFieldsFilled, playersTotal: mergedPlayers.length, gamesTotal: mergedGamesResult.length }
@@ -20148,10 +20143,18 @@ export function DynastyProvider({ children }) {
       // diff against the CURRENT live roster) and instead does a full
       // rewrite with deleteOrphans, so anything live has that the backup
       // doesn't is actually removed.
-      await updateDynasty(dynastyId, updates, { forceOverwrite: true })
+      if (target.storageType === 'cloud') {
+        const { weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers, ...rest } = updates
+        const keep = new Set((rest.games || []).map(g => String(g?.id)))
+        const removedGames = rest.games ? (target.games || []).filter(g => g?.id != null && !keep.has(String(g.id))) : []
+        await updateDynasty(dynastyId, rest, { forceOverwrite: true, confirmedRemovals: { gameIds: removedGames.map(g => g.id) } })
+        await saveOffMainDocFields(dynastyId, { weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers })
+      } else {
+        await updateDynasty(dynastyId, updates, { forceOverwrite: true })
+      }
     } catch (err) {
       console.error('[restoreDynastyFromBackupReplace] write failed:', err)
-      return { success: false, error: 'Failed while writing the restored data into this dynasty.' }
+      return { success: false, error: err?.message || 'Failed while writing the restored data into this dynasty.' }
     }
 
     return {
@@ -20892,7 +20895,6 @@ export function DynastyProvider({ children }) {
     // This ensures the imported dynasty is a completely separate entity
     const {
       id: oldId,
-      userId: oldUserId,
       lastModified: oldLastModified,
       createdAt: oldCreatedAt,
       shareCode: oldShareCode,
@@ -20900,8 +20902,9 @@ export function DynastyProvider({ children }) {
       googleSheetsByTeam: oldGoogleSheets,
       favorite: oldFavorite, // Don't carry over starred status
       _scoutStaffData: importedScoutStaffData, // legacy backups only; migrated onto scoutStaff below
-      ...cleanDynastyData
+      ...importedFields
     } = dynastyData
+    let cleanDynastyData = importedFields
 
     // Legacy backups stored Scout Staff config under _scoutStaffData (a separate
     // local IndexedDB store). It now lives on dynasty.scoutStaff, so lift an old
@@ -20962,6 +20965,9 @@ export function DynastyProvider({ children }) {
       }
     }
 
+    // The copy belongs to the importer alone.
+    cleanDynastyData = claimDynasty(cleanDynastyData, importerUid)
+
     // Save the dynasty using createDynasty logic
     const useLocalStorage = !storageService.isPremium()
 
@@ -20979,8 +20985,7 @@ export function DynastyProvider({ children }) {
         storageType: 'local'
       }
 
-      const currentDynasties = await indexedDBStorage.getDynasties() || []
-      const updatedDynasties = [...currentDynasties, importedDynasty]
+      const updatedDynasties = [...await readDeviceDynasties(), importedDynasty]
 
       // CRITICAL: Apply migrations to all dynasties (including the imported one)
       // This ensures roster data, movements, and tid structures are properly set up
@@ -20988,7 +20993,7 @@ export function DynastyProvider({ children }) {
       const migratedDynasties = applyMigrations(updatedDynasties)
 
       await indexedDBStorage.saveDynasties(migratedDynasties)
-      setDynasties(migratedDynasties)
+      setDynasties(prev => [...migratedDynasties, ...prev.filter(d => d.storageType === 'cloud')])
 
       reportProgress('complete', 'Import complete!', 100)
     } else {
@@ -21265,6 +21270,10 @@ export function DynastyProvider({ children }) {
       reader.readAsText(jsonFile)
     })
   }
+
+  /** Import a dynasty that is already loaded, e.g. one opened from a share link. */
+  const importDynastyData = (dynastyData, onProgress = null) =>
+    processImportData(dynastyData, (stage, message, progress, detail = null) => onProgress?.({ stage, message, progress, detail }))
 
   /**
    * Import a dynasty from a URL (e.g., Dropbox, GitHub raw)
@@ -21973,7 +21982,8 @@ export function DynastyProvider({ children }) {
 
   // Update a teambuilder team's data (name, abbreviation, colors, logo)
   const updateTeambuilderTeam = async (dynastyId, tid, updates) => {
-    const dynasty = dynasties.find(d => d.id === dynastyId)
+    // Not just the owner's own list: a league member saves here too.
+    const dynasty = await findDynastyById(dynastyId)
     if (!dynasty) return { success: false, message: 'Dynasty not found' }
 
     // For dynasties without an explicit dynasty.teams map, seed from the
@@ -21986,10 +21996,9 @@ export function DynastyProvider({ children }) {
     const oldAbbr = team.abbr
     const newAbbr = updates.abbreviation?.toUpperCase() || updates.abbr?.toUpperCase() || oldAbbr
 
-    // Build updated team object — preserve original isCustom flag so
-    // FBS overrides don't get re-flagged as TeamBuilder slots.
-    const updatedTeam = {
-      ...team,
+    const branding = {
+      tid: team.tid ?? Number(tid),
+      isFCS: team.isFCS,
       abbr: newAbbr,
       name: updates.name || team.name,
       // Split name parts ride alongside `name`; take the new values when the
@@ -21999,14 +22008,16 @@ export function DynastyProvider({ children }) {
       primaryColor: updates.primaryColor || team.primaryColor,
       secondaryColor: updates.secondaryColor || team.secondaryColor,
       logo: updates.logoUrl || updates.logo || team.logo,
+      // Preserved so FBS overrides don't get re-flagged as TeamBuilder slots.
       isCustom: team.isCustom || false,
     }
 
     // Single source of truth: write only to the tid slot. The legacy
-    // `customTeams` map is no longer maintained.
-    const dynastyUpdates = {
-      [`teams.${tid}`]: updatedTeam,
-    }
+    // `customTeams` map is no longer maintained. Field by field, so this never
+    // writes back an older copy of the team's seasons.
+    const dynastyUpdates = dynasty.teams?.[tid]
+      ? Object.fromEntries(Object.entries(branding).filter(([, v]) => v !== undefined).map(([field, v]) => [`teams.${tid}.${field}`, v]))
+      : { [`teams.${tid}`]: { ...team, ...branding } }
 
     // If team name changed and this is the user's current team, update dynasty.teamName
     if (updates.name && dynasty.currentTid === tid) {
@@ -22029,7 +22040,7 @@ export function DynastyProvider({ children }) {
   // unused tid (max(existing) + 1, with a floor of 1000 so we don't
   // collide with the reserved static FBS range 1-200).
   const addCustomTeam = async (dynastyId, newTeam) => {
-    const dynasty = dynasties.find(d => d.id === dynastyId)
+    const dynasty = await findDynastyById(dynastyId)
     if (!dynasty) return { success: false, message: 'Dynasty not found' }
 
     const sourceTeams = dynasty.teams || TEAMS
@@ -22679,6 +22690,7 @@ export function DynastyProvider({ children }) {
     exportDynasty,
     importDynasty,
     importDynastyFromUrl,
+    importDynastyData,
     processHonorPlayers,
     analyzeDocumentSize,
     optimizeDocumentSize,
