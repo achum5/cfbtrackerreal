@@ -754,6 +754,37 @@ export function createOrUpdateBowlGameShell(existingGames, { bowlName, year, use
 }
 
 /**
+ * The bowl game the current season's saved bowl answer says should exist but
+ * doesn't (dynasties from before the answer created the game itself). Returns
+ * { shell, games } to save, or null when there is nothing to add.
+ *
+ * Only the current season: for past seasons a missing game can mean the user
+ * removed it, or that the answer was for a school they no longer coach.
+ */
+export function backfillBowlGameShell(dynasty) {
+  const year = Number(dynasty?.currentYear)
+  const data = dynasty?.bowlEligibilityDataByYear?.[year]
+  if (!data?.eligible || !data.bowlGame) return null
+  // The answer is about the dynasty's own team, not a second team being viewed.
+  const userTid = Number(dynasty.coachTeamByYear?.[year]?.tid ?? getUserTeamTid(dynasty))
+  const games = dynasty.games || []
+  const existing = games.find(g => g && Number(g.year) === year && (
+    g.bowlName === data.bowlGame ||
+    (g.isBowlGame && (Number(g.team1Tid) === userTid || Number(g.team2Tid) === userTid))
+  ))
+  if (existing) return null
+  const opponentTid = data.opponentTid ?? getTidFromTeamName(data.opponent, dynasty.teams)
+  const next = createOrUpdateBowlGameShell(games, {
+    bowlName: data.bowlGame,
+    year,
+    userTid,
+    opponentTid,
+    isWeek1: isBowlInWeek1(data.bowlGame, dynasty),
+  })
+  return next === games ? null : { shell: next[next.length - 1], games: next }
+}
+
+/**
  * `games` with each game in `changed` replacing the one with the same id, or
  * added when there is none. Every other game is kept as it is.
  */

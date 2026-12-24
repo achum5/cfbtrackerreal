@@ -4,7 +4,7 @@ import { LAST_REGULAR_SEASON_WEEK, CONF_CHAMP_WEEK_SLOT, regularSeasonWeekOption
 import { preserveHeismanVideo, stripVideoUrl } from '../../utils/heismanVideo'
 import { saveWeeklyGamesChanges } from '../../services/dynastyService'
 import { Link, useParams, useNavigate, useLocation } from 'react-router-dom'
-import { useDynasty, getCurrentSchedule, getScheduleWithGameData, getCurrentRoster, getCurrentPreseasonSetup, getCurrentTeamRatings, getCurrentCoachingStaff, getCurrentGoogleSheet, findCurrentTeamGame, getCurrentTeamGames, GAME_TYPES, getGamesByType, getCurrentCustomConferences, MOVEMENT_TYPES, createMovement, getUserGamePerspective, isTeamInGame, getTeamGamePerspective, isFirstYearOnTeam, getCurrentTeamRecord, getTeamRecord, getCurrentTeamRanking, getTeamRanking, getEncourageTransfers, getRecruitingCommitments, buildRecruitingCommitmentUpdate, getConferenceChampionshipData, createOrUpdateCFPGameShells, createOrUpdateBowlGameShell, getUserCFPGameStatus, getCFPRoundDisplayName, propagateCFPWinner, findUserCFPGameShell, isPlayerOnRoster, getPlayerClassForYear, lookupByTeamYear, getTeamConferenceForDynasty, CLASS_PROGRESSION, replacePoll, RANK_SLOT } from '../../context/DynastyContext'
+import { useDynasty, getCurrentSchedule, getScheduleWithGameData, getCurrentRoster, getCurrentPreseasonSetup, getCurrentTeamRatings, getCurrentCoachingStaff, getCurrentGoogleSheet, findCurrentTeamGame, getCurrentTeamGames, GAME_TYPES, getGamesByType, getCurrentCustomConferences, MOVEMENT_TYPES, createMovement, getUserGamePerspective, isTeamInGame, getTeamGamePerspective, isFirstYearOnTeam, getCurrentTeamRecord, getTeamRecord, getCurrentTeamRanking, getTeamRanking, getEncourageTransfers, getRecruitingCommitments, buildRecruitingCommitmentUpdate, getConferenceChampionshipData, createOrUpdateCFPGameShells, createOrUpdateBowlGameShell, backfillBowlGameShell, getUserCFPGameStatus, getCFPRoundDisplayName, propagateCFPWinner, findUserCFPGameShell, isPlayerOnRoster, getPlayerClassForYear, lookupByTeamYear, getTeamConferenceForDynasty, CLASS_PROGRESSION, replacePoll, RANK_SLOT } from '../../context/DynastyContext'
 import { useAuth } from '../../context/AuthContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { useTeamColors } from '../../hooks/useTeamColors'
@@ -264,6 +264,7 @@ function Dashboard() {
   // Check if dynasty data is being lazily loaded
   const isLoadingDynastyData = loadingDynastyId === currentDynasty?.id
   const { user } = useAuth()
+  const isDynastyOwner = !currentDynasty?.userId || !user?.uid || currentDynasty.userId === user.uid
   const { toast } = useToast()
   const { id: dynastyId, shareCode } = useParams()
   const navigate = useNavigate()
@@ -959,74 +960,23 @@ function Dashboard() {
     }
   }, [currentDynasty?.id, currentDynasty?.currentYear, currentDynasty?.bowlEligibilityDataByYear])
 
-  // One-time migration: back-fill missing bowl game shells from
-  // bowlEligibilityDataByYear. Detection of "user has a bowl game" now
-  // reads games[] as the single source of truth (matches CFP's pattern);
-  // without this back-fill, existing dynasties whose wizard completed
-  // under the old flow — no shell auto-created — would silently lose
-  // their Bowl Game tile after the refactor.
-  //
-  // Deps deliberately exclude `currentDynasty.games`: an earlier draft
-  // included it and the effect re-ran on every game add/edit/delete,
-  // walking games[] once per bowl-year on each render. With ~1000
-  // games × ~10 years, that's a measurable per-interaction lag spike.
-  // The migration only needs to react to bowl-wizard data changes;
-  // the ref guard ensures it runs at most once per dynasty session.
+  // Dynasties whose bowl answers were saved before the answer created the game
+  // itself would have no Bowl Game tile: add this season's missing game, once
+  // per session. `games` is deliberately not a dep (that re-ran this on every
+  // game edit), so it has to wait until the games have finished loading.
   const bowlMigrationDoneRef = useRef(new Set())
   useEffect(() => {
     if (!currentDynasty?.id) return
-    if (isViewOnly) return
+    if (isViewOnly || !isDynastyOwner) return
     if (phaseOverride) return // calendar preview active — don't auto-write
-    const byYear = currentDynasty.bowlEligibilityDataByYear
-    // Don't mark done until data is actually present — lazy-loaded dynasties
-    // would otherwise get blocked on the first (empty) run and never retry.
-    if (!byYear || typeof byYear !== 'object' || Object.keys(byYear).length === 0) return
+    if (isLoadingDynastyData) return
+    // No games at all also means "not loaded yet" (or the load failed).
+    if (!currentDynasty.games?.length || !Object.keys(currentDynasty.bowlEligibilityDataByYear || {}).length) return
     if (bowlMigrationDoneRef.current.has(currentDynasty.id)) return
-    const games = currentDynasty.games || []
-    const userTid = getUserTeamTid(currentDynasty)
-    if (!userTid) return
-
-    let mutated = games
-    const shellsToSet = []
-    for (const [yearStr, data] of Object.entries(byYear)) {
-      // opponentTid is canonical; legacy rows only have a name. eligible+bowl
-      // still required, plus SOME opponent identity (tid or legacy name).
-      if (!data || !data.eligible || !data.bowlGame) continue
-      if (!data.opponentTid && !data.opponent) continue
-      const year = Number(yearStr)
-      if (!Number.isFinite(year)) continue
-      // Only skip if a shell already exists AND has bowlWeek set correctly.
-      // Shells missing bowlWeek (created before the field was added) still
-      // need to be updated so the "Enter your bowl game" tile can appear.
-      const existingShell = mutated.find(g =>
-        g && g.isBowlGame && Number(g.year) === year &&
-        (g.team1Tid === userTid || g.team2Tid === userTid)
-      )
-      if (existingShell?.bowlWeek) continue
-      const opponentTid = data.opponentTid
-        ?? getTidFromTeamName(data.opponent, currentDynasty?.teams)
-      if (!opponentTid) continue
-      mutated = createOrUpdateBowlGameShell(mutated, {
-        bowlName: data.bowlGame,
-        year,
-        userTid,
-        opponentTid,
-        isWeek1: isBowlInWeek1(data.bowlGame, currentDynasty),
-      })
-      const shell = mutated.find(g =>
-        g && g.isBowlGame && Number(g.year) === year &&
-        (g.team1Tid === userTid || g.team2Tid === userTid)
-      )
-      if (shell) shellsToSet.push(shell)
-    }
     bowlMigrationDoneRef.current.add(currentDynasty.id)
-    if (shellsToSet.length > 0) {
-      // Targeted write — only the back-filled bowl shells. The full-array
-      // updateDynasty({games}) path rewrites EVERY game (orphan cleanup),
-      // which freezes large cloud dynasties.
-      saveGameSetChanges(currentDynasty.id, { gamesToSet: shellsToSet, localGamesArray: mutated })
-    }
-  }, [currentDynasty?.id, currentDynasty?.bowlEligibilityDataByYear, currentDynasty?.teams, isViewOnly, saveGameSetChanges])
+    const missing = backfillBowlGameShell(currentDynasty)
+    if (missing) saveGameSetChanges(currentDynasty.id, { gamesToSet: [missing.shell], localGamesArray: missing.games })
+  }, [currentDynasty?.id, currentDynasty?.bowlEligibilityDataByYear, currentDynasty?.teams, isViewOnly, isLoadingDynastyData, saveGameSetChanges])
 
   // Restore new job state from saved dynasty data — MY answer only (owner
   // reads the dynasty-level field, members read their uid-keyed entry), so a
@@ -1274,7 +1224,6 @@ function Dashboard() {
   // Members read/write a uid-keyed entry in newJobDataByUser instead; every
   // write is uid-stamped so a legacy unstamped answer can be attributed to
   // the owner (pre-shared-league behavior).
-  const isDynastyOwner = !currentDynasty?.userId || !user?.uid || currentDynasty.userId === user.uid
   const myNewJobData = isDynastyOwner
     ? ((currentDynasty?.newJobData && (currentDynasty.newJobData.uid == null || currentDynasty.newJobData.uid === user?.uid)) ? currentDynasty.newJobData : null)
     : (currentDynasty?.newJobDataByUser?.[user?.uid] ?? null)
