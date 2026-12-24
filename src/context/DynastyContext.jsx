@@ -133,11 +133,12 @@ import { findMatchingPlayer, getPlayerLastHonorDescription, normalizePlayerName 
 import { syncDerivedFieldsFromV2, legacyMovementToCanonical, reconcileDevTraitMirror } from '../data/rosterModel'
 import { buildDefaultRosterPlayers, buildAllDefaultRosterPlayers, loadDefaultRosterRows, CFB27_LATEST_ROSTER_WEEK } from '../data/defaultRosterLoader'
 import { ownerNewJobData } from '../utils/newJobOwnership'
+import { moveOwnerToTeam, startNewJob } from '../utils/ownerJobMove'
 import { bulkSeedPlayers } from '../utils/cfb27BulkSeed'
 import { combinePlayerPatches, syncPlayersToSubcollection } from '../utils/cfb27SyncPlayers'
 import { chunkUpdateObject } from '../utils/updateChunker'
 import { firestoreDocSize, firestoreValueSize } from '../utils/firestoreSize'
-import { buildSyncPlan } from '../data/cfb27SaveSync'
+import { buildSyncPlan, findCoachMove } from '../data/cfb27SaveSync'
 import { mapSeasonInfo } from '../data/cfb27SaveImport'
 import { CFB27_TEAM_RATINGS } from '../data/cfb27TeamRatings'
 import { CFB27_TEAM_ABBRS } from '../data/cfb27TeamAbbrs'
@@ -146,7 +147,7 @@ import { CFB27_NIL_BUDGETS } from '../data/cfb27NilBudgets'
 import { normalizeAwardName, COACH_AWARD_KEYS } from '../utils/playerHeal'
 import { getFirstRoundSlotId, getSlotIdFromBowlName, getCFPGameId, CFP_BRACKET_SLOTS, DEFAULT_BOWL_CONFIG, getBowlForSlot, CFP_BRACKET_FLOW, getBracketFlowConfig } from '../data/cfpConstants'
 import { migrateDynastyToEditors, needsEditorsMigration, getMemberTeams, snapshotAllMembersForYear, getCoachNameForUid, canManageMembers, getMemberPhoto, setMemberPhotoValue } from '../data/leagueModel'
-import { migrateDynastyToCoaches, makeCoach, deriveMemberTeamsIndex, getCoaches, getCoachesControlledBy, getCurrentTeamsForControlledCoaches, getActiveCoachForTeam, setCoachSeason, carryForwardControlledCoaches, applyStaffMovesToCoaches, syncCoordinatorCoachesForTeamYear, assignCoachToRole, deriveCoachingStaffNames, reconcileOwnerCoachWithSeasonRecord } from '../data/coachModel'
+import { migrateDynastyToCoaches, makeCoach, deriveMemberTeamsIndex, getCoaches, getCurrentTeamsForControlledCoaches, carryForwardControlledCoaches, applyStaffMovesToCoaches, syncCoordinatorCoachesForTeamYear, assignCoachToRole, deriveCoachingStaffNames, reconcileOwnerCoachWithSeasonRecord } from '../data/coachModel'
 import { migrateTeamNameParts } from '../data/teams'
 import { isSameWeek, isSameYear } from '../utils/compareUtils'
 import { shapeTargetForDatabase } from '../utils/recruitAttributes'
@@ -11153,7 +11154,7 @@ export function DynastyProvider({ children }) {
       for (const [phase, ms] of Object.entries(actualPhaseDurations)) recordPhaseDuration(dynastyId, phase, ms)
     }
 
-    const dynasty = await findDynastyById(dynastyId)
+    let dynasty = await findDynastyById(dynastyId)
     if (!dynasty) {
       console.error('Dynasty not found:', dynastyId)
       return
@@ -11234,6 +11235,16 @@ export function DynastyProvider({ children }) {
       }
     }
     await enterPhase('buildPlan', 'Loading current roster & games…')
+    // The user took another job once last season was over: from here on, this
+    // sync works for the new school.
+    let coachMoveUpdate = {}
+    const coachMove = findCoachMove(dynastyForPlan, parsed, trackerYear)
+    if (coachMove) {
+      coachMoveUpdate = startNewJob(dynastyForPlan, coachMove, syncYear)
+      const switchTeam = (teams) => applyPendingUserTeam(setPendingUserTeam(teams, coachMove.tid, coachMove.position))
+      dynastyForPlan = { ...dynastyForPlan, ...coachMoveUpdate, teams: switchTeam(dynastyForPlan.teams) }
+      dynasty = { ...dynasty, ...coachMoveUpdate, teams: switchTeam(dynasty.teams) }
+    }
     // 2026-08-28: PC sync durability redesign — no more walker. It used to
     // step currentWeek/currentPhase toward the save's reported position one
     // phase-transition at a time, refusing to move at all if the step
@@ -11712,7 +11723,7 @@ export function DynastyProvider({ children }) {
     // setPendingUserTeam) so the rest of that existing job-change flow keeps
     // working unchanged — the only difference is this sync answers the
     // "did you take a new job" question instead of a manual Yes/No.
-    let userJobChangeUpdate = {}
+    let userJobChangeUpdate = coachMoveUpdate
     if (plan.userJobChange) {
       const { tid, position } = plan.userJobChange
       const abbr = getAbbrFromTid(plan.mergedTeams || dynasty.teams, tid)
@@ -11726,7 +11737,7 @@ export function DynastyProvider({ children }) {
       // left behind (e.g. the wrong dynasty's save file got uploaded once by
       // mistake), rather than leaving an incorrect "Taking a New Job" banner
       // stuck forever even after a correct re-sync.
-      userJobChangeUpdate = { newJobData: null }
+      userJobChangeUpdate = { ...coachMoveUpdate, newJobData: null }
       plan.mergedTeams = clearPendingUserTeam(plan.mergedTeams || dynasty.teams)
     }
 
@@ -11885,7 +11896,7 @@ export function DynastyProvider({ children }) {
         // background read during the other chunks can't swap the old ones back.
         players: mergedPlayers,
       }
-      const chunks = chunkUpdateObject(fullUpdate, { lastKeys: ['players', 'currentYear', 'currentPhase', 'currentWeek'] })
+      const chunks = chunkUpdateObject(fullUpdate, { lastKeys: ['players', 'currentTid', 'currentYear', 'currentPhase', 'currentWeek'] })
 
       // This chunked sequence fires far more updateDynasty calls than a
       // normal save — bump the realtime-listener skip window to its cap for
@@ -16588,70 +16599,16 @@ export function DynastyProvider({ children }) {
             // mirror its result into memberTeams + memberTeamHistory
             // so the TeamSwitcher and Coach Career picker see the
             // change immediately.
-            //
-            // Order matters: stamp memberTeamHistory for the year
-            // that just ended FIRST (with the OLD memberTeams, since
-            // the user coached that year on the old team), then swap
-            // memberTeams to the new team.
             const ownerUid = dynasty.userId
             const newUserTidEntry = Object.entries(teamsAfterFlip)
               .find(([_, t]) => t.userId === 'currentUser')
             if (ownerUid && newUserTidEntry) {
-              const newUserTid = Number(newUserTidEntry[0])
-              const seasonThatJustEnded = Number(dynasty.currentYear)
-              if (Number.isFinite(seasonThatJustEnded)) {
-                // Legacy mirror (kept for fallback / read-compat).
-                additionalUpdates.memberTeamHistory = snapshotAllMembersForYear(
-                  dynasty,
-                  seasonThatJustEnded,
-                )
-
-                // Coach entity (source of truth): advance the owner's ACTIVE
-                // coach onto the new team for the UPCOMING season. The ended
-                // season's byYear stays on the old team so its games keep
-                // attributing there; the new team is keyed to nextSeason so we
-                // never overwrite the season that just finished.
-                const oldTid = Number(dynasty.currentTid)
-                const activeCoach =
-                  getActiveCoachForTeam(dynasty, ownerUid, oldTid, seasonThatJustEnded) ||
-                  getCoachesControlledBy(dynasty, ownerUid)[0] || null
-                if (activeCoach) {
-                  const nextSeason = seasonThatJustEnded + 1
-                  const updatedCoach = setCoachSeason(activeCoach, nextSeason, {
-                    teamTid: newUserTid,
-                    role: newJobData.position || 'HC',
-                    hiredVia: 'carousel',
-                  })
-                  const nextCoaches = { ...getCoaches(dynasty), [activeCoach.cid]: updatedCoach }
-                  additionalUpdates.coaches = nextCoaches
-                  // Re-derive the security index from the updated coaches, merged
-                  // over the existing index so no member is dropped.
-                  additionalUpdates.memberTeams = {
-                    ...(dynasty.memberTeams || {}),
-                    ...deriveMemberTeamsIndex({
-                      ...dynasty,
-                      currentYear: seasonThatJustEnded,
-                      coaches: nextCoaches,
-                    }),
-                  }
-                }
-              }
-
-              // Fallback memberTeams swap when there was no coach to advance
-              // (un-migrated edge) — keeps the live team correct regardless.
-              if (additionalUpdates.memberTeams === undefined) {
-                const existingMemberTeams = dynasty.memberTeams || {}
-                const ownerCurrent = Array.isArray(existingMemberTeams[ownerUid])
-                  ? existingMemberTeams[ownerUid].map(Number)
-                  : []
-                const swapped = ownerCurrent.length > 0
-                  ? [newUserTid, ...ownerCurrent.slice(1).filter(t => t !== newUserTid)]
-                  : [newUserTid]
-                additionalUpdates.memberTeams = {
-                  ...existingMemberTeams,
-                  [ownerUid]: swapped,
-                }
-              }
+              Object.assign(additionalUpdates, moveOwnerToTeam(
+                dynasty,
+                Number(newUserTidEntry[0]),
+                newJobData.position || 'HC',
+                Number(dynasty.currentYear),
+              ))
             }
           }
         } catch (err) {

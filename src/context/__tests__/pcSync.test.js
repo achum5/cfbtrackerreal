@@ -314,3 +314,66 @@ describe('players an earlier sync marked graduated', () => {
     expect(d.players.find(p => p.pid === 900).teamsByYear).toEqual({ 2026: USER })
   })
 })
+
+describe('taking a new job', () => {
+  const NEW = TID[4]
+  const coach = (team, name = 'Pat Coach', position = 'HC') => ({ rawTid: team, position, name, careerStats: {} })
+  const inSave = (...coaches) => ({ userCoachInfo: coaches[0], userCoaches: coaches })
+  // One finished season, with the coach's name already known from a sync.
+  const season = { currentPhase: 'postseason', currentWeek: 4, userId: 'me', memberTeams: { me: [USER] }, userCoachPortrait: { name: 'Pat Coach' } }
+  const withCoach = (over) => open({
+    ...season, coaches: { c_1: { cid: 'c_1', name: 'Pat', controlledBy: 'me', status: 'active', byYear: { 2026: { teamTid: USER, role: 'HC' } } } }, ...over,
+  })
+  const lastWeek = { games: [bowl(17, 0, 5)], ...inSave(coach(0)) }
+
+  it.each(OFFSEASON_YEAR)('moves the dynasty to the new school once the next season starts, with the offseason save on %s', async (_, year) => {
+    const { sync } = withCoach()
+    await sync(saveAt([2026, 'bowl', 4], lastWeek))
+    let d = await sync(saveAt([year, 'offseason', 2], inSave(coach(4, 'Pat Coach', 'OC'))))
+    if (year === 2026) expect(d).toMatchObject({ currentTid: USER, newJobData: { teamTid: NEW } })
+
+    d = await sync(saveAt([2027, 'preseason'], { games: [game(1, 4, 1), game(1, 0, 2)], ...inSave(coach(4, 'Pat Coach', 'OC')) }))
+    expect(d).toMatchObject({ currentTid: NEW, teamName: d.teams[NEW].name, coachPosition: 'OC', memberTeams: { me: [NEW] } })
+    expect(d.newJobData ?? null).toBeNull()
+    expect([d.teams[NEW].userId, d.teams[USER].userId]).toEqual(['currentUser', null])
+    expect([2026, 2027].map(y => d.coachTeamByYear[y].tid)).toEqual([USER, NEW])
+    expect([2026, 2027].map(y => d.coaches.c_1.byYear[y].teamTid)).toEqual([USER, NEW])
+    expect(d.teams[NEW].byYear[2027].schedule.map(g => g.opponentTid)).toEqual([TID[1]])
+  })
+
+  it('catches up mid-season without doubling a game', async () => {
+    const { sync } = withCoach({ currentYear: 2027, currentPhase: 'preseason', currentWeek: 0 })
+    const slate = [played(1, 4, 1, 20, 10), played(1, 0, 2, 7, 3), game(2, 4, 3), game(2, 5, 0)]
+    await sync(saveAt([2027, 'regular', 2], { games: slate, ...inSave(coach(0)) }))
+    const d = await sync(saveAt([2027, 'regular', 2], { games: slate, ...inSave(coach(4)) }))
+    expect(d.currentTid).toBe(NEW)
+    expect(d.games).toHaveLength(4)
+    expect(d.teams[NEW].byYear[2027].schedule.map(g => [g.week, g.opponentTid])).toEqual([[1, TID[1]], [2, TID[3]]])
+  })
+
+  it('follows the owner in a save shared by several people, and nobody else', async () => {
+    const { sync } = withCoach()
+    let d = await sync(saveAt([2026, 'bowl', 4], { ...lastWeek, ...inSave(coach(7, 'Friend'), coach(0)) }))
+    expect(d.newJobData).toBeUndefined()
+    d = await sync(saveAt([2027, 'preseason'], inSave(coach(8, 'Friend'), coach(4))))
+    expect(d.currentTid).toBe(NEW)
+  })
+
+  it("leaves the dynasty alone when it can't tell which coach is the owner's", async () => {
+    // Older syncs kept the first human's name, which here is the friend's.
+    const { sync } = withCoach({ userCoachPortrait: { name: 'Friend' } })
+    const d = await sync(saveAt([2027, 'preseason'], inSave(coach(8, 'Friend'), coach(4))))
+    expect(d).toMatchObject({ currentTid: USER, userCoachPortrait: { name: 'Friend' } })
+    expect(d.newJobData).toBeUndefined()
+  })
+
+  it("doesn't move for one sync of somebody else's save", async () => {
+    const { sync } = withCoach()
+    await sync(saveAt([2026, 'bowl', 4], lastWeek))
+    let d = await sync(saveAt([2027, 'preseason'], inSave(coach(4, 'Stranger'))))
+    expect(d.currentTid).toBe(USER)
+    d = await sync(saveAt([2027, 'preseason'], inSave(coach(0))))
+    expect(d.currentTid).toBe(USER)
+    expect(d.newJobData).toBeNull()
+  })
+})

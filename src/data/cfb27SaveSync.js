@@ -75,6 +75,7 @@ import { attributeNamesFor } from '../utils/recruitAttributes'
 import { getCFPGameId, CFP_BRACKET_SLOTS } from './cfpConstants'
 import { mergeSimulatedDraftPicks } from './draftEngine'
 import { nextFreePid } from '../api/pids'
+import { getCoachesControlledBy } from './coachModel'
 import { hasPcDynastySynced } from '../editions'
 
 function normalizedNameTeamKey(name, tid) {
@@ -2032,6 +2033,53 @@ export function findUserCoachPortraitBootstrap(dynasty, parsed, userTid, rawTeam
 }
 
 /**
+ * The owner's own coach in the save. A save shared by several people flags every
+ * human's coach in no useful order, so there he's picked by name, or by still
+ * being in the job this dynasty has him in; null when neither settles it.
+ *
+ * `known` is false when a save's only coach isn't the one earlier syncs saw. He
+ * may be a new coach, or the save may belong to another dynasty, and one more
+ * sync of the same save settles that.
+ *
+ * @returns {{ coach: object|null, known: boolean }}
+ */
+export function findUserCoach(dynasty, parsed, userTid, rawTeamIdMap) {
+  const nameOf = (c) => String(c?.name || '').trim().toLowerCase()
+  const coaches = parsed.userCoaches?.length ? parsed.userCoaches : [parsed.userCoachInfo].filter(Boolean)
+  const synced = dynasty.userCoachPortrait
+  const names = new Set(getCoachesControlledBy(dynasty, dynasty.userId).map(nameOf))
+  // Older syncs stored the first human's name, whoever that was.
+  if (synced?.confirmed || coaches.length === 1) names.add(nameOf(synced))
+  names.delete('')
+  const named = coaches.filter((c) => names.has(nameOf(c)))
+  if (coaches.length === 1) return { coach: coaches[0], known: named.length === 1 || !nameOf(synced) }
+  if (named.length === 1) return { coach: named[0], known: true }
+  const sameJob = coaches.filter((c) => Number(rawTeamIdMap.get(c.rawTid)) === Number(userTid) && c.position === dynasty.coachPosition)
+  return { coach: sameJob.length === 1 ? sameJob[0] : null, known: sameJob.length === 1 }
+}
+
+/**
+ * The school and job the owner's coach has in the save's season when it isn't
+ * the one this dynasty has him in. Null until the season he took it during is
+ * over: what's left of that one still belongs to the old school.
+ *
+ * @returns {{ tid: number, position: string } | null}
+ */
+export function findCoachMove(dynasty, parsed, trackerYear) {
+  const year = Number(dynasty.currentYear)
+  const finished = finishedSeasonYear({
+    saveYear: year, phase: mapSeasonInfo(parsed.season)?.phase, trackerYear, trackerPhase: dynasty.currentPhase, games: dynasty.games,
+  })
+  if (finished === year || finished < Number(dynasty.startYear)) return null
+  const rawTeamIdMap = buildRawTeamIdMap(parsed.players || [], dynasty.teams || {})
+  const { coach, known } = findUserCoach(dynasty, parsed, dynasty.currentTid, rawTeamIdMap)
+  const tid = known ? Number(rawTeamIdMap.get(coach.rawTid)) : null
+  if (!dynasty.teams?.[tid]) return null
+  const sameJob = tid === Number(dynasty.currentTid) && coach.position === (dynasty.coachPosition || 'HC')
+  return sameJob ? null : { tid, position: coach.position }
+}
+
+/**
  * Assemble everything a sync needs to write, from one parsed save and the
  * dynasty's current state. Ties reconcilePlayers/reconcileRecruitingBoard
  * together with the whole-league team ratings/coaching staff/rankings
@@ -2729,13 +2777,15 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // flagged as the human) — IsUserControlled is the only reliable way to
   // identify the specific coach that's really the user, EXCEPT for the
   // narrow name-matched fallback and the one-time bootstrap above.
-  const userCoachPortrait = parsed.userCoachInfo
+  const { coach: userCoach } = findUserCoach(dynasty, parsed, userTid, rawTeamIdMap)
+  const userCoachPortrait = userCoach
     ? {
-        name: parsed.userCoachInfo.name ?? null,
-        genericHeadAssetName: parsed.userCoachInfo.generic_head_asset_name ?? null,
-        portraitId: parsed.userCoachInfo.portrait_id ?? null,
+        name: userCoach.name ?? null,
+        genericHeadAssetName: userCoach.generic_head_asset_name ?? null,
+        portraitId: userCoach.portrait_id ?? null,
+        confirmed: true,
       }
-    : userCoachPortraitFallback
+    : userCoachPortraitFallback && { ...userCoachPortraitFallback, confirmed: true }
   // TEMPORARY diagnostic — pinpointing a real report of the auto-loaded
   // coach headshot never appearing despite the gallery/CDN working. Shows
   // exactly which stage produced (or failed to produce) a value: the
@@ -2756,8 +2806,8 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // saved total is behind. Job security/prestige/bowl-and-title counters
   // used to be synced here too; trimmed since nothing in the app displays
   // them — see buildUserCoachInfo's header comment in extractPlayers.cjs.
-  const userCoachCareerStats = parsed.userCoachInfo
-    ? { ...(parsed.userCoachInfo.careerStats || {}) }
+  const userCoachCareerStats = userCoach
+    ? { ...(userCoach.careerStats || {}) }
     : null
   // Diagnostic for "my own coach profile isn't updating" reports —
   // userCoachCareerStats/userCoachPortrait are merge-only writes (only set
@@ -2773,9 +2823,9 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
       console.warn(`[cfb27Sync] userCoachInfo: came back null — your own coach profile was NOT updated by this sync (frozen on old data). ${diagText}`)
     }
   }
-  if (parsed.userCoachInfo) {
-    const newTid = rawTeamIdMap.get(parsed.userCoachInfo.rawTid)
-    const newPosition = parsed.userCoachInfo.position
+  if (userCoach) {
+    const newTid = rawTeamIdMap.get(userCoach.rawTid)
+    const newPosition = userCoach.position
     if (newTid != null) {
       if (Number(newTid) !== Number(userTid) || newPosition !== dynasty.coachPosition) {
         userJobChange = { tid: newTid, position: newPosition }
