@@ -132,6 +132,7 @@ import { importUniverse, mergePosts, ensureUniverseLoaded, DEFAULT_SOCIAL_SETTIN
 import { findMatchingPlayer, getPlayerLastHonorDescription, normalizePlayerName } from '../utils/playerMatching'
 import { mergeCommitments } from '../utils/importRows'
 import { buildRosterSave } from '../api/rosterSave'
+import { applyTitleGames } from '../api/confChamps'
 import { syncDerivedFieldsFromV2, legacyMovementToCanonical, reconcileDevTraitMirror } from '../data/rosterModel'
 import { buildDefaultRosterPlayers, buildAllDefaultRosterPlayers, loadDefaultRosterRows, CFB27_LATEST_ROSTER_WEEK } from '../data/defaultRosterLoader'
 import { ownerNewJobData } from '../utils/newJobOwnership'
@@ -15682,207 +15683,17 @@ export function DynastyProvider({ children }) {
     return gamesData
   }
 
-  // Add or update CPU conference championship games as proper game entries in the games[] array
-  // This ensures ALL games (user and CPU) are stored uniformly
-  const saveCPUConferenceChampionships = async (dynastyId, championships, year) => {
+  // Save one season's conference title games. `removed` = rows the user deleted
+  // (see api/confChamps.js); a conference the import leaves out is unchanged.
+  const saveCPUConferenceChampionships = async (dynastyId, championships, year, { removed = [] } = {}) => {
     if (blockIfReadOnly(dynastyId, 'save conference championships')) return
-    console.log('[saveCPUCC] Called with:', { dynastyId, championships, year })
-    // Use helper functions for consistent storage routing based on dynasty.storageType
     const dynasty = await findDynastyById(dynastyId)
-
     if (!dynasty) {
       console.error('[saveCPUCC] Dynasty not found:', dynastyId)
       return
     }
-
-    console.log('[saveCPUCC] Found dynasty:', dynasty.teamName)
-    // Get games using proper storage routing
-    const existingGames = await getDynastyGames(dynasty)
-    console.log('[saveCPUCC] Existing games count:', existingGames.length)
-    console.log('[saveCPUCC] Existing CC games:', existingGames.filter(g => g.isConferenceChampionship))
-
-    // Get user's team tid for this year. Member (non-owner) uses their own
-    // team; owner keeps year-accurate coachTeamByYear (job-change history).
-    const userTidForYear = (user?.uid && dynasty.userId !== user.uid ? activeUserTid : null) || dynasty.coachTeamByYear?.[year]?.tid || getCurrentTeamTid(dynasty)
-
-    // Find the user's CC game for this year (if any)
-    // Check both unified format (team1Tid/team2Tid) and legacy format (userTeam)
-    const userCCGame = existingGames.find(g => {
-      if (!g.isConferenceChampionship || Number(g.year) !== Number(year)) return false
-      // Unified format: check if user's tid matches
-      if (g.team1Tid === userTidForYear || g.team2Tid === userTidForYear) return true
-      // Legacy format: check userTeam field
-      if (g.userTeam && getTidFromAbbr(g.userTeam, dynasty) === userTidForYear) return true
-      return false
-    })
-    console.log('[saveCPUCC] User CC game found:', userCCGame)
-
-    // Check if the incoming championships data includes the user's conference
-    // If not, we need to preserve the user's manually entered CC game
-    const userConference = dynasty.conference
-    const championshipsIncludesUserConf = championships.some(cc =>
-      cc.conference?.toLowerCase() === userConference?.toLowerCase()
-    )
-    console.log('[saveCPUCC] User conference:', userConference)
-    console.log('[saveCPUCC] Championships includes user conf:', championshipsIncludesUserConf)
-    // Always preserve the user's existing CC game regardless of whether the sheet includes
-    // their conference. When the sheet DOES include the user's conf we patch the scores/ranks
-    // into the preserved game rather than replacing it with a sparse new entry — this keeps
-    // gameNote, links, id, createdAt, and any other rich data the user entered.
-    const shouldPreserveUserCCGame = !!userCCGame
-
-    // Filter out existing conference championship games for this year to avoid duplicates
-    // EXCEPT preserve user's CC game unconditionally
-    const filteredGames = existingGames.filter(g => {
-      // Keep games from different years
-      if (Number(g.year) !== Number(year)) return true
-      // Keep non-CC games
-      if (!g.isConferenceChampionship) return true
-      // Always preserve user's CC game — we'll patch scores into it below if the sheet
-      // includes their conference
-      if (shouldPreserveUserCCGame) {
-        const isUserGame = (g.team1Tid === userTidForYear || g.team2Tid === userTidForYear) ||
-                          (g.userTeam && getTidFromAbbr(g.userTeam, dynasty) === userTidForYear)
-        if (isUserGame) {
-          console.log('[saveCPUCC] Preserving user CC game')
-          return true
-        }
-      }
-      // Remove other CC games from same year (will be replaced with fresh data)
-      return false
-    })
-    console.log('[saveCPUCC] After filtering out CC games for year:', filteredGames.length)
-
-    // If the sheet includes the user's conference, patch the preserved game in-place with
-    // the sheet's scores/ranks instead of letting newGames create a competing sparse entry.
-    const userConfCCFromSheet = (userCCGame && championshipsIncludesUserConf)
-      ? championships.find(cc => cc.conference?.toLowerCase() === userCCGame.conference?.toLowerCase())
-      : null
-    if (userConfCCFromSheet) {
-      const pT1Tid = userConfCCFromSheet.team1Tid || getTidFromAbbr(userConfCCFromSheet.team1, dynasty)
-      const pT2Tid = userConfCCFromSheet.team2Tid || getTidFromAbbr(userConfCCFromSheet.team2, dynasty)
-      const pT1Score = parseInt(userConfCCFromSheet.team1Score)
-      const pT2Score = parseInt(userConfCCFromSheet.team2Score)
-      const pR1 = userConfCCFromSheet.team1Rank != null ? parseInt(userConfCCFromSheet.team1Rank, 10) : null
-      const pR2 = userConfCCFromSheet.team2Rank != null ? parseInt(userConfCCFromSheet.team2Rank, 10) : null
-      const pWinnerTid = pT1Score > pT2Score ? pT1Tid : pT2Tid
-      const patchIdx = filteredGames.findIndex(g =>
-        g.id === userCCGame.id ||
-        (g.isConferenceChampionship && Number(g.year) === Number(year) &&
-         g.conference?.toLowerCase() === userCCGame.conference?.toLowerCase()))
-      if (patchIdx >= 0) {
-        filteredGames[patchIdx] = {
-          ...filteredGames[patchIdx],
-          team1Tid: pT1Tid,
-          team2Tid: pT2Tid,
-          team1Score: pT1Score,
-          team2Score: pT2Score,
-          winnerTid: pWinnerTid,
-          ...(pR1 >= 1 && pR1 <= 25 ? { team1Rank: pR1 } : {}),
-          ...(pR2 >= 1 && pR2 <= 25 ? { team2Rank: pR2 } : {}),
-        }
-        console.log('[saveCPUCC] Patched scores into preserved user CC game for:', userCCGame.conference)
-      }
-    }
-
-    // Create game entries for each conference championship game
-    // UNIFIED FORMAT: Use tid-based fields, no legacy userTeam/opponent/teamScore/opponentScore/result
-    const newGames = championships
-      .filter(cc => {
-        // Only process games with valid data
-        if (!cc.team1 || !cc.team2) return false
-        if (cc.team1Score === null || cc.team1Score === undefined) return false
-        if (cc.team2Score === null || cc.team2Score === undefined) return false
-        // Skip user's conference — already handled by patching the preserved game above
-        if (userCCGame && cc.conference?.toLowerCase() === userCCGame.conference?.toLowerCase()) return false
-        return true
-      })
-      .map(cc => {
-        // Resolve team tids (accept both tid and abbr inputs).
-        const team1Tid = cc.team1Tid || getTidFromAbbr(cc.team1, dynasty)
-        const team2Tid = cc.team2Tid || getTidFromAbbr(cc.team2, dynasty)
-
-        // Determine winner (tid-based)
-        const team1Score = parseInt(cc.team1Score)
-        const team2Score = parseInt(cc.team2Score)
-        const winnerTid = team1Score > team2Score ? team1Tid : team2Tid
-
-        const r1 = cc.team1Rank != null ? parseInt(cc.team1Rank, 10) : null
-        const r2 = cc.team2Rank != null ? parseInt(cc.team2Rank, 10) : null
-        return {
-          id: `cc-${year}-${cc.conference?.replace(/\s+/g, '-').toLowerCase() || Date.now()}`,
-          isConferenceChampionship: true,
-          conference: cc.conference,
-          year: Number(year),
-          week: 'CCG',
-          gameType: GAME_TYPES.CONFERENCE_CHAMPIONSHIP,
-          // Team identification (tid only) - UNIFIED FORMAT
-          team1Tid,
-          team2Tid,
-          // Scores
-          team1Score,
-          team2Score,
-          // Rankings at time of game
-          ...(r1 >= 1 && r1 <= 25 ? { team1Rank: r1 } : {}),
-          ...(r2 >= 1 && r2 <= 25 ? { team2Rank: r2 } : {}),
-          // Home/away (CC games are neutral site)
-          homeTeamTid: null,
-          // Winner (tid-based)
-          winnerTid,
-          // Preserve any notes/links if they exist
-          gameNote: cc.gameNote || '',
-          links: cc.links || '',
-          createdAt: new Date().toISOString()
-        }
-      })
-
-    const updatedGames = [...filteredGames, ...newGames]
-    console.log('[saveCPUCC] newGames created:', newGames.length, newGames)
-    console.log('[saveCPUCC] updatedGames total:', updatedGames.length)
-
-    // Deduplicate CC games by year + conference
-    // Prefer the one that involves user's team (check using tid-based or legacy userTeam)
-    const deduplicatedGames = []
-    const ccGameKeys = new Set()
-    for (const game of updatedGames) {
-      if (game.isConferenceChampionship) {
-        const key = `cc-${game.year}-${game.conference?.toLowerCase()}`
-        if (ccGameKeys.has(key)) {
-          // Skip duplicate - but if this one is user's game and previous wasn't, swap
-          const existingIdx = deduplicatedGames.findIndex(g =>
-            g.isConferenceChampionship &&
-            g.year === game.year &&
-            g.conference?.toLowerCase() === game.conference?.toLowerCase()
-          )
-          if (existingIdx >= 0) {
-            // Check if this game involves user's team (unified or legacy format)
-            const thisIsUserGame = (game.team1Tid === userTidForYear || game.team2Tid === userTidForYear) ||
-                                  (game.userTeam && getTidFromAbbr(game.userTeam, dynasty) === userTidForYear)
-            const existingIsUserGame = (deduplicatedGames[existingIdx].team1Tid === userTidForYear ||
-                                       deduplicatedGames[existingIdx].team2Tid === userTidForYear) ||
-                                      (deduplicatedGames[existingIdx].userTeam &&
-                                       getTidFromAbbr(deduplicatedGames[existingIdx].userTeam, dynasty) === userTidForYear)
-
-            if (thisIsUserGame && !existingIsUserGame) {
-              console.log('[saveCPUCC] Replacing CPU CC game with user CC game for:', key)
-              deduplicatedGames[existingIdx] = game
-            } else {
-              console.log('[saveCPUCC] Skipping duplicate CC game:', key)
-            }
-          }
-          continue
-        }
-        ccGameKeys.add(key)
-      }
-      deduplicatedGames.push(game)
-    }
-    console.log('[saveCPUCC] After deduplication:', deduplicatedGames.length)
-    console.log('[saveCPUCC] Calling updateDynasty...')
-
-    await updateDynasty(dynastyId, { games: deduplicatedGames })
-    console.log('[saveCPUCC] updateDynasty complete')
-
-    return newGames
+    const { games } = applyTitleGames(dynasty, await getDynastyGames(dynasty), year, championships, removed)
+    await updateDynasty(dynastyId, { games })
   }
 
   // Multi-year save flow for the Conference Championships History sheet.
@@ -15890,21 +15701,16 @@ export function DynastyProvider({ children }) {
   // readConferenceChampionshipsHistoryFromSheet) and writes ALL years in
   // a single updateDynasty call.
   //
-  // This is an "edit history" flow — the sheet is the source of truth.
-  // Each year's pass FULLY WIPES that year's existing CC games and replaces
-  // them with whatever the sheet dictates. No user-game preservation, no
-  // partial overlays — the sheet wins. (Earlier iterations preserved the
-  // user's CC game when its conference row read blank, which broke
-  // re-submissions where the user was fixing a wrong conference mapping:
-  // the stale user game survived the wipe and shadowed the corrected entry
-  // through dedup. Re-saving the sheet now overwrites cleanly every time.)
+  // Each year goes through the same update as the single-season window: a row
+  // updates its game in place, and only a row the user deleted (`removedByYear`)
+  // takes a game away.
   //
   // Running every year in a single updateDynasty call (instead of one call
   // per year) avoids the React-state staleness window where a second
   // call's findDynastyById would still see the pre-write currentDynasty.
   //
   // Returns: { yearsApplied: number[], gameCountsByYear: { [year]: number } }
-  const saveConferenceChampionshipsHistoryFromSheet = async (dynastyId, byYear) => {
+  const saveConferenceChampionshipsHistoryFromSheet = async (dynastyId, byYear, removedByYear = {}) => {
     if (blockIfReadOnly(dynastyId, 'save conference championships history')) return
 
     const dynasty = await findDynastyById(dynastyId)
@@ -15913,91 +15719,16 @@ export function DynastyProvider({ children }) {
       return
     }
 
-    const existingGames = await getDynastyGames(dynasty)
+    let runningGames = await getDynastyGames(dynasty)
     const yearsApplied = []
     const gameCountsByYear = {}
-
-    // CCG detection that survives partial data — some legacy/imported games
-    // only set one of the two flags, so checking either keeps the wipe
-    // exhaustive.
-    const isCCGEntry = (g) =>
-      g?.isConferenceChampionship === true ||
-      g?.gameType === GAME_TYPES.CONFERENCE_CHAMPIONSHIP
-
-    // Start from the full existing games array and apply each year's
-    // edits in turn. Each year's pass: remove ALL of that year's CC games,
-    // then append the filtered/converted new games.
-    let runningGames = [...existingGames]
-
-    for (const yearKey of Object.keys(byYear || {})) {
+    for (const yearKey of new Set([...Object.keys(byYear || {}), ...Object.keys(removedByYear)])) {
       const year = Number(yearKey)
       if (!Number.isFinite(year)) continue
-      const championships = Array.isArray(byYear[yearKey]) ? byYear[yearKey] : []
-
-      // Member (non-owner) uses their own team; owner keeps year-accurate history.
-      const userTidForYear = (user?.uid && dynasty.userId !== user.uid ? activeUserTid : null) || dynasty.coachTeamByYear?.[year]?.tid || getCurrentTeamTid(dynasty)
-
-      const filtered = runningGames.filter(g => {
-        if (Number(g.year) !== Number(year)) return true
-        if (!isCCGEntry(g)) return true
-        return false // drop every CC game for this year — sheet is authoritative
-      })
-
-      const newGamesForYear = championships
-        .filter(cc => {
-          if (!cc?.team1 || !cc?.team2) return false
-          if (cc.team1Score === null || cc.team1Score === undefined) return false
-          if (cc.team2Score === null || cc.team2Score === undefined) return false
-          return true
-        })
-        .map(cc => {
-          const team1Tid = cc.team1Tid || getTidFromAbbr(cc.team1, dynasty)
-          const team2Tid = cc.team2Tid || getTidFromAbbr(cc.team2, dynasty)
-          const team1Score = parseInt(cc.team1Score)
-          const team2Score = parseInt(cc.team2Score)
-          const winnerTid = team1Score > team2Score ? team1Tid : team2Tid
-          return {
-            id: `cc-${year}-${cc.conference?.replace(/\s+/g, '-').toLowerCase() || Date.now()}`,
-            isConferenceChampionship: true,
-            conference: cc.conference,
-            year: Number(year),
-            week: 'CCG',
-            gameType: GAME_TYPES.CONFERENCE_CHAMPIONSHIP,
-            team1Tid,
-            team2Tid,
-            team1Score,
-            team2Score,
-            homeTeamTid: null,
-            winnerTid,
-            gameNote: cc.gameNote || '',
-            links: cc.links || '',
-            createdAt: new Date().toISOString(),
-          }
-        })
-
-      // Deduplicate this year's new entries by conference (prefer the
-      // entry involving the user's team if there's a collision).
-      const seenConfKeys = new Map()
-      const dedupedNew = []
-      for (const game of newGamesForYear) {
-        const key = `cc-${game.year}-${game.conference?.toLowerCase()}`
-        if (seenConfKeys.has(key)) {
-          const existingIdx = seenConfKeys.get(key)
-          const thisIsUserGame = (game.team1Tid === userTidForYear || game.team2Tid === userTidForYear)
-          const existingIsUserGame = (dedupedNew[existingIdx].team1Tid === userTidForYear ||
-                                      dedupedNew[existingIdx].team2Tid === userTidForYear)
-          if (thisIsUserGame && !existingIsUserGame) {
-            dedupedNew[existingIdx] = game
-          }
-          continue
-        }
-        seenConfKeys.set(key, dedupedNew.length)
-        dedupedNew.push(game)
-      }
-
-      runningGames = [...filtered, ...dedupedNew]
+      const { games, saved } = applyTitleGames(dynasty, runningGames, year, byYear?.[yearKey], removedByYear[yearKey])
+      runningGames = games
       yearsApplied.push(year)
-      gameCountsByYear[year] = dedupedNew.length
+      gameCountsByYear[year] = saved
     }
 
     await updateDynasty(dynastyId, { games: runningGames })

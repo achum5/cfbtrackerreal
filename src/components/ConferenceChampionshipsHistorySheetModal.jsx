@@ -24,6 +24,7 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { normalizeConfChampHistoryRows } from '../utils/confChampHistoryRealign'
 import { splitTsv } from '../utils/tsvParse'
+import { changedRows, removedByHand, requireKnownTeams } from '../utils/importRows'
 import { getTeamNameOptions, getTeamNameLabel, getTeamNameAliases } from '../data/teamRegistry'
 
 const isMobileDevice = () => {
@@ -465,59 +466,22 @@ FINAL CHECK before you send
     }
   }, [isOpen])
 
-  // Apply a parsed { years, byYear } result (from the Google sheet OR a local
-  // paste) through the SAME empty-tab guardrail + year-authoritative save. The
-  // save (saveConferenceChampionshipsHistoryFromSheet) replaces each included
-  // year's CC games and dedupes by conference, so a year not present in `byYear`
-  // is left untouched. Returns true when the save ran, false when everything was
-  // refused (so the caller knows not to close on a no-op).
-  const applyHistoryResult = async (result) => {
-    if (!result.years || result.years.length === 0) {
-      toast.error('No conference championship data found. Check your entry and try again.')
+  // Save a parsed { byYear } result (from the Google sheet OR a local paste).
+  // Rows update their games in place and a year or conference that isn't listed
+  // is unchanged; `removedByYear` holds the rows the user deleted. Returns false
+  // when there was nothing to save (so the caller knows not to close).
+  const applyHistoryResult = async (result, removedByYear = {}) => {
+    const hasResult = (cc) => cc?.team1Tid != null && cc.team2Tid != null && cc.team1Score != null && cc.team2Score != null
+    if (!Object.values(result.byYear || {}).flat().some(hasResult) && !Object.keys(removedByYear).length) {
+      toast.error('No conference championship results found, so nothing was saved. Each row needs both teams and both scores.')
       return false
     }
 
-    // Guardrail: any year that came back fully blank AND has ≥1 existing CC
-    // games in the dynasty gets dropped from the save. Almost always an
-    // accidental wipe — refusing keeps the existing history intact.
-    const existingCCCountByYear = {}
-    for (const g of (currentDynasty.games || [])) {
-      if (!(g?.isConferenceChampionship || g?.gameType === 'conference_championship')) continue
-      const y = Number(g.year)
-      if (!Number.isFinite(y)) continue
-      existingCCCountByYear[y] = (existingCCCountByYear[y] || 0) + 1
-    }
-    const refusedYears = []
-    const safeByYear = {}
-    for (const [yearStr, list] of Object.entries(result.byYear)) {
-      const year = Number(yearStr)
-      const validRows = (list || []).filter(cc =>
-        cc?.team1 && cc?.team2 && cc.team1Score != null && cc.team2Score != null
-      ).length
-      if (validRows === 0 && (existingCCCountByYear[year] || 0) >= 1) {
-        refusedYears.push(year)
-        continue
-      }
-      safeByYear[yearStr] = list
-    }
-    if (refusedYears.length > 0) {
-      refusedYears.sort((a, b) => b - a)
-      toast.error(
-        `Skipped ${refusedYears.join(', ')} — empty year${refusedYears.length === 1 ? '' : 's'} would have wiped existing CC games. Re-enter at least one row to save those years.`,
-        { duration: 8000 },
-      )
-    }
-    if (Object.keys(safeByYear).length === 0 && refusedYears.length > 0) {
-      return false
-    }
+    const applied = await saveConferenceChampionshipsHistoryFromSheet(currentDynasty.id, result.byYear, removedByYear)
 
-    const applied = await saveConferenceChampionshipsHistoryFromSheet(
-      currentDynasty.id,
-      safeByYear,
-    )
-
-    const yearsTouched = applied?.yearsApplied || []
-    const totalGames = Object.values(applied?.gameCountsByYear || {}).reduce((s, n) => s + n, 0)
+    const counts = applied?.gameCountsByYear || {}
+    const yearsTouched = (applied?.yearsApplied || []).filter((y) => counts[y] > 0)
+    const totalGames = Object.values(counts).reduce((s, n) => s + n, 0)
     toast.success(
       `Saved Conference Championships — ${totalGames} game${totalGames === 1 ? '' : 's'} across ${yearsTouched.length} year${yearsTouched.length === 1 ? '' : 's'}.`,
     )
@@ -525,17 +489,12 @@ FINAL CHECK before you send
   }
 
   // Local paste import: the AI emits Year<TAB>Conference<TAB>Team1<TAB>Team2<TAB>
-  // Score1<TAB>Score2 rows. parseConferenceChampionshipsHistoryLocal groups by
-  // the per-row year and returns the SAME { years, byYear } shape the Google
-  // reader returns, so applyHistoryResult (guardrail + year-authoritative save)
-  // runs unchanged.
-  const handleLocalImport = async (text) => {
-    const result = parseConferenceChampionshipsHistoryLocal(
-      splitTsv(text),
-      currentDynasty?.teams || currentDynasty?.customTeams,
-    )
-    const saved = await applyHistoryResult(result)
-    if (saved) onClose()
+  // Score1<TAB>Score2 rows.
+  const handleLocalImport = async (text, meta) => {
+    const read = (rows) => parseConferenceChampionshipsHistoryLocal(rows, currentDynasty?.teams || currentDynasty?.customTeams)
+    requireKnownTeams(Object.values(read(changedRows(meta)).byYear).flat())
+    const removed = read(removedByHand(meta, [0, 1]).map((r) => r.seed))
+    if (await applyHistoryResult(read(splitTsv(text)), removed.byYear)) onClose()
   }
 
   const handleSyncFromSheet = async (alsoDelete = false) => {

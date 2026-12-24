@@ -89,6 +89,7 @@ import { normalizeLeavingReason } from '../../utils/leavingReason'
 import { findRosterPlayerByName } from '../../utils/playerMatching'
 import { splitBowlWeek1Games, splitBowlWeek2Games } from '../../utils/bowlEntry'
 import { requireMatches, splitUnlisted, targetsNotOurs, unmatchedNamesMessage } from '../../utils/importRows'
+import { mergeTitleRows } from '../../api/confChamps'
 import { buildPlayersLeavingSave } from '../../api/playersLeaving'
 import { buildTransferDestinationsSave } from '../../api/transferDestinations'
 import { buildPortalTransferClassSave, buildFringeCaseClassSave, getFringeCasePlayers } from '../../api/classAssignments'
@@ -8599,25 +8600,15 @@ function Dashboard() {
       <ConferenceChampionshipModal
         isOpen={showCCModal}
         onClose={() => setShowCCModal(false)}
-        onSave={async (championships) => {
-          console.log('[CC Sheet] onSave called with championships:', championships)
-          // Store championships by year to preserve history
+        onSave={async (championships, options) => {
           const year = currentDynasty.currentYear
-          console.log('[CC Sheet] Current year:', year)
-          const existingByYear = currentDynasty.conferenceChampionshipsByYear || {}
-          console.log('[CC Sheet] Existing by year:', existingByYear)
-          console.log('[CC Sheet] Calling updateDynasty...')
+          const byYear = currentDynasty.conferenceChampionshipsByYear || {}
+          const rows = mergeTitleRows(byYear[year], championships, options?.removed)
           await updateDynasty(currentDynasty.id, {
-            conferenceChampionships: championships, // Keep current year for display
-            conferenceChampionshipsByYear: {
-              ...existingByYear,
-              [year]: championships
-            }
+            conferenceChampionships: rows, // Keep current year for display
+            conferenceChampionshipsByYear: { ...byYear, [year]: rows },
           })
-          console.log('[CC Sheet] updateDynasty complete, calling saveCPUConferenceChampionships...')
-          // UNIFIED: Also save CPU CC games to games[] array for consistent game recap experience
-          await saveCPUConferenceChampionships(currentDynasty.id, championships, year)
-          console.log('[CC Sheet] saveCPUConferenceChampionships complete')
+          await saveCPUConferenceChampionships(currentDynasty.id, championships, year, options)
         }}
         currentYear={currentDynasty.currentYear}
         teamColors={teamColors}

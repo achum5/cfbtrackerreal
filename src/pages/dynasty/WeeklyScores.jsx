@@ -28,6 +28,7 @@ import { regularSeasonWeekOptions, weeksInUse } from '../../utils/seasonCalendar
 import { useTeamColors } from '../../hooks/useTeamColors'
 import SportsbookPanel, { SPORTSBOOK_TABS, isChampConference } from '../../components/SportsbookPanel'
 import withDynasty from '../../components/withDynasty'
+import { mergeTitleRows } from '../../api/confChamps'
 
 // -1 = preseason preview (before week 0 games). Regular season is Week 0-14
 // (Week 15 appears only when this year's data still uses it — see
@@ -587,14 +588,15 @@ function WeeklyScores() {
   const handleYearChange = (y) => navigate(`${pathPrefix}/weekly-scores/${y}/${displayWeek}`)
   const handleWeekChange = (w) => navigate(`${pathPrefix}/weekly-scores/${displayYear}/${w}`)
 
-  const handleCCModalSave = async (championships) => {
+  const handleCCModalSave = async (championships, options) => {
     const year = displayYear
-    const existingByYear = currentDynasty.conferenceChampionshipsByYear || {}
+    const byYear = currentDynasty.conferenceChampionshipsByYear || {}
+    const rows = mergeTitleRows(byYear[year], championships, options?.removed)
     await updateDynasty(currentDynasty.id, {
-      conferenceChampionships: championships,
-      conferenceChampionshipsByYear: { ...existingByYear, [year]: championships },
+      ...(Number(year) === Number(currentDynasty.currentYear) ? { conferenceChampionships: rows } : {}),
+      conferenceChampionshipsByYear: { ...byYear, [year]: rows },
     })
-    await saveCPUConferenceChampionships(currentDynasty.id, championships, year)
+    await saveCPUConferenceChampionships(currentDynasty.id, championships, year, options)
     setCcModalOpen(false)
   }
 
