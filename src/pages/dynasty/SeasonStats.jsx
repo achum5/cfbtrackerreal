@@ -6,6 +6,7 @@ import { getTeamLogoByTid } from '../../data/teams'
 import { getAbbrFromTid } from '../../data/teamRegistry'
 import { getPlayerTid } from '../../data/rosterModel'
 import { groupForPosition } from '../../data/positionGroups'
+import { passerRating } from '../../utils/passerRating'
 import { PageHero, Card, EmptyState, Select, Input } from '../../components/ui'
 import SortableStatsTable from '../../components/SortableStatsTable'
 
@@ -56,17 +57,6 @@ function rate(n, d) {
 }
 function pct(n, d) {
   return d > 0 ? (n / d) * 100 : 0
-}
-// Standard NCAA passer-efficiency formula — same one DynastyRecords.jsx
-// uses for its Passing leaderboard's Passer Rating column. There is no
-// ESPN-style QBR tracked anywhere in this app.
-function passerRating(cmp, att, yds, td, int) {
-  if (att <= 0) return 0
-  const a = Math.max(0, Math.min(((cmp / att) - 0.3) * 20, 2.375))
-  const b = Math.max(0, Math.min(((yds / att) - 3) * 0.25, 2.375))
-  const c = Math.max(0, Math.min((td / att) * 20, 2.375))
-  const d = Math.max(0, 2.375 - ((int / att) * 25))
-  return ((a + b + c + d) / 6) * 100
 }
 
 // Raw statsByYear[year][category] -> flat numeric row, field names
