@@ -7,6 +7,7 @@ import { useTeamColors } from '../hooks/useTeamColors'
 import Sidebar from '../components/Sidebar'
 import NewsTicker from '../components/NewsTicker/NewsTicker'
 import TeamSwitcher from '../components/TeamSwitcher'
+import DynastyLoadNotice from '../components/DynastyLoadNotice'
 import MemberOnboardingModal from '../components/MemberOnboardingModal'
 
 // Check if we're on a desktop-sized screen
@@ -118,6 +119,7 @@ export default function DynastyDashboard() {
         className={`min-w-0 transition-[margin] duration-300 ${sidebarOpen ? 'lg:ml-56' : ''}`}
         style={{ paddingBottom: 'calc(56px + env(safe-area-inset-bottom, 0px))' }}
       >
+        <DynastyLoadNotice />
         <RouteErrorBoundary>
           <Suspense fallback={<RouteFallback />}>
             <Outlet />

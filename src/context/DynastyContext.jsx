@@ -8157,6 +8157,8 @@ export function DynastyProvider({ children }) {
   const currentDynastyRef = useRef(null)
   // Track which dynasty is currently having its data loaded
   const [loadingDynastyId, setLoadingDynastyId] = useState(null)
+  // The dynasty whose last load failed (a slow connection timing out, mostly)
+  const [failedDynastyId, setFailedDynastyId] = useState(null)
 
   // Keep the listener-readable ref in sync with currentDynasty.
   useEffect(() => {
@@ -8507,6 +8509,7 @@ export function DynastyProvider({ children }) {
     }
 
     setLoadingDynastyId(dynastyId)
+    setFailedDynastyId(null)
     const trackingPcLoad = isPcAutoDynasty(dynasty)
     if (trackingPcLoad) startPcLoadProgress(dynastyId)
 
@@ -8888,6 +8891,7 @@ export function DynastyProvider({ children }) {
       loadedDynastyIdsRef.current.add(dynastyId)
     } catch (err) {
       console.error(`Error loading dynasty data for ${dynastyId}:`, err)
+      setFailedDynastyId(dynastyId)
     } finally {
       setLoadingDynastyId(null)
     }
@@ -22122,6 +22126,8 @@ export function DynastyProvider({ children }) {
     loading,
     cloudSyncing,
     loadingDynastyId,
+    failedDynastyId,
+    loadDynastyData,
     isDynastyLoaded,
     blockIfLoading,
     isPcDynastyDataConfirmed,

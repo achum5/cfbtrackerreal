@@ -12,6 +12,7 @@ import DynastyMigrationModal from './DynastyMigrationModal'
 import CFB27SyncModal from './CFB27SyncModal'
 import { needsV2Migration, isCleanButUnstamped } from '../data/migrateDynastyV2'
 import { useToast, useConfirm } from './ui'
+import DynastyLoadNotice from './DynastyLoadNotice'
 import { preloadCommonDynastyPages } from '../routes/lazyPages'
 import { isPcAutoDynasty, hasPcDynastySynced } from '../editions'
 import { titleForPath } from '../utils/pageTitle'
@@ -1275,18 +1276,14 @@ export default function Layout({ children }) {
         {isDynastyPage ? (
           <div key={location.pathname} className="max-w-[1440px] mx-auto w-full page-enter">
             {pcDataPending ? (
-              <PcLoadProgress dynastyId={currentDynasty?.id} getPcLoadProgress={getPcLoadProgress} />
+              <>
+                <DynastyLoadNotice />
+                <PcLoadProgress dynastyId={currentDynasty?.id} getPcLoadProgress={getPcLoadProgress} />
+              </>
             ) : needsInitialSync ? (
               <InitialSyncRequired onSync={isViewOnly ? null : () => setShowCfb27SyncModal(true)} />
             ) : (
-              <>
-                {!dynastyLoaded && loadingDynastyId === currentDynasty?.id && (
-                  <p role="status" className="mb-4 text-sm text-txt-secondary">
-                    Loading your dynasty. Some of it may look empty until this finishes.
-                  </p>
-                )}
-                {children}
-              </>
+              children
             )}
           </div>
         ) : (
