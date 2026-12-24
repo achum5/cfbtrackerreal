@@ -50,6 +50,7 @@ import {
   mapScheduleForTeam,
   APP_CCG_WEEK,
   APP_PRESEASON_WEEK,
+  isConfTitleRow,
   mapSeasonInfo,
   mapPosition,
   mapClass,
@@ -1227,19 +1228,6 @@ export function computeGamesLockBoundary(phase, week) {
 // redesign (2026-08-28) for why: a locked week's data is the one thing
 // that can never be silently lost, and an automated process that can still
 // see it is a process that can still, someday, get it wrong.
-// Army (tid 6) and Navy (tid 66) — the app's static, non-teambuilder FBS
-// slots. Their annual rivalry game is fixed the week BEFORE conference
-// championship weekend, but this save's own week numbering lands it on the
-// same week number the app treats as CCG week (see isCCG below), so the
-// plain week-match heuristic alone tags it a "conference championship" even
-// though it's never one — Army-Navy decides nothing about either team's
-// conference and, since 2024, both sides are in the American besides,
-// making a same-conference check alone unable to catch this. Hardcoded
-// because there's exactly one such fixed, decides-nothing rivalry landing on
-// CCG week — not a general pattern worth a data-driven rule for.
-const ARMY_NAVY_TIDS = new Set([6, 66])
-const isArmyNavyMatchup = (t1, t2) => ARMY_NAVY_TIDS.has(t1) && ARMY_NAVY_TIDS.has(t2)
-
 export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existingGames, userTid, year, gamesLockBoundary) {
   const lockedThroughWeek = Number.isFinite(gamesLockBoundary) ? gamesLockBoundary : -1
   // The save's own Conference Championship week (SeasonInfo's
@@ -1256,7 +1244,9 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
   for (const g of existingGames || []) {
     if ((g.gameType !== 'regular' && g.gameType !== 'conference_championship') || Number(g.year) !== year) continue
     if (g.team1Tid == null || g.team2Tid == null) continue
-    existingByMatchup.set(`${g.week}:${cpuGameId(year, g.week, g.team1Tid, g.team2Tid)}`, g)
+    // A loaded title game carries week 'CCG' instead of the number.
+    const week = g.gameType === 'conference_championship' ? APP_CCG_WEEK : g.week
+    existingByMatchup.set(`${week}:${cpuGameId(year, week, g.team1Tid, g.team2Tid)}`, g)
   }
 
   const toWrite = []
@@ -1275,9 +1265,12 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
     let homeAppTid = g.homeTeamId === 255 ? FCS_FILLER_NAME_TO_TID[g.homeTeam] ?? null : rawTeamIdMap.get(g.homeTeamId)
     let awayAppTid = g.awayTeamId === 255 ? FCS_FILLER_NAME_TO_TID[g.awayTeam] ?? null : rawTeamIdMap.get(g.awayTeamId)
     if (homeAppTid == null || awayAppTid == null) continue
-    if (homeAppTid === userTid || awayAppTid === userTid) continue // handled by the user-team pipeline instead
+    // The user's regular season goes through the schedule diff; their title
+    // game isn't part of that schedule, so it's written here like everyone's.
+    const isUserGame = homeAppTid === userTid || awayAppTid === userTid
+    const isCCG = isConfTitleRow(g.week, ccgWeek, homeAppTid, awayAppTid)
+    if (isUserGame && !isCCG) continue
 
-    const isCCG = ccgWeek != null && g.week === ccgWeek && !isArmyNavyMatchup(homeAppTid, awayAppTid)
     // File the CCG under the app's canonical Conference Championship week
     // rather than whatever number this save used. The save's CCG week is not
     // fixed (15 and 16 both observed), so carrying it through raw put
@@ -1353,8 +1346,8 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
           // 'regular' with no isConferenceChampionship flag) the next time
           // it's touched, same "save always wins" rule as every other field.
           // Fully bidirectional (not "existing wins" once already tagged
-          // one way) — a matchup like Army-Navy, excluded from isCCG by
-          // isArmyNavyMatchup above, needs this to also heal a record
+          // one way) — a matchup like Army-Navy, excluded from isCCG
+          // above, needs this to also heal a record
           // mis-tagged 'conference_championship' by an older sync BACK to
           // 'regular', not just heal the other, more common direction.
           gameType: isCCG ? 'conference_championship' : 'regular',
@@ -1379,7 +1372,9 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
           team2Score,
           homeTeamTid: homeAppTid,
           isPlayed: played,
-          isCPUGame: true,
+          ...(isUserGame
+            ? { userTid, opponentTid: homeAppTid === userTid ? awayAppTid : homeAppTid }
+            : { isCPUGame: true }),
           ...(quarters ? { quarters } : {}),
           ...(overtimes ? { overtimes } : {}),
           ...(box ? { boxScore: box } : {}),
@@ -2353,8 +2348,8 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // Schedule/scores for the user's own team — raw material for the caller's
   // computeScheduleDiff/applyScheduleDiff + isGamePlayed pass.
   const userCcgWeek = parsed.season?.conferenceChampionshipWeek ?? null
-  const ccgUserWeek = (w) => (userCcgWeek != null && w === userCcgWeek ? APP_CCG_WEEK : w)
   const scheduleForUserTeam = mapScheduleForTeam(parsed.games, rawTeamIdMap, userTid, dynastyTeams, userCcgWeek)
+    .filter((entry) => !entry.isConferenceChampionship)
   const gameScoresForUserTeam = (parsed.games || [])
     .filter((g) => g.weekType === 'RegularSeason' && g.status !== 'Unplayed')
     .map((g) => {
@@ -2372,7 +2367,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
         // matched to schedule entries BY WEEK, so a CCG normalized on one side
         // and left raw on the other would leave the conference championship
         // permanently scoreless ("Upcoming") even once it had been played.
-        week: ccgUserWeek(g.week), homeTid, awayTid, homeScore: g.homeScore, awayScore: g.awayScore,
+        week: isConfTitleRow(g.week, userCcgWeek, homeTid, awayTid) ? APP_CCG_WEEK : g.week, homeTid, awayTid, homeScore: g.homeScore, awayScore: g.awayScore,
         homeQuarters: [g.home_score_q1, g.home_score_q2, g.home_score_q3, g.home_score_q4],
         awayQuarters: [g.away_score_q1, g.away_score_q2, g.away_score_q3, g.away_score_q4],
         homeOT: g.home_score_ot, awayOT: g.away_score_ot,
@@ -3187,7 +3182,7 @@ export function buildBoxScoresForUserGames(parsed, rawTeamIdMap, dynastyTeams, u
     // existing record keeps whatever it has and the week stays eligible for
     // the fetch that will finally find its stats.
     if (!boxScoreHasContent(box)) continue
-    boxScoresByWeek[ccgWeek != null && week === ccgWeek ? APP_CCG_WEEK : week] = box
+    boxScoresByWeek[isConfTitleRow(week, ccgWeek, homeAppTid, awayAppTid) ? APP_CCG_WEEK : week] = box
   }
 
   return boxScoresByWeek

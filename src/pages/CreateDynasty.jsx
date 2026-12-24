@@ -412,7 +412,7 @@ export default function CreateDynasty() {
           const scheduleEntries = mapScheduleForTeam(
             cfb27Parsed.games, rawTeamIdMap, userTid, editionTeams,
             cfb27Parsed.season?.conferenceChampionshipWeek ?? null
-          )
+          ).filter((entry) => !entry.isConferenceChampionship) // the first sync files the title game
           if (scheduleEntries.length) dynastyData.cfb27Schedule = scheduleEntries
         }
 
