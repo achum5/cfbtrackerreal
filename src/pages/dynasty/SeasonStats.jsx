@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
-import { useDynasty, recalculateStatsFromBoxScores } from '../../context/DynastyContext'
+import { useDynasty, withSeasonStats } from '../../context/DynastyContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { getTeamLogoByTid } from '../../data/teams'
 import { getAbbrFromTid } from '../../data/teamRegistry'
@@ -212,17 +212,11 @@ export default function SeasonStats() {
 
   const teamsSource = currentDynasty?.teams || currentDynasty?.customTeams
 
-  // player.statsByYear is only recomputed from game.boxScore on a few
-  // narrow triggers (revert week, a manual Danger Zone "Sync Stats") — it
-  // is NOT refreshed automatically after every CFB27 "Sync from Save", so
-  // trusting it directly can show a stale partial-season total (e.g. an
-  // OL pancake count frozen from whenever it last ran). Recomputing it
-  // live from the actual box scores here — the same pure aggregator the
-  // app's own recovery paths use — guarantees this page always matches
-  // the real, current game-by-game data instead of a cached snapshot.
+  // Box scores and stored totals can each be ahead of the other, see
+  // withSeasonStats.
   const freshPlayers = useMemo(() => {
     if (!currentDynasty?.players || effectiveYear == null) return currentDynasty?.players || []
-    return recalculateStatsFromBoxScores(currentDynasty.players, currentDynasty.games || [], effectiveYear)
+    return withSeasonStats(currentDynasty.players, currentDynasty.games || [], effectiveYear)
   }, [currentDynasty?.players, currentDynasty?.games, effectiveYear])
 
   const rows = useMemo(() => {

@@ -1,7 +1,7 @@
 import { getTeamStatsForTid } from './boxScoreHelpers'
 import { resolveTid } from '../data/teamRegistry'
 import { getPlayerTid } from '../data/rosterModel'
-import { recalculateStatsFromBoxScores } from '../context/DynastyContext'
+import { withSeasonStats } from '../context/DynastyContext'
 
 function num(v) {
   return parseInt(v) || 0
@@ -118,13 +118,9 @@ export function computeLeagueTeamStats(dynasty, year) {
     }
   }
 
-  // player.statsByYear is only recomputed from game.boxScore on a few
-  // narrow triggers (revert week, a manual Danger Zone "Sync Stats") — not
-  // automatically after every CFB27 "Sync from Save" — so it can lag well
-  // behind the games actually on record. Recomputing it live here (the
-  // same pure aggregator the app's own recovery paths use) keeps Sacks/
-  // INT/TFL/FF accurate instead of reading a stale partial-season total.
-  const freshPlayers = recalculateStatsFromBoxScores(dynasty?.players || [], dynasty?.games || [], yearNum)
+  // Box scores and stored totals can each be ahead of the other, see
+  // withSeasonStats.
+  const freshPlayers = withSeasonStats(dynasty?.players || [], dynasty?.games || [], yearNum)
   for (const player of freshPlayers) {
     if (player?.isHonorOnly) continue
     const yearStats = player.statsByYear?.[yearNum] ?? player.statsByYear?.[String(yearNum)]

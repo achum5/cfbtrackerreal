@@ -86,6 +86,7 @@ import {
 const PER_YEAR_NAMES = new Set(PER_YEAR_FIELDS)
 const ALL_SEASONAL_FIELD_NAMES = [...PER_YEAR_FIELDS, ...PER_TEAM_YEAR_FIELDS]
 import { normalizeLeavingReason } from '../utils/leavingReason'
+import { hasPlayerStatsForTid } from '../utils/boxScoreHelpers'
 import { runMigrations } from '../migrations'
 import { nextFreePid } from '../api/pids'
 import { rollOverRosterAtYearFlip, appendAutoGraduatedToLeavingStores, advanceSeasonPlayers, revertRosterYearFlip } from '../api/seasonRollover'
@@ -4272,8 +4273,7 @@ function resolveIndexedStats(index, player, year) {
 /**
  * The numeric team tids that took part in a box score, read from its
  * canonical `byTid` map. Legacy home/away-only box scores (pre-byTid) carry
- * no tid, so this returns [] for them — callers then fall back to name-only
- * attribution (no behavior change for that legacy shape).
+ * no tid, so this returns [] for them.
  */
 function boxScoreParticipantTids(boxScore) {
   if (!boxScore || !boxScore.byTid || typeof boxScore.byTid !== 'object') return []
@@ -4283,166 +4283,158 @@ function boxScoreParticipantTids(boxScore) {
 }
 
 /**
+ * normalized name -> the tids that have a stat row under it, read from the
+ * "<tid>::<name>" keys of a composite index. Legacy home/away box scores with
+ * no known teams give no entry, which means "can't tell".
+ */
+function rowTidsByName(byComposite) {
+  const out = new Map()
+  for (const key of Object.keys(byComposite || {})) {
+    const at = key.indexOf('::')
+    const name = key.slice(at + 2)
+    if (!out.has(name)) out.set(name, new Set())
+    out.get(name).add(Number(key.slice(0, at)))
+  }
+  return out
+}
+
+/**
  * Box-score stat rows identify a player only by NAME. When two tracked
- * players share a normalized name (e.g. a QB on one team and a DT on
- * another), attributing a game's stat line to BOTH — which the old
- * name-only match did — duplicated that line onto a player who never
- * appeared in the game. That was the "duplicate game" report: the same
- * passing line showing up under a same-named player on an unrelated team.
+ * players share a normalized name, a row belongs to the one who was on the
+ * team it was entered under that year.
  *
- * Given the box score's own participant tids, this returns a Set of the
- * player objects that must NOT receive a contributed name, because a better
- * owner (a same-named player who is actually on one of those teams that
- * year) exists. It only ever fires on a genuine name collision, and only
- * when a participant owner is identifiable — so a real, single-owner stat
- * line is never dropped and the common no-collision case is untouched.
+ * Returns the player objects that must NOT be credited with a name, because
+ * another same-named player was on a team with a row for it. It only fires on
+ * a genuine collision with an identifiable owner, so a single-owner stat line
+ * is never dropped.
  *
- * @param {Array} players           - all players
- * @param {Set<string>} names       - normalized names present in the contribution
- * @param {number[]} participantTids - the game's team tids (empty = no scoping)
- * @param {number} year             - stat year, for roster membership checks
+ * @param {Array} players                  - all players
+ * @param {Map<string, Set<number>>} rowTids - see rowTidsByName
+ * @param {number} year                    - stat year, for roster membership
  * @returns {Set<Object>} player objects to exclude from name attribution
  */
-function offTeamContributionOwners(players, names, participantTids, year) {
+function offTeamContributionOwners(players, rowTids, year) {
   const excluded = new Set()
-  if (!participantTids || participantTids.length === 0 || !names || names.size === 0) {
-    return excluded
-  }
+  if (rowTids.size === 0) return excluded
   const byName = new Map()
   for (const player of players) {
     if (!player) continue
     const n = normalizePlayerName(player.name)
-    if (!n || !names.has(n)) continue
+    if (!n || !rowTids.has(n)) continue
     if (!byName.has(n)) byName.set(n, [])
     byName.get(n).push(player)
   }
-  for (const matches of byName.values()) {
-    if (matches.length < 2) continue // no collision — nothing to disambiguate
-    const onTeam = matches.filter(p =>
-      participantTids.some(tid => isPlayerOnRoster(p, tid, year))
+  for (const [name, matches] of byName) {
+    if (matches.length < 2) continue // no collision, nothing to disambiguate
+    const tids = [...rowTids.get(name)]
+    const owners = matches.filter(p =>
+      tids.includes(playerTidForYear(p, year)) || tids.some(tid => isPlayerOnRoster(p, tid, year))
     )
-    if (onTeam.length === 0) continue // can't tell who played — keep all (no data loss)
+    if (owners.length === 0) continue // can't tell who played, keep all (no data loss)
     for (const p of matches) {
-      if (!onTeam.includes(p)) excluded.add(p)
+      if (!owners.includes(p)) excluded.add(p)
     }
   }
   return excluded
 }
 
 /**
- * Re-key a stored stats contribution (from game.statsContributed) through the
- * current name normalizer. A game saved before a normalizer change holds keys
- * under the old scheme; re-normalizing lets the delta reversal line them up
- * with today's player-name normalization. Returns the same object reference
- * when nothing changed. Two old keys collapsing to one is rare enough that we
- * keep the richer record rather than summing (summing would over-reverse).
+ * A box score's contribution in the shape saved as game.statsContributed:
+ * keyed by normalized name, plus "<tid>::<name>" keys for a name that has
+ * rows on both sides, so each side's line stays its own.
  */
-function renormalizeContributionKeys(contribution) {
-  if (!contribution || typeof contribution !== 'object') return contribution
-  let changed = false
-  const out = {}
-  for (const [key, value] of Object.entries(contribution)) {
-    const nk = normalizePlayerName(key)
-    if (!nk) { changed = true; continue }
-    if (nk !== key) changed = true
-    if (out[nk] === undefined) {
-      out[nk] = value
-    } else {
-      changed = true
-      if (Object.keys(value || {}).length > Object.keys(out[nk] || {}).length) out[nk] = value
-    }
+function contributionFromBoxScore(boxScore, game) {
+  const { byComposite, byName } = extractBoxScoreContribution(boxScore, game)
+  const rowTids = rowTidsByName(byComposite)
+  const contribution = { ...byName }
+  for (const [name, tids] of rowTids) {
+    if (tids.size < 2) continue
+    for (const tid of tids) contribution[`${tid}::${name}`] = byComposite[`${tid}::${name}`]
   }
-  return changed ? out : contribution
+  return { contribution, rowTids }
+}
+
+function contributionFor(contribution, player, year) {
+  const name = normalizePlayerName(player.name)
+  return contribution?.[`${playerTidForYear(player, year)}::${name}`] || contribution?.[name] || null
+}
+
+// Yardage can go down in a real game; every other summed stat only counts up,
+// so those are the ones that show whether a season contains a stat line.
+const YARDAGE_STATS = new Set(['yds', 'yac', 'rac', 'intYds', 'netYds'])
+
+const internalFields = (category, kind) =>
+  (BOX_SCORE_STATS[category]?.[kind] || []).map(f => BOXSCORE_TO_INTERNAL_MAP[category]?.[f] || f)
+
+// Is this season's category at least as big as the given line?
+function categoryCovers(category, seasonStats, line) {
+  return internalFields(category, 'sum').every(f =>
+    YARDAGE_STATS.has(f) || !(line?.[f] > 0) || (seasonStats?.[f] || 0) >= line[f]
+  )
 }
 
 /**
  * Apply box score delta to player stats
  * Calculates difference between new and old contribution, applies to player.statsByYear
  * @param {Array} players - Array of player objects
- * @param {Object} newContribution - New stats contribution from box score
- * @param {Object} oldContribution - Previous stats contribution (null for new games)
+ * @param {Object} next - { contribution, rowTids } of the box score being saved
+ * @param {Object} prev - the same for what this game added before (empty for new games)
  * @param {number} year - The year to update stats for
- * @param {number[]} participantTids - the box score's team tids, to keep a stat
- *   line off same-named players on other teams (empty/omitted = name-only, legacy)
  * @returns {Array} Updated players array
  */
-function applyBoxScoreDelta(players, newContribution, oldContribution, year, participantTids = []) {
+function applyBoxScoreDelta(players, next, prev, year) {
   const yearNum = Number(year)
 
-  // Get all player names that appear in either contribution
-  const allPlayerNames = new Set([
-    ...Object.keys(newContribution || {}),
-    ...Object.keys(oldContribution || {})
-  ])
-
-  // Same-named players on teams that didn't play in this game must not
-  // absorb its stats. They still reverse any previously (wrongly) applied
-  // contribution below via oldStats, so re-saving a game self-heals a
-  // duplicate that a prior buggy save created.
-  const offTeam = offTeamContributionOwners(players, allPlayerNames, participantTids, yearNum)
+  // Same-named players on another team neither get these stats nor lose the
+  // ones this game added before: those went to the player who has the row.
+  const offTeamNext = offTeamContributionOwners(players, next.rowTids, yearNum)
+  const offTeamPrev = offTeamContributionOwners(players, prev.rowTids, yearNum)
 
   return players.map(player => {
-    const playerNameNormalized = normalizePlayerName(player.name)
-    if (!allPlayerNames.has(playerNameNormalized)) return player
-
-    const isOffTeam = offTeam.has(player)
-    const oldStats = oldContribution?.[playerNameNormalized] || {}
-    // Off-team same-name player with nothing previously applied: leave them
-    // fully untouched (don't even materialize an empty year record).
-    if (isOffTeam && Object.keys(oldStats).length === 0) return player
-    const newStats = isOffTeam ? {} : (newContribution?.[playerNameNormalized] || {})
-
+    if (!player) return player
     const existingStatsByYear = player.statsByYear || {}
+    const hasYear = !!existingStatsByYear[yearNum]
+    const newStats = (!offTeamNext.has(player) && contributionFor(next.contribution, player, yearNum)) || {}
+    // A player with no season record can't have been credited with this game
+    // before (he was added to the dynasty after it was saved).
+    const oldStats = (hasYear && !offTeamPrev.has(player) && contributionFor(prev.contribution, player, yearNum)) || {}
+    if (Object.keys(newStats).length === 0 && Object.keys(oldStats).length === 0) return player
+
     const existingYearStats = { ...(existingStatsByYear[yearNum] || {}) }
+    const removing = !newStats._hadStats
+    let changed = false
 
     // Process each category
     Object.keys(BOX_SCORE_STATS).forEach(category => {
       const newCatStats = newStats[category] || {}
       const oldCatStats = oldStats[category] || {}
+      const fields = new Set([...Object.keys(newCatStats), ...Object.keys(oldCatStats)])
+      if (fields.size === 0) return
+      // Taking a game back out: leave a season that never contained it.
+      if (removing && !categoryCovers(category, existingYearStats[category], oldCatStats)) return
 
-      // Get all fields for this category (in internal format)
-      const internalMapping = BOXSCORE_TO_INTERNAL_MAP[category] || {}
-      const allInternalFields = new Set([
-        ...Object.keys(newCatStats),
-        ...Object.keys(oldCatStats)
-      ])
-
-      if (allInternalFields.size === 0) return
-
-      // Initialize category if needed
-      if (!existingYearStats[category]) {
-        existingYearStats[category] = {}
-      }
-
-      // Determine which fields are "max" fields (need special handling)
-      const maxFields = (BOX_SCORE_STATS[category].max || []).map(f => internalMapping[f] || f)
+      changed = true
+      const nextCat = { ...(existingYearStats[category] || {}) }
+      const maxFields = internalFields(category, 'max')
 
       // Apply delta for each field
-      allInternalFields.forEach(field => {
+      fields.forEach(field => {
         const newVal = newCatStats[field] || 0
-        const oldVal = oldCatStats[field] || 0
-        const currentVal = existingYearStats[category][field] || 0
-
-        if (maxFields.includes(field)) {
+        const currentVal = nextCat[field] || 0
+        nextCat[field] = maxFields.includes(field)
           // For "long" fields, take max of current and new
-          existingYearStats[category][field] = Math.max(currentVal, newVal)
-        } else {
+          ? Math.max(currentVal, newVal)
           // For sum fields, apply delta (allow negatives for yards)
-          const delta = newVal - oldVal
-          existingYearStats[category][field] = currentVal + delta
-        }
+          : currentVal + newVal - (oldCatStats[field] || 0)
       })
+      existingYearStats[category] = nextCat
     })
+    if (!changed) return player
 
     // Update games played: increment if new game had stats, decrement if old game had stats but new doesn't
-    const newHadStats = newStats._hadStats
-    const oldHadStats = oldStats._hadStats
-
-    if (newHadStats && !oldHadStats) {
-      // New game with stats for this player
+    if (newStats._hadStats && !oldStats._hadStats) {
       existingYearStats.gamesPlayed = (existingYearStats.gamesPlayed || 0) + 1
-    } else if (!newHadStats && oldHadStats) {
-      // Player was removed from box score
+    } else if (removing) {
       existingYearStats.gamesPlayed = Math.max(0, (existingYearStats.gamesPlayed || 0) - 1)
     }
 
@@ -4457,162 +4449,107 @@ function applyBoxScoreDelta(players, newContribution, oldContribution, year, par
 }
 
 /**
- * Recompute "max" (long) fields by scanning all games for the year.
- * Needed because the delta path uses Math.max against current — it never
- * decreases a season long even if the game that originally set it was edited
- * down. Sum/count fields remain delta-tracked (cheap, correct).
- *
- * Exhaustive across all (player, category) pairs — for any player whose
- * statsByYear[year][category] exists, we set every max field to the
- * highest value found across all games' contributions, OR 0 if no game
- * contains that player's stats for that category. Without the "OR 0"
- * step, a wipe (Reset on a slice) would orphan max fields: the player
- * disappears from every game's contribution but their season-long
- * stays at the old value forever.
+ * Lower a season "long" that came from a game whose box score was edited or
+ * removed: the delta path uses Math.max, so it can never go down on its own.
+ * A long that is higher than the one this game had came from another game, or
+ * was typed in for the season, and stays.
  */
-function recomputeMaxFieldsFromGames(players, allGames, year) {
+function recomputeMaxFieldsFromGames(players, allGames, year, prev) {
   const yearNum = Number(year)
-  const gamesWithBox = (allGames || []).filter(g =>
-    Number(g.year) === yearNum && g.boxScore
-  )
-
-  // Collect: playerName -> category -> maxField -> max value across games.
-  // Built in parallel per-(tid,name) and per-name-only - see
-  // resolveIndexedStats for why the tid-scoped index takes precedence
-  // whenever a player's team-for-year is known.
-  const maxByComposite = {}
-  const maxByName = {}
-  const accumulateMax = (dict, key, catStats) => {
-    if (!dict[key]) dict[key] = {}
-    Object.keys(BOX_SCORE_STATS).forEach(category => {
-      const stats = catStats[category]
-      if (!stats) return
-      const internalMapping = BOXSCORE_TO_INTERNAL_MAP[category] || {}
-      const maxFields = (BOX_SCORE_STATS[category].max || []).map(f => internalMapping[f] || f)
-      if (maxFields.length === 0) return
-      if (!dict[key][category]) dict[key][category] = {}
-      maxFields.forEach(field => {
-        const v = stats[field] || 0
-        const cur = dict[key][category][field] || 0
-        if (v > cur) dict[key][category][field] = v
-      })
-    })
-  }
-
-  const participantTidUnion = new Set()
-  gamesWithBox.forEach(game => {
-    for (const tid of boxScoreParticipantTids(game.boxScore)) participantTidUnion.add(tid)
-    const { byComposite, byName } = extractBoxScoreContribution(game.boxScore, game)
-    Object.entries(byComposite).forEach(([key, catStats]) => accumulateMax(maxByComposite, key, catStats))
-    Object.entries(byName).forEach(([key, catStats]) => accumulateMax(maxByName, key, catStats))
-  })
-
-  // Pre-compute the (category, field) pairs we have to recompute, so we
-  // don't redo this work per-player.
-  const categoriesWithMax = []
-  Object.keys(BOX_SCORE_STATS).forEach(category => {
-    const internalMapping = BOXSCORE_TO_INTERNAL_MAP[category] || {}
-    const maxFields = (BOX_SCORE_STATS[category].max || []).map(f => internalMapping[f] || f)
-    if (maxFields.length > 0) categoriesWithMax.push({ category, maxFields })
-  })
-
-  // Keep season-long/max fields off same-named players on teams that never
-  // played this year (mirrors applyBoxScoreDelta's attribution scoping).
-  const offTeam = offTeamContributionOwners(
-    players, new Set(Object.keys(maxByName)), [...participantTidUnion], yearNum
-  )
+  const offTeam = offTeamContributionOwners(players, prev.rowTids, yearNum)
+  let contributions = null
 
   return players.map(player => {
-    if (offTeam.has(player)) return player
-    const existingStatsByYear = player.statsByYear || {}
-    const existingYearStats = existingStatsByYear[yearNum]
-    if (!existingYearStats) return player // Player has no stats this year — nothing to do.
+    const yearStats = player?.statsByYear?.[yearNum]
+    if (!yearStats || offTeam.has(player)) return player
+    const oldStats = contributionFor(prev.contribution, player, yearNum)
+    if (!oldStats) return player
 
-    const tid = playerTidForYear(player, yearNum)
-    const normalized = normalizePlayerName(player.name)
-    // Composite (tid+name) first for precision; fall back to name-only when
-    // this player's team-for-year is unknown OR the box score carried no
-    // usable tid for them (legacy shapes, mid-year team changes). The
-    // fallback can't resurrect a collision — offTeam already removed the
-    // same-named players who weren't on a participating team.
-    const playerMax = (tid != null && maxByComposite[`${tid}::${normalized}`])
-      || maxByName[normalized]
-      || {}
-
-    let modified = false
-    const updatedYearStats = { ...existingYearStats }
-
-    categoriesWithMax.forEach(({ category, maxFields }) => {
-      // Only touch categories the player already has stats in. If they
-      // never had Passing stats this year, we don't materialize a
-      // Passing entry just to write zeros into it.
-      const existingCat = updatedYearStats[category]
-      if (!existingCat) return
-
-      const computed = playerMax[category] || {}
-      let categoryModified = false
-      const nextCat = { ...existingCat }
-
-      maxFields.forEach(field => {
-        // Source of truth: highest value found across this year's games,
-        // or 0 if the player isn't in any game's contribution for this
-        // category. This is what makes the function exhaustive — we
-        // overwrite stale values, including with 0.
-        const newMax = computed[field] || 0
-        if (nextCat[field] !== newMax) {
-          nextCat[field] = newMax
-          categoryModified = true
-        }
+    let updated = yearStats
+    Object.keys(BOX_SCORE_STATS).forEach(category => {
+      internalFields(category, 'max').forEach(field => {
+        const stored = yearStats[category]?.[field] || 0
+        if (!stored || !oldStats[category] || stored > (oldStats[category][field] || 0)) return
+        contributions ??= (allGames || [])
+          .filter(g => Number(g.year) === yearNum && g.boxScore)
+          .map(g => contributionFromBoxScore(g.boxScore, g).contribution)
+        const longest = Math.max(0, ...contributions.map(c =>
+          contributionFor(c, player, yearNum)?.[category]?.[field] || 0
+        ))
+        if (longest === stored) return
+        updated = { ...updated, [category]: { ...updated[category], [field]: longest } }
       })
-
-      if (categoryModified) {
-        updatedYearStats[category] = nextCat
-        modified = true
-      }
     })
-
-    if (!modified) return player
-    return {
-      ...player,
-      statsByYear: { ...existingStatsByYear, [yearNum]: updatedYearStats },
-    }
+    if (updated === yearStats) return player
+    return { ...player, statsByYear: { ...player.statsByYear, [yearNum]: updated } }
   })
 }
 
 /**
- * Process box score save - extracts contribution, applies delta, returns updated players and contribution.
- * When editing an existing box score (oldContribution non-null), also recomputes max/long fields
- * from all games — the delta path can only ever increase max fields, so an edit that lowers a long
- * rush/reception/etc. would otherwise leave season totals inflated.
+ * What a stored game has already added to the season totals. Read from its
+ * box score, whose rows follow a player who was renamed since.
+ *
+ * A game without a statsContributed record may never have been counted (a CPU
+ * game's box score isn't), so then only players whose season is big enough to
+ * hold all of the year's box scores are taken as credited.
  */
-export function processBoxScoreSave(players, newBoxScore, oldContribution, year, allGames = null) {
-  // Name-only index here: `statsContributed` is persisted on the game in this
-  // shape, so switching it to composite keys would orphan every previously
-  // saved game's reversal record. The tid-scoped collision fix is applied
-  // instead via participantTids below, which needs no stored-shape change.
-  const newContribution = extractBoxScoreContribution(newBoxScore).byName
-  // Re-key the previously-stored contribution through the current name
-  // normalizer. Games saved before a normalizer change (e.g. "Jr." now
-  // strips its period) stored keys under the old scheme; without this the
-  // reversal below wouldn't find the player and the edit would double-count.
-  const oldContributionNorm = renormalizeContributionKeys(oldContribution)
-  // Scope attribution to this game's own teams so a same-named player on
-  // another team can't absorb a duplicate copy of the stat line.
-  const participantTids = boxScoreParticipantTids(newBoxScore)
-  let updatedPlayers = applyBoxScoreDelta(players, newContribution, oldContributionNorm, year, participantTids)
-
-  // Max-field correction only needed when editing (oldContribution present).
-  // For fresh adds, Math.max against the new game is already correct.
-  if (oldContribution && allGames) {
-    updatedPlayers = recomputeMaxFieldsFromGames(updatedPlayers, allGames, year)
+function contributionOnRecord(game, players, games) {
+  if (!game?.boxScore) return { contribution: {}, rowTids: new Map() }
+  const { contribution, rowTids } = contributionFromBoxScore(game.boxScore, game)
+  if (game.statsContributed) {
+    // Saved before each side had its own line: both players got the shared one.
+    const perSide = Object.keys(game.statsContributed).some(k => k.includes('::'))
+    if (perSide) return { contribution, rowTids }
+    return { contribution: Object.fromEntries(Object.entries(contribution).filter(([k]) => !k.includes('::'))), rowTids }
   }
-
+  const year = Number(game.year)
+  const totals = recalculateStatsFromBoxScores(players, games, year)
+  const counted = new Set()
+  players.forEach((player, i) => {
+    const line = player && contributionFor(contribution, player, year)
+    const season = player?.statsByYear?.[year]
+    if (!line || !season) return
+    const covered = Object.keys(BOX_SCORE_STATS).every(category =>
+      !line[category] || categoryCovers(category, season[category], totals[i].statsByYear?.[year]?.[category])
+    )
+    if (covered) counted.add(normalizePlayerName(player.name))
+  })
   return {
-    updatedPlayers,
-    statsContributed: newContribution
+    contribution: Object.fromEntries(Object.entries(contribution).filter(([k]) => counted.has(k.split('::').pop()))),
+    rowTids,
   }
 }
 
+/**
+ * Process box score save - extracts contribution, applies delta, returns updated players and contribution.
+ *
+ * @param {Array} players
+ * @param {Object|null} newBoxScore - null takes the previous one back out
+ * @param {Object|null} previousGame - the stored game this save replaces
+ * @param {number} year
+ * @param {Array} games - all games with this save already applied
+ */
+export function processBoxScoreSave(players, newBoxScore, previousGame, year, games = []) {
+  const next = contributionFromBoxScore(newBoxScore)
+  const prev = contributionOnRecord(previousGame, players, [
+    ...games.filter(g => g.id !== previousGame?.id), previousGame,
+  ].filter(Boolean))
+  let updatedPlayers = applyBoxScoreDelta(players, next, prev, year)
+  if (previousGame?.boxScore) {
+    updatedPlayers = recomputeMaxFieldsFromGames(updatedPlayers, games, year, prev)
+  }
+  return { updatedPlayers, statsContributed: next.contribution }
+}
+
+/**
+ * Take removed games' stats back out of the season totals. Only what those
+ * games added is subtracted, so totals entered by hand keep everything else.
+ */
+export function removeGameStats(players, removedGames, remainingGames) {
+  return removedGames.reduce((list, game) => (
+    game?.boxScore ? processBoxScoreSave(list, null, game, Number(game.year), remainingGames).updatedPlayers : list
+  ), players)
+}
 
 /**
  * Recalculate ALL player stats from ALL box scores for a given year
@@ -4685,12 +4622,8 @@ export function recalculateStatsFromBoxScores(players, games, year, options = {}
   })
 
   // A box-score row's stats belong to the player who actually played, not to
-  // every same-named player in the dynasty. Identify same-named players on
-  // teams that never played this year so we can strip (heal) any phantom
-  // box-score stats a prior name-only save wrote onto them.
-  const offTeam = offTeamContributionOwners(
-    players, new Set(Object.keys(aggregatedByName)), [...participantTidUnion], yearNum
-  )
+  // every same-named player in the dynasty.
+  const offTeam = offTeamContributionOwners(players, rowTidsByName(aggregatedByComposite), yearNum)
 
   // Apply aggregated stats to players
   return players.map(player => {
@@ -4700,26 +4633,29 @@ export function recalculateStatsFromBoxScores(players, games, year, options = {}
     // Composite (tid+name) first for precision; fall back to name-only when
     // this player's team-for-year is unknown OR the box score carried no
     // usable tid for them (legacy home/away games, mid-year team changes).
-    // The fallback can't resurrect a collision - offTeam below already
-    // removed the same-named players who weren't on a participating team.
+    // The fallback can't resurrect a collision - offTeam below takes out the
+    // same-named players who don't own the rows.
     const useComposite = compositeKey != null && aggregatedByComposite[compositeKey] != null
-    const playerAggregated = useComposite ? aggregatedByComposite[compositeKey] : aggregatedByName[normalized]
+    let playerAggregated = useComposite ? aggregatedByComposite[compositeKey] : aggregatedByName[normalized]
     const boxScoreGamesPlayed = useComposite ? gamesPlayedByComposite[compositeKey] : gamesPlayedByName[normalized]
 
-    // Same-named player on a team that didn't play: they own none of this
-    // name's box-score stats. Remove those categories if a prior bug copied
-    // them here, otherwise leave the player untouched.
+    // Another same-named player owns this name's rows. Older saves copied the
+    // whole line onto both, so drop a category that is an exact copy; anything
+    // else he has is his own and is handled like any unlisted player below.
     if (offTeam.has(player)) {
       const existingYear = player.statsByYear?.[yearNum]
-      if (!existingYear || !playerAggregated) return player
-      const phantomCategories = Object.keys(playerAggregated).filter(c => existingYear[c] != null)
-      if (phantomCategories.length === 0) return player
-      const cleaned = { ...existingYear }
-      for (const c of phantomCategories) delete cleaned[c]
-      return {
-        ...player,
-        statsByYear: { ...player.statsByYear, [yearNum]: cleaned }
+      const copied = Object.keys(playerAggregated || {}).filter(c =>
+        existingYear?.[c] && Object.entries(playerAggregated[c]).every(([f, v]) => (existingYear[c][f] || 0) === v)
+      )
+      if (copied.length > 0) {
+        const cleaned = { ...existingYear }
+        for (const c of copied) delete cleaned[c]
+        return {
+          ...player,
+          statsByYear: { ...player.statsByYear, [yearNum]: cleaned }
+        }
       }
+      playerAggregated = undefined
     }
 
     const existingStatsByYear = player.statsByYear || {}
@@ -4776,38 +4712,65 @@ export function recalculateStatsFromBoxScores(players, games, year, options = {}
 }
 
 /**
+ * Players with this season's stats ready to show. When every game a team
+ * played has a box score, those are the season. Otherwise stored totals can be
+ * ahead of them (a season entered by hand) or behind (a synced dynasty not
+ * refreshed yet), so each category uses whichever covers more.
+ */
+export function withSeasonStats(players, games, year) {
+  const yearNum = Number(year)
+  const missingBoxScores = new Set()
+  for (const g of games || []) {
+    if (Number(g?.year) !== yearNum || !isGamePlayed(g)) continue
+    for (const tid of [g.team1Tid, g.team2Tid]) {
+      if (tid != null && !hasPlayerStatsForTid(g, tid)) missingBoxScores.add(Number(tid))
+    }
+  }
+  return recalculateStatsFromBoxScores(players, games, yearNum).map((player, i) => {
+    const stored = players[i]?.statsByYear?.[yearNum]
+    if (!stored || player === players[i]) return player
+    const tid = playerTidForYear(player, yearNum)
+    if (tid != null && !missingBoxScores.has(tid)) return player
+    const season = { ...player.statsByYear[yearNum] }
+    Object.keys(BOX_SCORE_STATS).forEach(category => {
+      if (stored[category] && !categoryCovers(category, season[category], stored[category])) season[category] = stored[category]
+    })
+    season.gamesPlayed = Math.max(Number(stored.gamesPlayed) || 0, Number(season.gamesPlayed) || 0)
+    return { ...player, statsByYear: { ...player.statsByYear, [yearNum]: season } }
+  })
+}
+
+/**
  * Get box score totals for a single player for a specific year
  * Returns null if player has no box score stats, otherwise returns aggregated stats
  * @param {string} playerName - Player name
  * @param {Array} games - All games array
  * @param {number} year - The year to check
- * @param {string} userTeam - The user's team abbreviation
+ * @param {number} tid - The player's team that year; keeps a same-named player's lines out
  * @returns {Object|null} { gamesPlayed, passing, rushing, etc. } or null if no box score data
  */
-export function getPlayerBoxScoreTotals(playerName, games, year, userTeam) {
+export function getPlayerBoxScoreTotals(playerName, games, year, tid) {
   const yearNum = Number(year)
   const playerNameNormalized = normalizePlayerName(playerName)
 
   // Get all games for this year that have box scores
-  // NOTE: Don't filter by userTeam - we want stats from ALL games where the player appeared
-  // This handles cases where the coach has moved to a new team but we're viewing old player stats
-  // The player's appearance in the box score is what matters, not userTeam
+  // NOTE: Not limited to the coach's team - the player's appearance in the box score is what matters
   const gamesWithBoxScores = (games || []).filter(g =>
     Number(g.year) === yearNum && g.boxScore
   )
 
   if (gamesWithBoxScores.length === 0) return null
 
+  const indexes = gamesWithBoxScores.map(g => extractBoxScoreContribution(g.boxScore, g))
+  const teamKey = `${tid}::${playerNameNormalized}`
+  const hasTeamRows = indexes.some(({ byComposite }) => byComposite[teamKey])
+
   // Build aggregated stats for this player
   let gamesPlayed = 0
   const aggregatedStats = {}
 
-  gamesWithBoxScores.forEach(game => {
-    // Name-only index only: this takes a bare player name (no pid/team),
-    // so there's nothing to disambiguate a collision with - same tradeoff
-    // as processBoxScoreSave above.
-    const { byName } = extractBoxScoreContribution(game.boxScore, game)
-    const playerStats = byName[playerNameNormalized]
+  indexes.forEach(({ byComposite, byName }) => {
+    const playerStats = hasTeamRows ? byComposite[teamKey] : byName[playerNameNormalized]
 
     if (!playerStats) return
 
@@ -14075,14 +14038,13 @@ export function DynastyProvider({ children }) {
       const existingGame = existingGameIndex !== -1 && existingGameIndex !== undefined
         ? dynasty.games[existingGameIndex]
         : null
-      const oldContribution = existingGame?.statsContributed || null
 
       // Pass the updated games list so max/long fields can be recomputed accurately
       // when editing an existing box score (delta can't lower a season long on its own).
       const { updatedPlayers, statsContributed } = processBoxScoreSave(
         originalPlayersRef,
         cleanGameData.boxScore,
-        oldContribution,
+        existingGame,
         cleanGameData.year,
         updatedGames
       )
@@ -14576,8 +14538,6 @@ export function DynastyProvider({ children }) {
     if (!target) throw new Error(`deleteGame: game ${gameId} not found`)
 
     const updatedGames = games.filter(g => String(g.id) !== String(gameId))
-    const yearOfGame = Number(target.year)
-    const hadBoxScore = !!target.boxScore || !!target.statsContributed
 
     const isCloud = dynasty.storageType === 'cloud'
 
@@ -14611,15 +14571,10 @@ export function DynastyProvider({ children }) {
       await updateDynasty(dynastyId, { games: updatedGames })
     }
 
-    // Re-aggregate that year's player stats so season totals don't
-    // keep counting the deleted game's contribution. Skip when the
-    // game had no box score — there's nothing to subtract.
-    if (hadBoxScore && Number.isFinite(yearOfGame)) {
-      try {
-        await syncAllPlayersStats(dynastyId, yearOfGame, { skipGamesPlayed: false })
-      } catch (err) {
-        console.warn(`[deleteGame] Stat resync for year ${yearOfGame} failed (game deleted, but season totals may be slightly off):`, err)
-      }
+    const playersBefore = dynasty.players || []
+    const playersAfter = removeGameStats(playersBefore, [target], updatedGames)
+    if (playersAfter.some((p, i) => p !== playersBefore[i])) {
+      await updateDynasty(dynastyId, { players: playersAfter })
     }
   }
 
@@ -17492,10 +17447,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Remove game data from the week we're reverting from
-    // Stats ARE auto-resynced at the end of revertWeek for game-playing
-    // phases — see syncAllPlayersStats call in the finally section. Any
-    // player.statsByYear inflation from a deleted box score is dropped on
-    // resync since the rebuild reads only surviving games.
+    // Their stats come out of the season totals below (removeGameStats).
     let updatedGames = [...(dynasty.games || [])]
     const year = dynasty.currentYear
 
@@ -18340,22 +18292,12 @@ export function DynastyProvider({ children }) {
       }
     }
 
-    // Record which year to re-sync stats for. After the update lands, we
-    // re-derive player.statsByYear[yearToSync] from the surviving box scores
-    // so stat totals don't stay inflated by the deleted/cleared game(s).
-    // We resync any time the revert touches a year that had games:
-    //  - Currently in a game-playing phase (regular_season / CC / postseason)
-    //  - OR landing back into one of those phases (e.g. offseason wk1 → postseason wk5)
-    //  - OR rolling the year back at signing day (year-flip revert, prevYear ≠ currentYear)
-    const playPhases = new Set(['regular_season', 'conference_championship', 'postseason'])
-    const shouldResyncCurrent = playPhases.has(dynasty.currentPhase)
-    const shouldResyncPrev = playPhases.has(prevPhase)
-    const yearToResync = shouldResyncCurrent
-      ? dynasty.currentYear
-      : (shouldResyncPrev ? prevYear : null)
-    // On a year-flip revert, also resync the year we're going BACK to (its
-    // stats may have been touched by advanceToNewSeason side effects).
-    const extraYearToResync = (prevYear !== currentYear) ? prevYear : null
+    // Season totals must not keep the stats of the games this revert removes.
+    const keptGameIds = new Set(updatedGames.map(g => String(g.id)))
+    const removedGames = (dynasty.games || []).filter(g => !keptGameIds.has(String(g.id)))
+    const playersBefore = additionalUpdates.players || dynasty.players || []
+    const playersAfter = removeGameStats(playersBefore, removedGames, updatedGames)
+    if (playersAfter.some((p, i) => p !== playersBefore[i])) additionalUpdates.players = playersAfter
 
     await updateDynasty(dynastyId, {
       currentWeek: prevWeek,
@@ -18364,22 +18306,6 @@ export function DynastyProvider({ children }) {
       games: updatedGames,
       ...additionalUpdates
     })
-
-    if (yearToResync != null) {
-      try {
-        await syncAllPlayersStats(dynastyId, yearToResync, { skipGamesPlayed: false })
-      } catch (err) {
-        console.error('[revertWeek] Post-revert stats resync failed:', err)
-        // Non-fatal — user can run Sync Stats manually from DangerZone.
-      }
-    }
-    if (extraYearToResync != null && extraYearToResync !== yearToResync) {
-      try {
-        await syncAllPlayersStats(dynastyId, extraYearToResync, { skipGamesPlayed: false })
-      } catch (err) {
-        console.error('[revertWeek] Post-revert stats resync (prev year) failed:', err)
-      }
-    }
 
     } finally {
       // Mirror advanceWeek: clear the listener-skip flag with a short
