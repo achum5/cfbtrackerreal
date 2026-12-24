@@ -153,7 +153,7 @@ import { shapeTargetForDatabase } from '../utils/recruitAttributes'
 import { settleOrProceed } from '../utils/firestoreWriteGuard'
 import { describeInvalidFirestoreValues, findInvalidFirestoreValues } from '../utils/firestorePayloadAudit'
 import { withTimeout } from '../utils/withTimeout'
-import { isStoredInCloud } from '../utils/dynastyStorage'
+import { isStoredInCloud, lastChangedAt } from '../utils/dynastyStorage'
 import { normalizeEditionKey, DEFAULT_EDITION, isPcAutoDynasty, getEditionKey } from '../editions'
 import { getSyncStamp, setSyncStamp } from '../utils/subcollectionSyncStamp'
 import { SYNC_PHASES, getPhaseDurations, recordPhaseDuration } from '../utils/syncPhaseTiming'
@@ -9492,45 +9492,38 @@ export function DynastyProvider({ children }) {
     // Initialize storage service with user info
     storageService.initialize({ isPremium, uid: user?.uid })
 
-    // Track local dynasties separately (they don't have real-time updates)
-    let localDynastiesRef = []
-
     // Load local dynasties (IndexedDB). Normally instant, but on an iOS
     // home-screen (standalone) PWA the shared IndexedDB subsystem can hang the
     // localforage open with NO success/error event, so these awaits would never
     // settle — freezing the app forever on "Loading dynasties...". Race a
     // timeout so boot always proceeds; if the read ever lands, merge it in.
+    // Returns null when the list couldn't be read, which is not the same as [].
     const LOCAL_LOAD_TIMEOUT_MS = 4000
     const loadLocalDynasties = async () => {
       const read = (async () => {
         // First, migrate any existing localStorage data to IndexedDB, then load.
         await indexedDBStorage.migrateFromLocalStorage()
-        const saved = await indexedDBStorage.getDynasties()
-        return (saved || []).map(d => ({ ...d, storageType: 'local' }))
+        return indexedDBStorage.readDynasties()
       })().catch((error) => {
         console.error('Error loading local dynasties:', error)
-        return []
+        return null
       })
+      let timedOut = false
       const result = await Promise.race([
         read,
-        new Promise((resolve) => setTimeout(() => resolve(null), LOCAL_LOAD_TIMEOUT_MS)),
+        new Promise((resolve) => setTimeout(() => { timedOut = true; resolve(null) }, LOCAL_LOAD_TIMEOUT_MS)),
       ])
-      if (result == null) {
+      if (result == null && timedOut) {
         console.warn('[DynastyContext] Local IndexedDB did not respond in time — proceeding without local data (likely iOS standalone PWA). Cloud sync continues.')
-        // If the read eventually resolves with data, merge it — but only if
-        // nothing else (cloud) has populated the list in the meantime.
         read.then((late) => {
-          if (Array.isArray(late) && late.length > 0) {
-            localDynastiesRef = late
-            const recruitingWeekShiftsHere = []
-            const lateMigrated = applyMigrations(late, recruitingWeekShiftsHere)
-            setDynasties((prev) => (prev.length === 0 ? lateMigrated : prev))
-            persistRecruitingWeekShifts(recruitingWeekShiftsHere)
-          }
-        }).catch(() => {})
-        return []
+          if (!late?.length) return
+          const lateMigrated = applyMigrations(late)
+          setDynasties((prev) => {
+            const shown = new Set(prev.map(d => String(d.id)))
+            return [...lateMigrated.filter(d => !shown.has(String(d.id))), ...prev]
+          })
+        })
       }
-      localDynastiesRef = result
       return result
     }
 
@@ -9553,9 +9546,8 @@ export function DynastyProvider({ children }) {
       setCloudSyncing(false)
       const loadOnlyLocal = async () => {
         const localDynasties = await loadLocalDynasties()
-        if (localDynasties.length > 0) {
-          const recruitingWeekShiftsHere = []
-          let migratedDynasties = applyMigrations(localDynasties, recruitingWeekShiftsHere)
+        if (localDynasties?.length > 0) {
+          let migratedDynasties = applyMigrations(localDynasties)
           // Under dev-auth, claim any unowned local dynasty for the
           // mock user so per-user views (CoachCareer, recruiting
           // commitments, etc.) render with real data instead of an
@@ -9566,7 +9558,6 @@ export function DynastyProvider({ children }) {
             ))
           }
           setDynasties(migratedDynasties)
-          persistRecruitingWeekShifts(recruitingWeekShiftsHere)
         } else {
           setDynasties([])
         }
@@ -9610,11 +9601,8 @@ export function DynastyProvider({ children }) {
     // dynasties continue syncing in the background and merge in when
     // the snapshot lands.
     loadLocalDynasties().then(localDynasties => {
-      if (localDynasties.length > 0 && dynasties.length === 0) {
-        const recruitingWeekShiftsHere = []
-        const migratedLocal = applyMigrations(localDynasties, recruitingWeekShiftsHere)
-        setDynasties(migratedLocal)
-        persistRecruitingWeekShifts(recruitingWeekShiftsHere)
+      if (localDynasties?.length > 0 && dynasties.length === 0) {
+        setDynasties(applyMigrations(localDynasties))
       }
       setLoading(false)
     })
@@ -10056,8 +10044,10 @@ export function DynastyProvider({ children }) {
         })
       )
 
-      // Reload local dynasties to get fresh data
+      // Reload local dynasties to get fresh data. If they can't be read right
+      // now, keep the ones already on screen.
       const freshLocalDynasties = await loadLocalDynasties()
+        || dynastiesStateRef.current.filter(d => d.storageType === 'local')
 
       // NOTE: Auto-migration for non-premium users is DISABLED.
       // Previously this would copy cloud dynasties to local and DELETE from Firestore,
@@ -10268,22 +10258,24 @@ export function DynastyProvider({ children }) {
     setDynasties(prev => prev.map(d => d.userId ? d : { ...d, userId: user.uid }))
   }, [dynasties, user])
 
-  // Save local dynasties to IndexedDB whenever dynasties state changes
-  // Only saves dynasties with storageType !== 'cloud'
+  // Store what the start-up clean-ups changed in the device dynasties. Every
+  // other change is stored by the action that made it. This only updates
+  // dynasties that are on disk and not newer there: the list in this tab may be
+  // missing some, or be behind another tab.
+  const storedLocalRef = useRef(new WeakSet())
   useEffect(() => {
     // Don't save during initial load
     if (loading) return
 
-    // Filter to only local dynasties
-    const localDynasties = dynasties.filter(d => d.storageType !== 'cloud')
-
-    if (localDynasties.length > 0) {
-      // Save to IndexedDB (async, fire and forget)
-      indexedDBStorage.saveDynasties(localDynasties).catch(error => {
-        console.error('Error saving local dynasties to IndexedDB:', error)
-      })
-    }
-    // Note: We don't remove data when empty to avoid accidental data loss
+    const unstored = dynasties.filter(d => d.storageType !== 'cloud' && !storedLocalRef.current.has(d))
+    if (unstored.length === 0) return
+    for (const d of unstored) storedLocalRef.current.add(d)
+    indexedDBStorage.changeDynasties(stored => stored.map(d => {
+      const cleaned = unstored.find(u => String(u.id) === String(d.id))
+      return cleaned && lastChangedAt(cleaned) >= lastChangedAt(d) ? cleaned : d
+    })).catch(error => {
+      console.error('Error saving local dynasties to IndexedDB:', error)
+    })
   }, [dynasties, loading])
 
   // When the user's premium subscription ends (cancel, refund, dispute,
@@ -10930,18 +10922,11 @@ export function DynastyProvider({ children }) {
         lastModified: Date.now()
       }
 
-      // Immediately save to IndexedDB before updating state
-      // IMPORTANT: Only save local dynasties to IndexedDB (filter out cloud ones)
-      const existingLocalDynasties = dynasties.filter(d => d.storageType !== 'cloud')
-      const updatedLocalDynasties = [...existingLocalDynasties, newDynasty]
       if (seededPlayers.length > 0) await report(`Saving ${seededPlayers.length.toLocaleString()} players…`, 55)
-      await indexedDBStorage.saveDynasties(updatedLocalDynasties)
+      await withTimeout(indexedDBStorage.createDynasty(newDynasty), 20000, 'Saving to local storage')
       await report('Finalizing…', 98)
 
-      // Update state with all dynasties (local + cloud)
-      const updatedDynasties = [...dynasties, newDynasty]
-
-      setDynasties(updatedDynasties)
+      setDynasties(prev => [...prev, newDynasty])
       setCurrentDynasty(newDynasty)
       return newDynasty
     }
@@ -12013,17 +11998,6 @@ export function DynastyProvider({ children }) {
     if (isLocalStorage) {
       // Local storage: update IndexedDB
 
-      // CRITICAL FIX: Read from IndexedDB to get the absolute latest local data
-      // This prevents race conditions when multiple updates happen in quick succession.
-      // withTimeout guards against a wedged IndexedDB connection (e.g. a second tab
-      // holding the DB open) — without it, localforage's getItem/setItem can hang
-      // forever, leaving every "Saving…"/"Importing…" spinner stuck until refresh
-      // (and a refresh can't clear it while the other tab holds the lock). Rejecting
-      // surfaces a real error to the caller's catch instead of the endless hang.
-      const currentLocalDynasties = await withTimeout(
-        indexedDBStorage.getDynasties(), 10000, 'Reading local dynasties'
-      ) || []
-
       // Apply the updates to one local dynasty. Plain keys shallow-replace
       // (unchanged behavior); Firestore-style dot-notation keys (e.g.
       // "teams.42") are written into their NESTED path instead — cloning each
@@ -12052,42 +12026,24 @@ export function DynastyProvider({ children }) {
         return next
       }
 
-      // Update the specific dynasty in the local dynasties list
-      const updatedLocalDynasties = currentLocalDynasties.map(d =>
-        String(d.id) === String(dynastyId) ? applyLocalUpdates(d) : d
-      )
+      // Change what is on disk now, not the list in memory: other saves may have
+      // finished since. withTimeout guards against a wedged IndexedDB connection
+      // (e.g. a second tab holding the DB open), which would otherwise leave
+      // every "Saving…" spinner stuck until refresh.
+      const stored = await withTimeout(indexedDBStorage.changeDynasties(list => {
+        // Fail loudly, so the caller shows a save error instead of losing the edit.
+        if (!list.some(d => String(d.id) === String(dynastyId))) {
+          throw new Error('This dynasty was not found on this device, so your change was not saved. Reload the page and try again.')
+        }
+        return list.map(d => String(d.id) === String(dynastyId) ? applyLocalUpdates(d) : d)
+      }), 20000, 'Saving to local storage')
 
-      // DATA-LOSS GUARD: if the dynasty we're updating isn't in what we just
-      // read, the read almost certainly failed transiently (getDynasties()
-      // swallows errors and returns [], or returned a partial list). Persisting
-      // this result would drop the dynasty being edited — and if the read came
-      // back empty, wipe every local dynasty. Abort loudly instead; the caller's
-      // catch surfaces a retryable save error rather than silent loss. The
-      // in-memory state is untouched, so nothing is lost.
-      const targetPresent = updatedLocalDynasties.some(d => String(d.id) === String(dynastyId))
-      if (!targetPresent) {
-        throw new Error('Local save aborted: dynasty not found in stored data (likely a transient read failure). Your changes were not lost — please try again.')
-      }
-
-      // Immediately save to IndexedDB (only local dynasties). Guarded so a wedged
-      // IndexedDB write can't hang the save UI forever (see the read above).
-      await withTimeout(
-        indexedDBStorage.saveDynasties(updatedLocalDynasties), 10000, 'Saving to local storage'
-      )
-
-      // Update state: merge updated local dynasties with existing cloud dynasties
-      // This preserves cloud dynasties in the state
-      const cloudDynasties = dynasties.filter(d => d.storageType === 'cloud')
-      const updatedAllDynasties = [...updatedLocalDynasties.map(d => ({ ...d, storageType: 'local' })), ...cloudDynasties]
-
-      setDynasties(updatedAllDynasties)
-
-      // CRITICAL FIX: Update currentDynasty with the full updated object from the array
-      // instead of just merging updates (which can miss nested object changes)
-      if (String(currentDynasty?.id) === String(dynastyId)) {
-        const updatedDynasty = updatedAllDynasties.find(d => String(d.id) === String(dynastyId))
-        setCurrentDynasty(updatedDynasty)
-      }
+      const saved = stored.find(d => String(d.id) === String(dynastyId))
+      storedLocalRef.current.add(saved)
+      setDynasties(prev => prev.some(d => String(d.id) === String(dynastyId))
+        ? prev.map(d => String(d.id) === String(dynastyId) ? saved : d)
+        : [...prev, saved])
+      setCurrentDynasty(prev => String(prev?.id) === String(dynastyId) ? saved : prev)
       return
     }
 
@@ -20820,31 +20776,14 @@ export function DynastyProvider({ children }) {
       // Fan out to per-team field — single source of truth for
       // conference assignment going forward.
       const sheetYear = Number(dynasty.currentYear) || new Date().getFullYear()
-      const { localPatch, cloudPatch } = buildPerTeamConferencePatch(dynasty, sheetYear, conferences)
+      const { cloudPatch } = buildPerTeamConferencePatch(dynasty, sheetYear, conferences)
 
       if (useLocalStorage) {
-        // Local storage: Use IndexedDB
-        const currentDynasties = await indexedDBStorage.getDynasties() || []
-        const dynastyToUpdate = currentDynasties.find(d => d.id === dynastyId)
-        if (dynastyToUpdate) {
-          dynastyToUpdate.customConferences = conferences
-          dynastyToUpdate.preseasonSetup = {
-            ...dynastyToUpdate.preseasonSetup,
-            conferencesEntered: true
-          }
-          if (localPatch.teams) {
-            dynastyToUpdate.teams = {
-              ...(dynastyToUpdate.teams || {}),
-              ...localPatch.teams,
-            }
-          }
-          dynastyToUpdate.lastModified = Date.now()
-          await indexedDBStorage.saveDynasties(currentDynasties)
-          setDynasties(currentDynasties)
-          if (currentDynasty?.id === dynastyId) {
-            setCurrentDynasty(dynastyToUpdate)
-          }
-        }
+        await updateDynasty(dynastyId, {
+          customConferences: conferences,
+          'preseasonSetup.conferencesEntered': true,
+          ...cloudPatch,
+        })
       } else {
         // Cloud storage: Use Firestore dot notation
         await updateDynastyInFirestore(dynastyId, {
@@ -21103,22 +21042,13 @@ export function DynastyProvider({ children }) {
       // "Try it out" loader) can navigate straight into the imported dynasty.
       cleanDynastyData.id = newId
 
-      const importedDynasty = {
-        ...cleanDynastyData,
-        id: newId,
-        storageType: 'local'
-      }
-
-      const currentDynasties = await indexedDBStorage.getDynasties() || []
-      const updatedDynasties = [...currentDynasties, importedDynasty]
-
-      // CRITICAL: Apply migrations to all dynasties (including the imported one)
+      // CRITICAL: Apply migrations to the imported dynasty.
       // This ensures roster data, movements, and tid structures are properly set up
       // Without this, players may be missing teamsByYear entries and not appear on roster
-      const migratedDynasties = applyMigrations(updatedDynasties)
+      const [importedDynasty] = applyMigrations([{ ...cleanDynastyData, id: newId, storageType: 'local' }])
 
-      await indexedDBStorage.saveDynasties(migratedDynasties)
-      setDynasties(migratedDynasties)
+      await withTimeout(indexedDBStorage.createDynasty(importedDynasty), 20000, 'Saving to local storage')
+      setDynasties(prev => [...prev, importedDynasty])
 
       reportProgress('complete', 'Import complete!', 100)
     } else {
