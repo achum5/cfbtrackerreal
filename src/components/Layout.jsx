@@ -109,7 +109,7 @@ function InitialSyncRequired({ onSync }) {
 export default function Layout({ children }) {
   const location = useLocation()
   const navigate = useNavigate()
-  const { currentDynasty, advanceWeek, advanceToNewSeason, revertWeek, updateDynasty, phaseOverride, setPhaseOverride, advanceReadyInfo, toggleAdvanceReady, isViewOnly, migrateToSubcollections, isPcDynastyDataConfirmed, isPcDynastyDocConfirmed, getPcLoadProgress } = useDynasty()
+  const { currentDynasty, advanceWeek, advanceToNewSeason, revertWeek, updateDynasty, phaseOverride, setPhaseOverride, advanceReadyInfo, toggleAdvanceReady, isViewOnly, migrateToSubcollections, isPcDynastyDataConfirmed, isPcDynastyDocConfirmed, getPcLoadProgress, loadingDynastyId, isDynastyLoaded, blockIfLoading } = useDynasty()
   const [showCfb27SyncModal, setShowCfb27SyncModal] = useState(false)
 
   // Browser-tab title from the route (see utils/pageTitle.js). Player and
@@ -219,6 +219,9 @@ export default function Layout({ children }) {
   // it repeatedly; the gate prevents duplicate calls and the spinner
   // makes it obvious work is happening.
   const [isAdvancing, setIsAdvancing] = useState(false)
+  const dynastyLoaded = !!currentDynasty && isDynastyLoaded(currentDynasty)
+  const isWeekBusy = isAdvancing || (!!currentDynasty && loadingDynastyId === currentDynasty.id)
+  const weekBusyLabel = isAdvancing ? 'Advancing…' : 'Loading…'
   const [readyBusy, setReadyBusy] = useState(false)
   // Auto-advance fires once per advance stamp on the owner's client when every
   // editor is ready. Guarding on the stamp prevents a re-fire loop if the
@@ -578,6 +581,7 @@ export default function Layout({ children }) {
       console.log('[Layout:handleAdvanceWeek] Already advancing, ignoring duplicate tap')
       return
     }
+    if (blockIfLoading(currentDynasty.id)) return
 
     console.log('[Layout:handleAdvanceWeek] Current state:', {
       phase: currentDynasty.currentPhase,
@@ -845,15 +849,15 @@ export default function Layout({ children }) {
   // fire; co-commishes can still advance manually via the button.
   useEffect(() => {
     if (!advanceReadyInfo?.isShared || !advanceReadyInfo?.allReady || !advanceReadyInfo?.isOwner) return
-    if (isAdvancing) return
+    if (isAdvancing || !dynastyLoaded) return
     if (autoAdvanceFiredStamp.current === advanceReadyInfo.stamp) return
     autoAdvanceFiredStamp.current = advanceReadyInfo.stamp
     handleAdvanceWeek()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [advanceReadyInfo?.isShared, advanceReadyInfo?.allReady, advanceReadyInfo?.isOwner, advanceReadyInfo?.stamp, isAdvancing])
+  }, [advanceReadyInfo?.isShared, advanceReadyInfo?.allReady, advanceReadyInfo?.isOwner, advanceReadyInfo?.stamp, isAdvancing, dynastyLoaded])
 
   const handleRevertWeek = async () => {
-    if (!currentDynasty) return
+    if (!currentDynasty || blockIfLoading(currentDynasty.id)) return
 
     const confirmMessage = currentDynasty.currentPhase === 'preseason' && currentDynasty.currentWeek === 0
       ? 'This will revert to the previous year\'s offseason. Any data from this preseason will be lost. Continue?'
@@ -1106,14 +1110,14 @@ export default function Layout({ children }) {
                   <div className="flex items-center">
                     <button
                       onClick={handleAdvanceWeek}
-                      disabled={isAdvancing}
+                      disabled={isWeekBusy}
                       className="p-1.5 sm:p-2 rounded-md hover:bg-surface-3 transition-colors disabled:opacity-60 disabled:cursor-wait"
                       style={{ color: headerText }}
-                      title={isAdvancing ? 'Advancing…' : (advanceReadyInfo?.isShared ? 'Force Advance' : 'Advance Week')}
-                      aria-label={isAdvancing ? 'Advancing week' : 'Advance week'}
-                      aria-busy={isAdvancing}
+                      title={isWeekBusy ? weekBusyLabel : (advanceReadyInfo?.isShared ? 'Force Advance' : 'Advance Week')}
+                      aria-label={isWeekBusy ? weekBusyLabel : 'Advance week'}
+                      aria-busy={isWeekBusy}
                     >
-                      {isAdvancing ? (
+                      {isWeekBusy ? (
                         // Spinner — gives mobile users feedback during the
                         // slow end-of-season → next-season transition that
                         // used to look frozen.
@@ -1129,7 +1133,7 @@ export default function Layout({ children }) {
                     </button>
                     <button
                       onClick={() => setShowWeekDropdown(!showWeekDropdown)}
-                      disabled={isAdvancing}
+                      disabled={isWeekBusy}
                       className="p-1 rounded-md hover:bg-surface-3 transition-colors -ml-1 disabled:opacity-60 disabled:cursor-wait"
                       style={{ color: headerText }}
                       aria-label="Week menu"

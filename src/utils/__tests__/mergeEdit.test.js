@@ -36,6 +36,11 @@ describe('mergeEdit', () => {
     expect(mergeEdit(theirs, before, { currentWeek: 4, tags: ['z'] })).toEqual({ currentWeek: 4, tags: ['z'] })
   })
 
+  it('joins two maps made where there was none', () => {
+    const made = (year, v) => ({ awardsByYear: { [year]: v } })
+    expect(mergeEdit(made(2026, 'x'), {}, made(2027, 'y'))).toEqual({ awardsByYear: { 2026: 'x', 2027: 'y' } })
+  })
+
   it('leaves writes to one nested spot alone', () => {
     expect(mergeEdit(before, before, { 'teams.1.name': 'Z' })).toEqual({ 'teams.1.name': 'Z' })
   })

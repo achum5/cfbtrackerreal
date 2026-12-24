@@ -7940,6 +7940,7 @@ export function DynastyProvider({ children }) {
   // (see the versioned-migrations block at the end of applyMigrations).
   const schemaWriteScheduledRef = useRef(new Set())
   const loadedDynastyIdsRef = useRef(new Set())
+  const loadedForUidRef = useRef(undefined)
   // Once per session per dynasty, the games load bypasses the read-cost gate
   // and forces the background SERVER read even when the sync stamp matches
   // the rev. The gate's premise is "every change bumps the rev" — but a
@@ -8665,24 +8666,18 @@ export function DynastyProvider({ children }) {
       const [migratedDynasty] = applyMigrations([dynastyWithData], recruitingWeekShiftsHere)
       persistRecruitingWeekShifts(recruitingWeekShiftsHere)
 
-      // Write the loaded data back into whichever list owns it.
-      if (ownerDynasty) {
-        setDynasties(prev => prev.map(d =>
-          d.id === dynastyId ? migratedDynasty : d
-        ))
-      } else {
-        setSharedDynasties(prev => prev.map(d =>
-          d.id === dynastyId ? migratedDynasty : d
-        ))
+      // Put what was saved while this was loading on top of what was loaded.
+      const withSaves = (d) => {
+        if (d?.id !== dynastyId) return d
+        return d === dynasty ? migratedDynasty : { ...migratedDynasty, ...mergeEdit(migratedDynasty, dynasty, d) }
       }
 
+      // Write the loaded data back into whichever list owns it.
+      const setList = ownerDynasty ? setDynasties : setSharedDynasties
+      setList(prev => prev.map(withSaves))
+
       // If this is the current dynasty, update it too
-      setCurrentDynasty(prev => {
-        if (prev?.id === dynastyId) {
-          return migratedDynasty
-        }
-        return prev
-      })
+      setCurrentDynasty(withSaves)
 
       loadedDynastyIdsRef.current.add(dynastyId)
     } catch (err) {
@@ -9480,8 +9475,10 @@ export function DynastyProvider({ children }) {
       return result
     }
 
-    // Clear lazy loading cache when user changes (logout or login as different user)
-    loadedDynastyIdsRef.current.clear()
+    // Clear lazy loading cache when user changes (logout or login as different user).
+    // Not when only premium changes: the loaded dynasties stay on screen.
+    if (loadedForUidRef.current !== user?.uid) loadedDynastyIdsRef.current.clear()
+    loadedForUidRef.current = user?.uid
     migrationsAttemptedRef.current.recaps.clear()
     migrationsAttemptedRef.current.seasonal.clear()
     migrationsAttemptedRef.current.recruitingDatabase.clear()
@@ -10373,6 +10370,19 @@ export function DynastyProvider({ children }) {
     return readOnly
   }
 
+  const isDynastyLoaded = (dynasty) =>
+    dynasty?.storageType !== 'cloud' || loadedDynastyIdsRef.current.has(dynasty.id)
+
+  // Moving the calendar before the roster, games and season data are here would
+  // work with none of them. Returns true (and says so) when it should wait.
+  const blockIfLoading = (dynastyId) => {
+    const dynasty = [currentDynasty, ...dynasties].find(d => String(d?.id) === String(dynastyId))
+    if (isDynastyLoaded(dynasty)) return false
+    toast.info('This dynasty is still loading. Please try again in a moment.')
+    if (loadingDynastyId !== dynastyId) loadDynastyData(dynastyId) // it failed, or never started
+    return true
+  }
+
   // Gate league-wide calendar actions (advance/revert week, advance season) to
   // the commissioner + co-commissioners in a genuinely shared dynasty. The
   // owner is always the commish, so single-player and the owner's own play are
@@ -10930,6 +10940,7 @@ export function DynastyProvider({ children }) {
         dynastyWithFlag,
       ])
       setCurrentDynasty(dynastyWithFlag)
+      loadedDynastyIdsRef.current.add(dynastyWithFlag.id) // everything there is, is here
       return dynastyWithFlag
     } catch (error) {
       console.error('Error creating dynasty:', error)
@@ -15902,6 +15913,7 @@ export function DynastyProvider({ children }) {
   const advanceWeek = async (dynastyId, classConfirmations = {}) => {
     if (blockIfReadOnly(dynastyId, 'advance week')) return
     if (blockIfNotCommish(dynastyId, 'advance the week')) return
+    if (blockIfLoading(dynastyId)) return
     console.log('[advanceWeek] ========== STARTING ==========')
     console.log('[advanceWeek] dynastyId:', dynastyId)
     console.log('[advanceWeek] classConfirmations:', classConfirmations)
@@ -15918,6 +15930,7 @@ export function DynastyProvider({ children }) {
     if (!dynasty) {
       console.error('[advanceWeek] Dynasty not found! dynastyId:', dynastyId)
       console.error('[advanceWeek] Available dynasty ids:', dynasties.map(d => d.id))
+      phaseTransitionInProgressRef.current = false
       return
     }
 
@@ -16909,6 +16922,7 @@ export function DynastyProvider({ children }) {
   const advanceToNewSeason = async (dynastyId) => {
     if (blockIfReadOnly(dynastyId, 'advance to new season')) return
     if (blockIfNotCommish(dynastyId, 'advance to a new season')) return
+    if (blockIfLoading(dynastyId)) return
     // CRITICAL: Set phase transition flag to prevent listener from overwriting data
     phaseTransitionInProgressRef.current = true
     console.log('[advanceToNewSeason] Phase transition flag SET')
@@ -17172,6 +17186,7 @@ export function DynastyProvider({ children }) {
   const revertWeek = async (dynastyId) => {
     if (blockIfReadOnly(dynastyId, 'revert week')) return
     if (blockIfNotCommish(dynastyId, 'revert the week')) return
+    if (blockIfLoading(dynastyId)) return
     const dynasty = dynasties.find(d => d.id === dynastyId)
     if (!dynasty) return
 
@@ -22670,6 +22685,8 @@ export function DynastyProvider({ children }) {
     loading,
     cloudSyncing,
     loadingDynastyId,
+    isDynastyLoaded,
+    blockIfLoading,
     isPcDynastyDataConfirmed,
     isPcDynastyDocConfirmed,
     getPcLoadProgress,
