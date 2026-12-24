@@ -7,6 +7,7 @@ import {
   getTargetStatus,
   isMyTarget,
   resolveTargetCommitment,
+  takeBackCommitment,
   buildCommitmentRecord,
   PURSUING,
 } from '../recruitingTargets'
@@ -263,5 +264,41 @@ describe('shared-league target ownership (isMyTarget / targetTid)', () => {
 
   it('never hides targets in a solo dynasty (no tid resolved)', () => {
     expect(isMyTarget({ isTarget: true, targetTid: 7 }, null)).toBe(true)
+  })
+})
+
+describe('taking back a commitment', () => {
+  const at = { tid: USER, classYear: 2035, currentYear: 2035 }
+  const recruit = (over) => ({ pid: 1, name: 'New Kid', team: USER, isRecruit: true, recruitYear: 2035, teamsByYear: { 2036: USER }, classByYear: { 2036: 'Fr' }, ...over })
+
+  it('deletes a record that exists only for the commitment', () => {
+    expect(takeBackCommitment(recruit(), at)).toBe('delete')
+    expect(takeBackCommitment(recruit({ statsByYear: {}, accolades: [] }), at)).toBe('delete')
+  })
+
+  it('leaves a player who already enrolled alone', () => {
+    const enrolled = recruit({ teamsByYear: { 2036: USER, 2037: USER }, statsByYear: { 2036: { gamesPlayed: 12 } } })
+    expect(takeBackCommitment(enrolled, { ...at, currentYear: 2037 })).toBeNull()
+  })
+
+  it('leaves a rostered player who only shares the name alone', () => {
+    expect(takeBackCommitment({ pid: 2, name: 'New Kid', team: USER, teamsByYear: { 2034: USER, 2035: USER } }, at)).toBeNull()
+    expect(takeBackCommitment(recruit({ teamsByYear: { 2036: 20 } }), at)).toBeNull()
+    expect(takeBackCommitment(null, at)).toBeNull()
+  })
+
+  it('keeps a transfer with earlier seasons and only takes him off next season', () => {
+    const transfer = recruit({
+      isPortal: true, commitmentTid: USER,
+      teamsByYear: { 2034: 20, 2035: 20, 2036: USER }, classByYear: { 2035: 'So', 2036: 'Jr' },
+      statsByYear: { 2035: { rushing: { yds: 900 } } },
+      movementByYear: { 2035: { type: 'arrival', arrival: 'transfer_in', fromTid: 20 } },
+    })
+    const kept = takeBackCommitment(transfer, at)
+    expect(kept).toMatchObject({ pid: 1, team: 20, isRecruit: false, commitmentTid: null, statsByYear: transfer.statsByYear })
+    expect(kept.teamsByYear).toEqual({ 2034: 20, 2035: 20 })
+    expect(kept.classByYear).toEqual({ 2035: 'So' })
+    expect(kept.movementByYear).toEqual({})
+    expect(transfer.teamsByYear[2036]).toBe(USER)
   })
 })
