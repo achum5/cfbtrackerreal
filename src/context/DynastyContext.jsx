@@ -2279,10 +2279,23 @@ export function buildByTeamYearUpdates(structureName, dynasty, tidOrAbbr, year, 
 }
 
 /**
+ * The record typed for a team's season (Edit Team with "Update automatically"
+ * off), or null. Older versions kept calculated records in the same place; those
+ * carry conference numbers, which a typed one never has.
+ */
+export function getManualTeamRecord(dynasty, tid, year) {
+  const byYear = dynasty?.teams?.[tid]?.byYear
+  const record = (byYear?.[year] ?? byYear?.[String(year)])?.teamRecord
+  if (record?.wins == null || record.losses == null) return null
+  return record.manual || record.confWins === undefined ? record : null
+}
+
+/**
  * Get the team record (single source of truth)
  * Priority:
- * 1. Calculate from actual games (if team has games in games[])
- * 2. Fall back to stored records (from conference standings, useful when switching teams)
+ * 1. A record the user typed for the season
+ * 2. Calculate from actual games (if team has games in games[])
+ * 3. Fall back to stored records (from conference standings, useful when switching teams)
  * @param {Object} dynasty - Dynasty object
  * @param {number|string} tidOrAbbr - Team ID or abbreviation
  * @param {number} year - Year
@@ -2362,18 +2375,17 @@ export function getTeamRecord(dynasty, tidOrAbbr, year) {
   // computed from actual game rows); stored wins when it covers more
   // games. Calc with zero games and no stored record returns the
   // empty calc (downstream consumers expect 0-0 for unseen teams).
-  if (calcGames >= storedGames && calcGames > 0) {
-    return calculatedRecord
+  const useCalculated = !bestStored || (calcGames >= storedGames && calcGames > 0)
+  const { confWins, confLosses } = useCalculated ? calculatedRecord : bestStored
+
+  // A typed record is the user's own correction. One saved before `manual` was
+  // recorded may be a mid-season number the logged games have since passed.
+  const manual = getManualTeamRecord(dynasty, tid, year)
+  if (manual && (manual.manual || manual.wins + manual.losses >= calcGames)) {
+    return { wins: manual.wins, losses: manual.losses, confWins, confLosses }
   }
-  if (bestStored) {
-    return {
-      wins: bestStored.wins,
-      losses: bestStored.losses,
-      confWins: bestStored.confWins,
-      confLosses: bestStored.confLosses,
-    }
-  }
-  return calculatedRecord
+  if (useCalculated) return calculatedRecord
+  return { wins: bestStored.wins, losses: bestStored.losses, confWins, confLosses }
 }
 
 /**
@@ -19258,7 +19270,7 @@ export function DynastyProvider({ children }) {
     if (info.clearRecord === true || (info.wins !== undefined && info.losses !== undefined)) {
       const existingRecords = dynasty.teamRecordsByTeamYear || {}
       const teamRecords = existingRecords[teamAbbr] || {}
-      const recordData = info.clearRecord === true ? null : { wins: info.wins, losses: info.losses }
+      const recordData = info.clearRecord === true ? null : { wins: info.wins, losses: info.losses, manual: true }
 
       if (useLocalStorage) {
         // NEW tid-based byYear structure
@@ -19288,7 +19300,8 @@ export function DynastyProvider({ children }) {
           [teamAbbr]: {
             ...teamRecords,
             [year]: recordData
-          }
+          },
+          ...(tid ? { [tid]: { ...(existingRecords[tid] || {}), [year]: recordData } } : {})
         }
       } else {
         // Firestore dot notation. Dual-write tid + abbr keys (rename-safe).

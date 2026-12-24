@@ -11,7 +11,7 @@ import { ProgramGradesBody } from '../../components/ProgramGradesBody'
 import CoachingStaffPopover from '../../components/CoachingStaffPopover'
 import AddConferenceChampionshipModal from '../../components/AddConferenceChampionshipModal'
 import { playersArrivingForTeamYear } from '../../utils/classArrivals'
-import { useDynasty, getLockedCoachingStaff, detectGameType, GAME_TYPES, getCustomConferencesForYear, getGamesByType, isPlayerOnRoster, getUserGamePerspective, getTeamConferenceForDynasty, getTeamConferenceLabel, calculateTeamRecordFromGames, getTeamRecord, getTeamRanking, getRecruitingCommitments, getPlayerPositionForYear, getPlayerOverallForYear, lookupByTeamYear, getPlayersLeaving, getTeamRatingsForYear } from '../../context/DynastyContext'
+import { useDynasty, getLockedCoachingStaff, detectGameType, GAME_TYPES, getCustomConferencesForYear, getGamesByType, isPlayerOnRoster, getUserGamePerspective, getTeamConferenceForDynasty, getTeamConferenceLabel, calculateTeamRecordFromGames, getTeamRecord, getManualTeamRecord, getTeamRanking, getRecruitingCommitments, getPlayerPositionForYear, getPlayerOverallForYear, lookupByTeamYear, getPlayersLeaving, getTeamRatingsForYear } from '../../context/DynastyContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { useCompareSelection, buildCompareUrl, COMPARE_ICON_PATH } from '../../hooks/useCompareSelection'
 import { StatRings } from '../../components/CfbUI'
@@ -1579,57 +1579,9 @@ export default function TeamYear() {
 
   const seasonStats = getSeasonTeamStats()
 
-  // Single source of truth for the team's record this year: the games[]
-  // array. Previously the team page preferred saved conference standings
-  // or manually-stored records over calculated, which meant entering
-  // weekly scores didn't update the visible record. Now any game with
-  // valid scores — entered via the schedule, weekly scores sheet, or
-  // Game Edit — flows straight into the displayed record. The legacy
-  // standings/stored records remain as a fallback ONLY when no games
-  // have been logged yet (e.g. an imported mid-season dynasty before
-  // back-fills).
   const yearNum = Number(selectedYear)
-  const calculatedRecord = calculateTeamRecordFromGames(currentDynasty, tid, yearNum)
-  const calcGames = (calculatedRecord?.wins || 0) + (calculatedRecord?.losses || 0)
-
-  // Look at every stored record source and keep the one that covers
-  // the most games (w + l). The user can have a partial calculated
-  // record (only a couple games logged manually) while a saved poll /
-  // standings entry already reflects the full season — in that case
-  // we want the more complete record, not the partial one.
   const yearStandings = currentDynasty.conferenceStandingsByYear?.[yearNum] ||
                         currentDynasty.conferenceStandingsByYear?.[selectedYear] || {}
-  let standingsRecord = null
-  for (const confTeams of Object.values(yearStandings)) {
-    if (Array.isArray(confTeams)) {
-      const teamData = confTeams.find(t => {
-        if (!t || !t.team) return false
-        const resolvedTid = t.tid || resolveTid(t.team, teamsSource)
-        return resolvedTid === tid
-      })
-      if (teamData && (teamData.wins > 0 || teamData.losses > 0)) {
-        standingsRecord = {
-          wins: teamData.wins,
-          losses: teamData.losses,
-          confWins: teamData.confWins || 0,
-          confLosses: teamData.confLosses || 0,
-        }
-        break
-      }
-    }
-  }
-  const legacyRecord = currentDynasty.teamRecordsByTeamYear?.[teamAbbr]?.[yearNum] ||
-                       currentDynasty.teamRecordsByTeamYear?.[teamAbbr]?.[selectedYear]
-  const tidRecord = currentDynasty.teams?.[tid]?.byYear?.[yearNum]?.record ||
-                    currentDynasty.teams?.[tid]?.byYear?.[selectedYear]?.record ||
-                    currentDynasty.teams?.[tid]?.byYear?.[yearNum]?.teamRecord ||
-                    currentDynasty.teams?.[tid]?.byYear?.[selectedYear]?.teamRecord
-  const storedRecord =
-    (legacyRecord && (legacyRecord.wins > 0 || legacyRecord.losses > 0) && legacyRecord) ||
-    (tidRecord && (tidRecord.wins > 0 || tidRecord.losses > 0) && tidRecord) ||
-    null
-  const storedFallback = standingsRecord || storedRecord
-  const storedGames = (storedFallback?.wins || 0) + (storedFallback?.losses || 0)
 
   // The team's place in its conference standings ("12th in SEC"), shown only
   // when conference records have actually been entered for the year.
@@ -1683,28 +1635,17 @@ export default function TeamYear() {
     return idx >= 0 ? idx + 1 : null
   })()
 
-  // Pick the record covering the most games; ties go to calculated
-  // (it carries point-diff + conf record from the actual game rows).
-  let displayRecord = null
-  if (calcGames >= storedGames && calcGames > 0) {
-    displayRecord = {
-      wins: calculatedRecord.wins,
-      losses: calculatedRecord.losses,
-      confWins: calculatedRecord.confWins || 0,
-      confLosses: calculatedRecord.confLosses || 0,
-      pointsFor: null,
-      pointsAgainst: null,
-    }
-  } else if (storedFallback) {
-    displayRecord = {
-      wins: storedFallback.wins,
-      losses: storedFallback.losses,
-      confWins: storedFallback.confWins || 0,
-      confLosses: storedFallback.confLosses || 0,
-      pointsFor: null,
-      pointsAgainst: null,
-    }
-  }
+  const teamRecord = getTeamRecord(currentDynasty, tid, yearNum)
+  const displayRecord = teamRecord && (teamRecord.wins > 0 || teamRecord.losses > 0)
+    ? {
+        wins: teamRecord.wins,
+        losses: teamRecord.losses,
+        confWins: teamRecord.confWins || 0,
+        confLosses: teamRecord.confLosses || 0,
+        pointsFor: null,
+        pointsAgainst: null,
+      }
+    : null
 
   // Get team ratings for this year. getTeamRatingsForYear checks, in order:
   // the live current-team/current-year value, the CFB27-sync-written
@@ -7643,7 +7584,7 @@ export default function TeamYear() {
         dynastyTeams={teamsSource}
         initialRecord={displayRecord ? { wins: displayRecord.wins, losses: displayRecord.losses } : null}
         initialConference={lookupByTeamYear(currentDynasty.conferenceByTeamYear, currentDynasty, tid, selectedYear) || conference || ''}
-        manualRecord={storedRecord}
+        manualRecord={getManualTeamRecord(currentDynasty, tid, yearNum)}
         initialRatings={getTeamRatingsForYear(currentDynasty, tid, selectedYear)}
       />
 
