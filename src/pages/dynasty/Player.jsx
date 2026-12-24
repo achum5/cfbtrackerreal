@@ -2617,7 +2617,7 @@ function PlayerInner() {
                           // players still show a derived class for past years
                           // when classByYear has only a single anchor.
                           const cls = getPlayerClassForYear(player, year)
-                          const ovr = player.overallByYear?.[year]
+                          const ovr = player.overallByYear?.[year] || null
                           const pos = player.positionByYear?.[year] || player.position
                           const nil = nilEnabled ? getPlayerNil(player, year) : null
                           const transition = transitionForYear(year)

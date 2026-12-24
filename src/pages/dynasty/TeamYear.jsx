@@ -2098,9 +2098,7 @@ export default function TeamYear() {
     // notable losses surface immediately.
     const order = { pro_draft: 0, graduated: 1, transfer: 2, unknown: 3 }
     const ovrFor = (p) => {
-      const v = p.overallByYear?.[selectedYear] ?? p.overallByYear?.[String(selectedYear)] ?? p.overall
-      const n = Number(v)
-      return Number.isFinite(n) ? n : -1
+      return Number(getPlayerOverallForYear(p, selectedYear)) || -1
     }
     out.sort((a, b) => {
       const oc = (order[a.category] ?? 9) - (order[b.category] ?? 9)
@@ -6592,7 +6590,7 @@ export default function TeamYear() {
 
                   {items.map(({ player, label, destinationTid, reason }) => {
                     const cls = player.classByYear?.[selectedYear] ?? player.classByYear?.[String(selectedYear)] ?? player.year
-                    const ovr = player.overallByYear?.[selectedYear] ?? player.overallByYear?.[String(selectedYear)] ?? player.overall
+                    const ovr = getPlayerOverallForYear(player, selectedYear)
                     const career = teamCareerLine(player)
                     const destTeam = destinationTid != null
                       ? (currentDynasty.teams?.[destinationTid] || currentDynasty.teams?.[String(destinationTid)])

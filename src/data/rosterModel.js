@@ -427,7 +427,8 @@ export function syncDerivedFieldsFromV2(player, currentYear) {
   for (const [k, v] of Object.entries(player.overallByYear || {})) {
     const n = Number(k)
     const val = Number(v)
-    if (Number.isFinite(n) && Number.isFinite(val)) normalizedOverallByYear[n] = val
+    // Blank and 0 both mean "not known": no player is rated 0.
+    if (Number.isFinite(n) && val > 0) normalizedOverallByYear[n] = val
   }
   const normalizedDevTraitByYear = {}
   for (const [k, v] of Object.entries(player.devTraitByYear || {})) {
@@ -491,7 +492,7 @@ export function syncDerivedFieldsFromV2(player, currentYear) {
     : (player.team != null ? player.team : null)
   const derivedOverall = Number.isFinite(cy) && normalizedOverallByYear[cy] != null
     ? normalizedOverallByYear[cy]
-    : (player.overall != null ? Number(player.overall) : null)
+    : (Number(player.overall) || null)
   const derivedDevTrait = Number.isFinite(cy) && normalizedDevTraitByYear[cy]
     ? normalizedDevTraitByYear[cy]
     : (player.devTrait || null)

@@ -457,7 +457,7 @@ export default function PlayerEdit() {
       // Normalize overallByYear keys to numbers, fall back to player.overall for current year
       overallByYear: (() => {
         const normalized = Object.entries(player.overallByYear || {}).reduce((acc, [k, v]) => {
-          acc[parseInt(k)] = v
+          acc[parseInt(k)] = v || ''
           return acc
         }, {})
         // Only inject player.overall for currentYear if the player is actually on a roster that year

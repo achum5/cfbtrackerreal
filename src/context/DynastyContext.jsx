@@ -5453,8 +5453,10 @@ export function getPlayerClassForYear(player, year) {
 }
 
 /**
- * Get a player's overall rating for a specific season.
- * Falls back to player.overall when no per-year record exists (legacy players).
+ * Get a player's overall rating for a specific season, or null when unknown.
+ * A saved 0 means unknown. Falls back to player.overall when that season isn't
+ * recorded (legacy players), but never for a season before one that is: the
+ * current rating says nothing about a year before his first known one.
  */
 export function getPlayerOverallForYear(player, year) {
   if (!player) return null
@@ -5462,8 +5464,9 @@ export function getPlayerOverallForYear(player, year) {
   const yearStr = String(year)
   const byYear = player.overallByYear
   const fromByYear = byYear?.[yearNum] ?? byYear?.[yearStr]
-  if (fromByYear != null && fromByYear !== '') return fromByYear
-  return player.overall ?? null
+  if (Number(fromByYear) > 0) return fromByYear
+  const knownLater = Object.entries(byYear || {}).some(([y, v]) => Number(y) > yearNum && Number(v) > 0)
+  return knownLater ? null : (player.overall || null)
 }
 
 /**
