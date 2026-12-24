@@ -5036,13 +5036,16 @@ export function computeScheduleDiff(dynasty, newSchedule, userTid, year, options
   // on a re-save. Every other tid comparison in this file is Number()-normalized
   // for exactly this reason.
   const userTidN = Number(userTid)
+  // A week can hold a second, leftover record of some other matchup. The one
+  // the saved schedule links to is that week's game.
+  const linkedIds = new Set(getScheduleForTeam(dynasty, userTidN, year).map(e => e?.gameId).filter(Boolean))
   const existingByWeek = new Map()
   existingGames.forEach(g => {
     const gType = g.gameType || 'regular'
     if (gType !== 'regular') return
     if (Number(g.year) !== Number(year)) return
     const matchesUser = Number(g.team1Tid) === userTidN || Number(g.team2Tid) === userTidN || Number(g.userTid) === userTidN
-    if (!matchesUser) return
+    if (!matchesUser || linkedIds.has(existingByWeek.get(Number(g.week))?.id)) return
     existingByWeek.set(Number(g.week), g)
   })
 
