@@ -3713,7 +3713,12 @@ function Dashboard() {
             const ccGame = getCCGame()
             const ccQuestionDone = ccMadeChampionship !== null
             const showGameEntry = ccMadeChampionship === true
-            const ccGameDone = !!ccGame
+            // The game's page saves a 0-0 game as soon as it opens, so the game
+            // existing doesn't mean its result was entered.
+            const ccGameDone = isGameActuallyPlayed(ccGame)
+            const ccResultText = (oppName) => (ccGameDone
+              ? `${ccGame.perspective?.userWon ? 'W' : 'L'} ${Math.max(ccGame.perspective?.userScore || 0, ccGame.perspective?.opponentScore || 0)}–${Math.min(ccGame.perspective?.userScore || 0, ccGame.perspective?.opponentScore || 0)} vs ${oppName}`
+              : `vs ${oppName}`)
             const hasCoordinators = currentDynasty.coachPosition === 'HC' &&
               (teamCoachingStaff?.ocName || teamCoachingStaff?.dcName)
             const coordinatorTaskComplete = coordinatorToFire !== ''
@@ -3729,12 +3734,11 @@ function Dashboard() {
               if (ccGame) {
                 const oppInfo = getGameTeamInfo(currentDynasty?.teams || TEAMS, ccGame.perspective?.opponentTid)
                 const oppName = oppInfo ? (getMascotName(oppInfo?.abbr) || oppInfo?.name || 'Unknown') : null
-                const ccSubtitle = `${ccGame.perspective?.userWon ? 'W' : 'L'} ${Math.max(ccGame.perspective?.userScore || 0, ccGame.perspective?.opponentScore || 0)}–${Math.min(ccGame.perspective?.userScore || 0, ccGame.perspective?.opponentScore || 0)} vs ${oppName}`
                 todos.push(pcViewTodo({
                   key: 'cc-game-pc',
-                  done: true,
+                  done: ccGameDone,
                   title: `${userTeamConference} Championship`,
-                  subtitle: ccSubtitle,
+                  subtitle: ccResultText(oppName),
                   url: `${pathPrefix}/game/${ccGame.id}`,
                 }))
               }
@@ -3782,9 +3786,7 @@ function Dashboard() {
                 const oppName = oppInfo
                   ? (getMascotName(oppInfo?.abbr) || oppInfo?.name || 'Unknown')
                   : (ccOpponent ? (getMascotName(ccOpponent) || ccOpponent) : null)
-                const ccSubtitle = ccGame
-                  ? `${ccGame.perspective?.userWon ? 'W' : 'L'} ${Math.max(ccGame.perspective?.userScore || 0, ccGame.perspective?.opponentScore || 0)}–${Math.min(ccGame.perspective?.userScore || 0, ccGame.perspective?.opponentScore || 0)} vs ${oppName}`
-                  : (ccOpponent ? `vs ${oppName}` : 'Select opponent and enter result')
+                const ccSubtitle = ccGame || ccOpponent ? ccResultText(oppName) : 'Select opponent and enter result'
                 todos.push({
                   key: 'cc-game',
                   done: ccGameDone,
@@ -3826,7 +3828,7 @@ function Dashboard() {
                       navigate(`${pathPrefix}/game/new?${params.toString()}`, { state: { from: location.pathname } })
                     }
                   } : null,
-                  actionLabel: (ccOpponent || ccGame) ? (ccGame ? 'Edit' : 'Enter') : null,
+                  actionLabel: (ccOpponent || ccGame) ? (ccGameDone ? 'Edit' : 'Enter') : null,
                 })
               }
             }
@@ -4185,10 +4187,9 @@ function Dashboard() {
             // and assumed the entry was done, so the "Enter your CFP game"
             // to-do never read as actionable. Switch the completion check
             // to whether SCORES are actually populated.
-            const hasGameScores = (g) => !!g && g.team1Score != null && g.team2Score != null
-            const userCFPFirstRoundScoresEntered = hasGameScores(userCFPFirstRoundGame)
-            const userBowlGameScoresEntered = hasGameScores(userBowlGame)
-            const userCFPQuarterfinalScoresEntered = hasGameScores(userCFPQuarterfinalGame)
+            const userCFPFirstRoundScoresEntered = isGameActuallyPlayed(userCFPFirstRoundGame)
+            const userBowlGameScoresEntered = isGameActuallyPlayed(userBowlGame)
+            const userCFPQuarterfinalScoresEntered = isGameActuallyPlayed(userCFPQuarterfinalGame)
 
             // Single source of truth for each game-entry to-do tile:
             // does the user have a game shell of this type in games[]?
@@ -5667,12 +5668,10 @@ function Dashboard() {
                 }))
               } else if (userInCFPChampionship) {
                 // User played in the NC — link to their game record
-                const userChampHasScoresW5 = userCFPChampionshipGame &&
-                  userCFPChampionshipGame.team1Score !== null &&
-                  userCFPChampionshipGame.team1Score !== undefined
+                const userChampHasScoresW5 = isGameActuallyPlayed(userCFPChampionshipGame)
                 w5Todos.push({
                   key: 'champ-result',
-                  done: !!userChampHasScoresW5,
+                  done: userChampHasScoresW5,
                   title: 'National Championship Result',
                   subtitle: userChampHasScoresW5
                     ? `${userCFPChampionshipGame.perspective?.userWon ? 'Won' : 'Lost'} ${Math.max(userCFPChampionshipGame.perspective?.userScore || 0, userCFPChampionshipGame.perspective?.opponentScore || 0)}-${Math.min(userCFPChampionshipGame.perspective?.userScore || 0, userCFPChampionshipGame.perspective?.opponentScore || 0)}`
@@ -5880,7 +5879,7 @@ function Dashboard() {
             // matching the general "no game = no row" convention.
 
             if (week === 3 && userHasCFPSemifinalGame) {
-              const sfDone = !!userCFPSemifinalGame && userCFPSemifinalGame.team1Score != null
+              const sfDone = isGameActuallyPlayed(userCFPSemifinalGame)
               const sfSubtitle = sfDone
                 ? `${userCFPSemifinalGame.perspective?.userWon ? 'Won' : 'Lost'} ${Math.max(userCFPSemifinalGame.perspective?.userScore || 0, userCFPSemifinalGame.perspective?.opponentScore || 0)}-${Math.min(userCFPSemifinalGame.perspective?.userScore || 0, userCFPSemifinalGame.perspective?.opponentScore || 0)}`
                 : `${userSFBowlName || 'CFP Semifinal'} vs ${userSFOpponent ? getMascotName(userSFOpponent) || userSFOpponent : 'TBD'}`
@@ -6013,9 +6012,7 @@ function Dashboard() {
             // to-do row, matching the general "no game = no row" convention.
 
             if (week === 4 && userHasCFPChampionshipGame) {
-              const userChampHasScores = userCFPChampionshipGame &&
-                userCFPChampionshipGame.team1Score !== null &&
-                userCFPChampionshipGame.team1Score !== undefined
+              const userChampHasScores = isGameActuallyPlayed(userCFPChampionshipGame)
               const champSubtitle = userChampHasScores
                 ? `${userCFPChampionshipGame.perspective?.userWon ? 'Won' : 'Lost'} ${Math.max(userCFPChampionshipGame.perspective?.userScore || 0, userCFPChampionshipGame.perspective?.opponentScore || 0)}-${Math.min(userCFPChampionshipGame.perspective?.userScore || 0, userCFPChampionshipGame.perspective?.opponentScore || 0)}`
                 : w4AllSFComplete
@@ -7470,11 +7467,11 @@ function Dashboard() {
                     <span className="text-[10px] text-white/70">Conf Championship</span>
                   </div>
                   <div className="flex items-center gap-2">
-                    {ccGame && userScore != null && (
+                    {isGameActuallyPlayed(ccGame) && userScore != null && (
                       <span className={`text-sm font-bold ${isWin ? 'text-emerald-400' : 'text-red-400'}`}>{isWin ? 'W' : 'L'}</span>
                     )}
                     <div className="w-14 text-right">
-                      {ccGame && userScore != null ? (
+                      {isGameActuallyPlayed(ccGame) && userScore != null ? (
                         <span className="text-base font-bold tabular-nums text-white">{Math.max(userScore || 0, opponentScore || 0)}-{Math.min(userScore || 0, opponentScore || 0)}</span>
                       ) : (ccGame?.dateLabel || ccGame?.kickoffTimeLabel) ? (
                         <div className="flex flex-col items-end">
@@ -8132,7 +8129,7 @@ function Dashboard() {
                       const ccOppLogo = ccOppName ? getTeamLogo(ccOppName, currentDynasty?.teams || currentDynasty?.customTeams) : null
                       const ccUserScore = ccPerspective?.userScore
                       const ccOppScore = ccPerspective?.opponentScore
-                      const ccIsPlayed = ccGame.isPlayed || (ccGame.team1Score != null && ccGame.team2Score != null)
+                      const ccIsPlayed = isGameActuallyPlayed(ccGame)
                       const ccIsWin = ccPerspective?.userWon
                       const ccOppColors = getOpponentColors(ccOppTid)
                       const ccRow = (isLink) => (
@@ -8180,7 +8177,7 @@ function Dashboard() {
                       const bowlOppLogo = bowlOppName ? getTeamLogo(bowlOppName, currentDynasty?.teams || currentDynasty?.customTeams) : null
                       const bowlUserScore = bowlPerspective?.userScore
                       const bowlOppScore = bowlPerspective?.opponentScore
-                      const bowlIsPlayed = bowlGame.isPlayed || (bowlGame.team1Score != null && bowlGame.team2Score != null)
+                      const bowlIsPlayed = isGameActuallyPlayed(bowlGame)
                       const bowlIsWin = bowlPerspective?.userWon
                       const bowlOppColors = getOpponentColors(bowlOppTid)
                       const bowlRow = (isLink) => (

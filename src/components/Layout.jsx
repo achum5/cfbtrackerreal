@@ -645,6 +645,7 @@ export default function Layout({ children }) {
       if (ccData?.madeChampionship === true) {
         const ccGame = currentDynasty.games?.find(
           g => g.isConferenceChampionship && Number(g.year) === Number(currentDynasty.currentYear)
+            && (g.isPlayed || g.team1Score > 0 || g.team2Score > 0)
         )
         if (!ccGame) {
           toast.warning('Enter your conference championship game before advancing.')
