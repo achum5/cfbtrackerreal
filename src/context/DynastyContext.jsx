@@ -3000,6 +3000,21 @@ export function applyGameRanksToTeams(dynasty, game) {
   return teamsCopy
 }
 
+/**
+ * Finished weekly-scores games already saved for a week that an import leaves
+ * out. A game one of whose teams plays someone else in the import was corrected,
+ * not left out. The user's own games never count: they have their own window.
+ */
+export function missingWeeklyGames(dynasty, imported, year, week) {
+  const mentioned = new Set((imported || []).flatMap(row => [Number(row.homeTid), Number(row.awayTid)]))
+  const userTid = Number(getUserTidForYear(dynasty, year))
+  return (dynasty?.games || []).filter(g => g && g.source === 'weekly-scores'
+    && Number(g.year) === Number(year) && Number(g.week) === Number(week)
+    && g.team1Tid && g.team2Tid && isGamePlayed(g)
+    && Number(g.team1Tid) !== userTid && Number(g.team2Tid) !== userTid
+    && !mentioned.has(Number(g.team1Tid)) && !mentioned.has(Number(g.team2Tid)))
+}
+
 /** The same as updateDynasty paths, for the ranks the save actually changes. */
 export function gameRankUpdates(dynasty, game) {
   const week = rankSlotForGame(game)
@@ -14930,7 +14945,7 @@ export function DynastyProvider({ children }) {
   // imports update in place. Games involving the user's own team that already
   // have scores entered through the schedule flow are PRESERVED — we never
   // overwrite the user's own results.
-  const saveWeeklyScores = async (dynastyId, weeklyGames, year, week, rankWeekOverride = null, { allowEmptyClear = false } = {}) => {
+  const saveWeeklyScores = async (dynastyId, weeklyGames, year, week, rankWeekOverride = null, { allowEmptyClear = false, removeMissing = false } = {}) => {
     if (blockIfReadOnly(dynastyId, 'save weekly scores')) return
     const dynasty = await findDynastyById(dynastyId)
     if (!dynasty) return []
@@ -15202,6 +15217,7 @@ export function DynastyProvider({ children }) {
     // linger in Firestore even after the local array no longer
     // references them).
     const droppedWeeklyIds = []
+    const leftOut = new Set(removeMissing || allowEmptyClear ? [] : missingWeeklyGames({ ...dynasty, games: existingGames }, weeklyGames, yearNum, weekNum))
     const filtered = existingGames.filter(g => {
       if (!g) return false
       if (Number(g.year) !== yearNum || Number(g.week) !== weekNum) return true
@@ -15213,6 +15229,9 @@ export function DynastyProvider({ children }) {
       // Keep user-team games (they have their own entry path) unless this
       // paste brought the score of one that had none.
       if (!inNewSet && (Number(g.team1Tid) === userTid || Number(g.team2Tid) === userTid)) return true
+      // A finished game the paste left out stays, unless the user said to remove
+      // it or emptied the whole week on purpose.
+      if (leftOut.has(g)) return true
       // Drop only previously-weekly-scores entries that aren't in the new set;
       // and drop ones in the new set so the new version takes their place
       if (g.source === 'weekly-scores') {

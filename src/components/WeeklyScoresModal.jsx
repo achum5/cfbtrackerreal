@@ -24,7 +24,7 @@ import { getCurrentTeamTid, getTeamNameLabel, getTeamNameOptions, getTidFromAbbr
 import { getModalColors } from '../utils/colorUtils'
 import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
-import { getCustomConferencesForYear, currentPollSlot, isGamePlayed, RANK_SLOT, FULL_POLL_MIN } from '../context/DynastyContext'
+import { getCustomConferencesForYear, currentPollSlot, isGamePlayed, missingWeeklyGames, RANK_SLOT, FULL_POLL_MIN } from '../context/DynastyContext'
 import { conferenceTeams as DEFAULT_CONFERENCE_TEAMS } from '../data/conferenceTeams'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv, splitLooseLine } from '../utils/tsvParse'
@@ -992,23 +992,26 @@ Don't just glance at this list. Physically execute each check on your draft.
       if (!proceed) return false
     }
 
-    // "Significant drop in count" guard. If this save would replace
-    // a previously-saved week's games with substantially fewer rows
-    // (≥10 fewer or ≤80% of prior), confirm before silently shrinking
-    // the data. Only enforced when prior save had a meaningful count.
     const priorCount = Number(currentDynasty?.weeklyScoresEntered?.[year]?.[week]?.gameCount) || 0
     const newCount = games.filter(g => typeof g.homeScore === 'number' && typeof g.awayScore === 'number').length
     // Scheduled-only rows (no scores) still count as content — an empty save
     // means neither played games nor scheduled matchups came through.
     const schedRowCount = games.filter(g => g.homeScore == null && g.awayScore == null && g.homeTid && g.awayTid).length
-    if (priorCount >= 20 && newCount < priorCount * 0.8 && (priorCount - newCount) >= 10) {
-      const ok = await confirm({
-        title: 'Game count dropped sharply',
-        message: `Previous save had ${priorCount} games for Week ${week}. This save has ${newCount}. Continuing will replace the existing data with fewer rows.`,
-        confirmLabel: 'Continue',
+    // An AI reply easily leaves a game or two out. Finished games already saved
+    // for this week stay unless the user says to remove them.
+    let removeMissing = false
+    const missing = newCount + schedRowCount > 0 ? missingWeeklyGames(currentDynasty, games, year, week) : []
+    if (missing.length > 0) {
+      const nameOf = (tid) => getTeamNameLabel(currentDynasty?.teams || {}, tid)
+      const lines = missing.slice(0, 8).map(g => `${nameOf(g.team1Tid)} ${g.team1Score}, ${nameOf(g.team2Tid)} ${g.team2Score}`)
+      const more = missing.length > 8 ? `\nand ${missing.length - 8} more` : ''
+      removeMissing = await confirm({
+        title: `${missing.length} saved game${missing.length === 1 ? " isn't" : "s aren't"} in this import`,
+        message: `Already saved for Week ${week}, but not in what you're importing:\n\n${lines.join('\n')}${more}`,
+        confirmLabel: 'Remove them',
+        cancelLabel: 'Keep them',
         variant: 'danger',
       })
-      if (!ok) return false
     }
 
     // Intentional CLEAR. saveWeeklyScores hard-blocks an empty save so a
@@ -1028,7 +1031,7 @@ Don't just glance at this list. Physically execute each check on your draft.
       if (!allowEmptyClear) return false
     }
 
-    await saveWeeklyScores(currentDynasty.id, games, year, week, rankWeek, { allowEmptyClear })
+    await saveWeeklyScores(currentDynasty.id, games, year, week, rankWeek, { allowEmptyClear, removeMissing })
     const schedCount = games.filter(g => g.homeScore == null && g.awayScore == null && g.homeTid && g.awayTid).length
     const parts = []
     if (newCount > 0 || schedCount === 0) parts.push(`${newCount} game${newCount === 1 ? '' : 's'}`)

@@ -138,6 +138,26 @@ describe.each([['device', deviceDynasty], ['cloud', cloudDynasty]])('%s dynasty'
       expect(app.dynasty.games.find((g) => g.id === 'done')).toMatchObject({ team1Score: 31, boxScore: { home: {} } })
     })
 
+    it('keeps finished games the paste leaves out unless told to remove them', async () => {
+      const games = () => [
+        game('kept', 3, 10, 11, 20, 17, { source: 'weekly-scores' }),
+        game('unplayed', 3, 14, 15, 0, 0, { source: 'weekly-scores', isPlayed: false }),
+      ]
+      const app = openDynasty(DynastyProvider, make({ teams: teams(), games: games() }))
+      await app.call('saveWeeklyScores', [row(12, 13, 7, 0)], YEAR, 3)
+      expect(stored(app).map((g) => g.team1Score).sort((a, b) => a - b)).toEqual([7, 20])
+
+      const other = openDynasty(DynastyProvider, make({ teams: teams(), games: games() }))
+      await other.call('saveWeeklyScores', [row(12, 13, 7, 0)], YEAR, 3, null, { removeMissing: true })
+      expect(stored(other).map((g) => g.team1Score)).toEqual([7])
+    })
+
+    it('replaces a finished game whose opponent was corrected', async () => {
+      const app = openDynasty(DynastyProvider, make({ teams: teams(), games: [game('w', 3, 10, 11, 20, 17, { source: 'weekly-scores' })] }))
+      await app.call('saveWeeklyScores', [row(10, 12, 20, 17)], YEAR, 3)
+      expect(stored(app).map((g) => [g.team1Tid, g.team2Tid])).toEqual([[10, 12]])
+    })
+
     it('fills in your own scheduled game once, and leaves a finished one alone', async () => {
       const app = openDynasty(DynastyProvider, make({ teams: teams(), games: [
         game('g3', 3, 1, 2, 0, 0, { isPlayed: false, homeTeamTid: null }),
