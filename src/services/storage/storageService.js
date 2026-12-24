@@ -31,6 +31,10 @@ import {
   saveSocialCharacterShards,
   getRecruitingDatabaseSubcollection,
   saveRecruitingDatabaseSubcollection,
+  getTeamFutureSubcollection,
+  saveTeamFutureSubcollection,
+  getRecruitingClassesSubcollection,
+  saveRecruitingClassesSubcollection,
   getWeekRecapsSubcollection,
   getSocialFeedSubcollection,
   getSocialCharactersSubcollection,
@@ -43,6 +47,7 @@ import {
   getSeasonsSubcollection
 } from '../seasonSubcollection';
 import { addFromCloud, hasDeviceCopy } from '../../utils/dynastyStorage';
+import { foldRecruitingClassesIntoTeams, stripRecruitingClassRosterFromTeams } from '../../utils/recruitingClassRosters';
 
 // Storage type constants (per dynasty)
 export const STORAGE_TYPE = {
@@ -361,6 +366,7 @@ export const storageService = {
       //   weekRecapsByYear         -> weekRecaps subcollection
       //   socialFeedByYear         -> socialFeed subcollection
       //   socialCharacters         -> socialCharacters (sharded) subcollection
+      //   teamFuture, class rosters in teams -> their own subcollections
       const {
         players,
         games,
@@ -371,6 +377,7 @@ export const storageService = {
         // Recruiting Database recruit list -> its own subcollection too, same
         // 1MB-main-doc reasoning as players/games/weekRecaps.
         recruitingDatabasePlayers,
+        teamFuture,
         // Only mean something on this device.
         copiedFromCloudId: _copiedFromCloudId,
         copiedFromCloudAt: _copiedFromCloudAt,
@@ -387,6 +394,8 @@ export const storageService = {
           mainDynastyData[key] = value;
         }
       }
+      const { strippedTeams, extracted: recruitingClasses } = stripRecruitingClassRosterFromTeams(dynasty.teams);
+      if (strippedTeams) mainDynastyData.teams = strippedTeams;
 
       // Create the main dynasty document WITHOUT any of the heavy fields.
       // The main doc still carries `teams` (with per-team-year schedules,
@@ -531,6 +540,20 @@ export const storageService = {
         }
       }
 
+      try {
+        await saveTeamFutureSubcollection(cloudDynastyId, teamFuture);
+      } catch (tfErr) {
+        console.error('[Storage] Failed to save depth charts:', tfErr);
+        failedParts.push('depth charts');
+      }
+
+      try {
+        await saveRecruitingClassesSubcollection(cloudDynastyId, recruitingClasses);
+      } catch (rcErr) {
+        console.error('[Storage] Failed to save signing classes:', rcErr);
+        failedParts.push('signing classes');
+      }
+
       if (failedParts.length > 0) {
         // Keep the local copy intact so the user hasn't lost anything; the
         // cloud doc exists but is incomplete and will be reconciled on a
@@ -633,6 +656,8 @@ export const storageService = {
           socialFeedByYear,
           socialCharacters,
           recruitingDatabasePlayers,
+          teamFuture,
+          teams: dynasty.teams,
           ...seasonalUpdates,
         },
       };
@@ -699,6 +724,7 @@ export const storageService = {
       socialFeedByYear,
       socialCharacters,
       recruitingDatabasePlayers,
+      teamFuture,
       ...rest
     } = source;
 
@@ -708,6 +734,8 @@ export const storageService = {
       if (isSeasonalField(key)) seasonalUpdates[key] = value;
       else mainDynastyData[key] = value;
     }
+    const { strippedTeams, extracted: recruitingClasses } = stripRecruitingClassRosterFromTeams(source.teams);
+    if (strippedTeams) mainDynastyData.teams = strippedTeams;
 
     // 1) Main-doc fields (teams -> schedules, dynastyPoints -> NIL, settings).
     //    Force cloud identity; never clobber storageType/userId with local's.
@@ -821,6 +849,16 @@ export const storageService = {
       }
     }
 
+    // 9) Depth charts and signing classes.
+    try {
+      await saveTeamFutureSubcollection(cloudDynastyId, teamFuture);
+      await saveRecruitingClassesSubcollection(cloudDynastyId, recruitingClasses);
+      written.push('depth charts & signing classes');
+    } catch (e) {
+      console.error('[Storage] Re-sync depth charts / signing classes failed:', e);
+      failed.push('depth charts & signing classes');
+    }
+
     log(`Re-sync complete. Wrote: [${written.join(', ')}]. Failed: [${failed.join(', ')}].`);
     return {
       success: failed.length === 0,
@@ -881,6 +919,8 @@ export const storageService = {
       let weekRecapsByYear = {};
       let socialFeedByYear = {};
       let socialCharacters = {};
+      let teamFuture = {};
+      let recruitingClasses = {};
       try {
         // serverFirst on EVERY read: this is a destructive one-shot (when
         // deleteFromCloud, the cloud main doc is deleted after the pull), so
@@ -908,6 +948,8 @@ export const storageService = {
         weekRecapsByYear = (await getWeekRecapsSubcollection(dynastyId, { serverFirst: true })) || {};
         socialFeedByYear = (await getSocialFeedSubcollection(dynastyId, { serverFirst: true })) || {};
         socialCharacters = (await getSocialCharactersSubcollection(dynastyId, { serverFirst: true })) || {};
+        teamFuture = await getTeamFutureSubcollection(dynastyId, { serverFirst: true });
+        recruitingClasses = await getRecruitingClassesSubcollection(dynastyId, { serverFirst: true });
         log(`Pulled ${players.length} players + ${games.length} games + ${recruitingDatabasePlayers.length} Recruiting Database recruits + ${Object.keys(seasonalFields).length} seasonal fields from cloud subcollections (server-verified) for ${dynastyId}`);
       } catch (subErr) {
         console.error('[Storage] Failed to fetch subcollections during migrate-to-local:', subErr);
@@ -932,6 +974,8 @@ export const storageService = {
         weekRecapsByYear: { ...(dynasty.weekRecapsByYear || {}), ...weekRecapsByYear },
         socialFeedByYear: { ...(dynasty.socialFeedByYear || {}), ...socialFeedByYear },
         socialCharacters: { ...(dynasty.socialCharacters || {}), ...socialCharacters },
+        teamFuture: { ...(dynasty.teamFuture || {}), ...teamFuture },
+        teams: foldRecruitingClassesIntoTeams(dynasty.teams, recruitingClasses),
         storageType: STORAGE_TYPE.LOCAL,
         _subcollectionsMigrated: undefined, // local format doesn't use this flag
       };

@@ -154,6 +154,7 @@ import { settleOrProceed } from '../utils/firestoreWriteGuard'
 import { describeInvalidFirestoreValues, findInvalidFirestoreValues } from '../utils/firestorePayloadAudit'
 import { withTimeout } from '../utils/withTimeout'
 import { mergeEdit } from '../utils/mergeEdit'
+import { foldRecruitingClassesIntoTeams, stripRecruitingClassRosterFromTeams } from '../utils/recruitingClassRosters'
 import { noteEditsSaved, useOtherTabSaves } from '../hooks/useOtherTabSaves'
 import { isStoredInCloud, lastChangedAt, mergeDynastyLists, separateFromCloud } from '../utils/dynastyStorage'
 import { normalizeEditionKey, DEFAULT_EDITION, isPcAutoDynasty, getEditionKey } from '../editions'
@@ -217,68 +218,6 @@ const DynastyContext = createContext()
 // here converts the silent over-size "save then vanish + wedge every later
 // write" failure into a loud, actionable error. See the guard in updateDynasty.
 const MAIN_DOC_BYTE_LIMIT = 1_000_000
-
-/**
- * Strip teams[tid].byYear[year].recruitingClassRoster OUT of a teams object,
- * returning both the stripped copy and the extracted values as
- * { [tidKey]: { [yearKey]: roster } } — the shape
- * saveRecruitingClassesSubcollection expects. Same job as
- * stripTeamsByYearFlatFields (seasonSubcollection.js) but for this one field,
- * which deliberately ISN'T in that shared registry — see
- * getRecruitingClassesSubcollection's own header comment for why this field
- * needs its own (tid, year)-granular subcollection instead of the shared
- * per-YEAR seasons doc every other teams[].byYear[] field routes through.
- */
-function stripRecruitingClassRosterFromTeams(teams) {
-  const extracted = {}
-  if (!teams || typeof teams !== 'object') return { strippedTeams: teams, extracted }
-  let stripped = teams
-  let teamsTouched = false
-  for (const [tidKey, team] of Object.entries(teams)) {
-    const byYear = team?.byYear
-    if (!byYear || typeof byYear !== 'object') continue
-    let byYearTouched = false
-    let nextByYear = byYear
-    for (const [yearKey, yearData] of Object.entries(byYear)) {
-      if (!yearData || typeof yearData !== 'object' || !('recruitingClassRoster' in yearData)) continue
-      if (!extracted[tidKey]) extracted[tidKey] = {}
-      extracted[tidKey][yearKey] = yearData.recruitingClassRoster
-      if (!byYearTouched) { nextByYear = { ...byYear }; byYearTouched = true }
-      const { recruitingClassRoster, ...restYearData } = nextByYear[yearKey]
-      nextByYear[yearKey] = restYearData
-    }
-    if (byYearTouched) {
-      if (!teamsTouched) { stripped = { ...teams }; teamsTouched = true }
-      stripped[tidKey] = { ...team, byYear: nextByYear }
-    }
-  }
-  return { strippedTeams: stripped, extracted }
-}
-
-/**
- * Inverse of stripRecruitingClassRosterFromTeams: fold the recruitingClasses
- * subcollection's `{ [tidKey]: { [yearKey]: roster } }` shape (see
- * getRecruitingClassesSubcollection) back onto teams[tid].byYear[year].
- * recruitingClassRoster, so every existing reader (Recruiting.jsx,
- * TeamYear.jsx) keeps working unchanged — they only ever read that inline
- * path, never call this subcollection directly.
- */
-function foldRecruitingClassesIntoTeams(teams, recruitingClasses) {
-  if (!teams || typeof teams !== 'object' || !recruitingClasses) return teams
-  let next = teams
-  let touched = false
-  for (const [tidKey, byYearMap] of Object.entries(recruitingClasses)) {
-    if (!byYearMap || typeof byYearMap !== 'object' || !next[tidKey]) continue
-    for (const [yearKey, roster] of Object.entries(byYearMap)) {
-      if (!touched) { next = { ...teams }; touched = true }
-      const team = next[tidKey]
-      const byYear = team.byYear || {}
-      const yearData = byYear[yearKey] || {}
-      next[tidKey] = { ...team, byYear: { ...byYear, [yearKey]: { ...yearData, recruitingClassRoster: roster } } }
-    }
-  }
-  return next
-}
 
 // ============================================================================
 // GAME TYPE CONSTANTS - Unified game classification system
@@ -20836,7 +20775,7 @@ export function DynastyProvider({ children }) {
         // showed a clean, single copy, precisely because the export
         // described one device's cache and not the server. A backup, of
         // all things, must describe the server.
-        const [players, games, weekRecaps, seasonalRehydrated, socialFeed, socialChars, recruitingDb, freshMainDoc] = await Promise.all([
+        const [players, games, weekRecaps, seasonalRehydrated, socialFeed, socialChars, recruitingDb, teamFuture, recruitingClasses, freshMainDoc] = await Promise.all([
           getPlayersSubcollection(dynasty.id, { serverFirst: true }),
           getGamesSubcollection(dynasty.id, { serverFirst: true }),
           getWeekRecapsSubcollection(dynasty.id, { serverFirst: true }),
@@ -20844,6 +20783,8 @@ export function DynastyProvider({ children }) {
           getSocialFeedSubcollection(dynasty.id, { serverFirst: true }),
           getSocialCharactersSubcollection(dynasty.id, { serverFirst: true }),
           getRecruitingDatabaseSubcollection(dynasty.id, { serverFirst: true }),
+          getTeamFutureSubcollection(dynasty.id, { serverFirst: true }),
+          getRecruitingClassesSubcollection(dynasty.id, { serverFirst: true }),
           getDynastyFromServer(dynasty.id).catch((err) => {
             console.error('Failed to fetch fresh main doc for export:', err)
             return null
@@ -20867,11 +20808,18 @@ export function DynastyProvider({ children }) {
           socialFeedByYear: socialFeed || {},
           socialCharacters: socialChars || {},
           ...((recruitingDb && recruitingDb.length > 0) ? { recruitingDatabasePlayers: recruitingDb } : {}),
+          ...(Object.keys(teamFuture).length > 0 ? { teamFuture } : {}),
+          teams: foldRecruitingClassesIntoTeams((freshMainDoc || dynasty).teams, recruitingClasses),
           ...seasonalRehydrated,
         }
       } catch (err) {
         console.error('Failed to fetch subcollection data for export:', err)
-        // Continue with whatever data we have in state
+        // Continue with the data on screen. A dynasty that was never opened has
+        // no players or games there, which would make an empty backup.
+        if (!loadedDynastyIdsRef.current.has(dynasty.id)) {
+          toast.error('This dynasty could not be loaded from the cloud, so nothing was exported. Please try again.')
+          return
+        }
       }
     }
 
@@ -21074,7 +21022,9 @@ export function DynastyProvider({ children }) {
       // bytes" failure a social-heavy dynasty hit on import. The migrate
       // (Move to Cloud) path already fans these out; import must match it
       // or a user who exports/re-imports instead of migrating still fails.
-      const { players, games, weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers, ...rest } = cleanDynastyData
+      const { players, games, weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers, teamFuture, ...rest } = cleanDynastyData
+      const { strippedTeams, extracted: recruitingClasses } = stripRecruitingClassRosterFromTeams(rest.teams)
+      if (strippedTeams) rest.teams = strippedTeams
       const playerCount = players?.length || 0
       const gameCount = games?.length || 0
 
@@ -21212,6 +21162,20 @@ export function DynastyProvider({ children }) {
           console.warn('[import] recruiting database save failed:', err?.message)
           importFailedParts.push('recruiting database')
         }
+      }
+
+      // Stage 2g: Depth charts and signing classes have their own collections too.
+      try {
+        await saveTeamFutureSubcollection(result.id, teamFuture)
+      } catch (err) {
+        console.warn('[import] depth chart save failed:', err?.message)
+        importFailedParts.push('depth charts')
+      }
+      try {
+        await saveRecruitingClassesSubcollection(result.id, recruitingClasses)
+      } catch (err) {
+        console.warn('[import] signing class save failed:', err?.message)
+        importFailedParts.push('signing classes')
       }
 
       // Stage 3: Save players to subcollection if there are any

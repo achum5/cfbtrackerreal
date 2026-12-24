@@ -102,7 +102,7 @@ export default async function handler(req, res) {
     const dynastyId = mainSnap.id;
     const ref = db.collection('dynasties').doc(dynastyId);
 
-    const [players, games, weekRecaps, seasonRows, socialFeed, socialCharacters, recruitingDatabase] = await Promise.all([
+    const [players, games, weekRecaps, seasonRows, socialFeed, socialCharacters, recruitingDatabase, teamFuture, recruitingClasses] = await Promise.all([
       ref.collection('players').get(),
       ref.collection('games').get(),
       ref.collection('weekRecaps').get(),
@@ -110,6 +110,8 @@ export default async function handler(req, res) {
       ref.collection('socialFeed').get(),
       ref.collection('socialCharacters').get(),
       ref.collection('recruitingDatabase').get(),
+      ref.collection('teamFuture').get(),
+      ref.collection('recruitingClasses').get(),
     ]);
 
     // Public projection: strip internal identifiers before serving to
@@ -146,6 +148,8 @@ export default async function handler(req, res) {
       socialFeed: rowsOf(socialFeed),
       socialCharacters: rowsOf(socialCharacters),
       recruitingDatabase: rowsOf(recruitingDatabase),
+      teamFuture: rowsOf(teamFuture),
+      recruitingClasses: rowsOf(recruitingClasses),
     });
   } catch (error) {
     console.error('[view-dynasty] failed:', error);

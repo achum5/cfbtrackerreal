@@ -37,6 +37,7 @@ import {
   PER_TEAM_YEAR_FIELDS,
   foldTeamsByYearFieldsFromFlat,
 } from './seasonSubcollection'
+import { foldRecruitingClassesIntoTeams } from '../utils/recruitingClassRosters'
 
 const DYNASTIES_COLLECTION = 'dynasties'
 const PLAYERS_SUBCOLLECTION = 'players'
@@ -1879,37 +1880,35 @@ export async function deleteGameFromSubcollection(dynastyId, gameId) {
  * only the load path that hydrates `dynasty.teamFuture` needs to call this.
  */
 export async function getTeamFutureSubcollection(dynastyId, options = {}) {
-  const { onFresh = null } = options
+  const { onFresh = null, serverFirst = false } = options
   const ref = collection(db, DYNASTIES_COLLECTION, dynastyId, TEAM_FUTURE_SUBCOLLECTION)
+  // serverFirst — see comment in getPlayersSubcollection.
+  if (serverFirst) return buildTeamFutureMap((await getDocsFromServer(ref)).docs)
   try {
     const cached = await getDocsFromCache(ref)
     if (!cached.empty) {
-      const out = {}
-      for (const d of cached.docs) out[d.id] = d.data()
       // Background refresh so a plan edited on another device shows up
       // without waiting for this cache entry to get evicted.
       if (onFresh) {
         getDocsFromServer(ref).then(snap => {
-          const fresh = {}
-          for (const d of snap.docs) fresh[d.id] = d.data()
-          try { onFresh(fresh) } catch (e) { console.error('onFresh callback threw:', e) }
+          try { onFresh(buildTeamFutureMap(snap.docs)) } catch (e) { console.error('onFresh callback threw:', e) }
         }).catch(() => {})
       }
-      return out
+      return buildTeamFutureMap(cached.docs)
     }
   } catch (_) {
     // Cache unavailable — fall through to the network.
   }
   try {
     const snap = await getDocs(ref)
-    const out = {}
-    for (const d of snap.docs) out[d.id] = d.data()
-    return out
+    return buildTeamFutureMap(snap.docs)
   } catch (error) {
     console.error('Error fetching teamFuture subcollection:', error)
     return {}
   }
 }
+
+const buildTeamFutureMap = (docs) => Object.fromEntries(docs.map(d => [d.id, d.data()]))
 
 /**
  * Save the whole teamFuture object to its subcollection — one doc per tid,
@@ -1985,40 +1984,43 @@ const recruitingClassDocId = (tid, year) => `${tid}_${year}`
  * the load path that hydrates it needs to call this.
  */
 export async function getRecruitingClassesSubcollection(dynastyId, options = {}) {
-  const { onFresh = null } = options
+  const { onFresh = null, serverFirst = false } = options
   const ref = collection(db, DYNASTIES_COLLECTION, dynastyId, RECRUITING_CLASSES_SUBCOLLECTION)
-  const shapeDocs = (docs) => {
-    const out = {}
-    for (const d of docs) {
-      const sep = d.id.lastIndexOf('_')
-      if (sep === -1) continue
-      const tidKey = d.id.slice(0, sep)
-      const yearKey = d.id.slice(sep + 1)
-      if (!out[tidKey]) out[tidKey] = {}
-      out[tidKey][yearKey] = d.data()?.roster || []
-    }
-    return out
-  }
+  // serverFirst — see comment in getPlayersSubcollection.
+  if (serverFirst) return buildRecruitingClassesMap((await getDocsFromServer(ref)).docs)
   try {
     const cached = await getDocsFromCache(ref)
     if (!cached.empty) {
       if (onFresh) {
         getDocsFromServer(ref).then(snap => {
-          try { onFresh(shapeDocs(snap.docs)) } catch (e) { console.error('onFresh callback threw:', e) }
+          try { onFresh(buildRecruitingClassesMap(snap.docs)) } catch (e) { console.error('onFresh callback threw:', e) }
         }).catch(() => {})
       }
-      return shapeDocs(cached.docs)
+      return buildRecruitingClassesMap(cached.docs)
     }
   } catch (_) {
     // Cache unavailable — fall through to the network.
   }
   try {
     const snap = await getDocs(ref)
-    return shapeDocs(snap.docs)
+    return buildRecruitingClassesMap(snap.docs)
   } catch (error) {
     console.error('Error fetching recruitingClasses subcollection:', error)
     return {}
   }
+}
+
+function buildRecruitingClassesMap(docs) {
+  const out = {}
+  for (const d of docs) {
+    const sep = d.id.lastIndexOf('_')
+    if (sep === -1) continue
+    const tidKey = d.id.slice(0, sep)
+    const yearKey = d.id.slice(sep + 1)
+    if (!out[tidKey]) out[tidKey] = {}
+    out[tidKey][yearKey] = d.data()?.roster || []
+  }
+  return out
 }
 
 /**
@@ -2598,7 +2600,7 @@ export async function getPublicDynastyWithSubcollections(shareCode) {
     // recap subcollections to dodge Firestore's 1 MB cap). Public
     // share viewers were stuck on the pre-migration shape and
     // silently lost everything that had been migrated.
-    const [players, games, weekRecaps, seasonalRehydrated, socialFeedData, socialCharData, recruitingDatabase] = await Promise.all([
+    const [players, games, weekRecaps, seasonalRehydrated, socialFeedData, socialCharData, recruitingDatabase, teamFuture, recruitingClasses] = await Promise.all([
       getPlayersSubcollection(mainDoc.id),
       getGamesSubcollection(mainDoc.id),
       getWeekRecapsSubcollection(mainDoc.id),
@@ -2606,9 +2608,11 @@ export async function getPublicDynastyWithSubcollections(shareCode) {
       getSocialFeedSubcollection(mainDoc.id),
       getSocialCharactersSubcollection(mainDoc.id),
       getRecruitingDatabaseSubcollection(mainDoc.id),
+      getTeamFutureSubcollection(mainDoc.id),
+      getRecruitingClassesSubcollection(mainDoc.id),
     ])
 
-    return assemblePublicDynasty(mainDoc, { players, games, weekRecaps, seasonalRehydrated, socialFeedData, socialCharData, recruitingDatabase })
+    return assemblePublicDynasty(mainDoc, { players, games, weekRecaps, seasonalRehydrated, socialFeedData, socialCharData, recruitingDatabase, teamFuture, recruitingClasses })
   } catch (error) {
     console.error('Error fetching public dynasty with subcollections:', error)
     throw error
@@ -2621,7 +2625,7 @@ export async function getPublicDynastyWithSubcollections(shareCode) {
  * path above and the edge-cached /api/view-dynasty path below — one merge
  * implementation, two transports.
  */
-function assemblePublicDynasty(mainDoc, { players, games, weekRecaps, seasonalRehydrated, socialFeedData, socialCharData, recruitingDatabase }) {
+function assemblePublicDynasty(mainDoc, { players, games, weekRecaps, seasonalRehydrated, socialFeedData, socialCharData, recruitingDatabase, teamFuture, recruitingClasses }) {
   {
     // Merge weekRecaps: legacy main-doc `weekRecapsByYear` UNION
     // subcollection, with subcollection winning per-(year, week) on
@@ -2697,6 +2701,8 @@ function assemblePublicDynasty(mainDoc, { players, games, weekRecaps, seasonalRe
       socialFeedByYear: socialFeedData || {},
       socialCharacters: socialCharData || {},
       recruitingDatabasePlayers: recruitingDbOut,
+      teamFuture: Object.keys(teamFuture).length > 0 ? teamFuture : (mainDoc.teamFuture || {}),
+      teams: foldRecruitingClassesIntoTeams(mainDoc.teams, recruitingClasses),
     })
   }
 }
@@ -2743,6 +2749,8 @@ export async function getPublicDynastyCached(shareCode) {
       socialFeedData: buildSocialFeedMap(asDocs(raw.socialFeed)),
       socialCharData: mergeSocialCharacterDocs(asDocs(raw.socialCharacters)),
       recruitingDatabase: (raw.recruitingDatabase || []).map(r => ({ ...r.data, _firestoreId: r.id })),
+      teamFuture: buildTeamFutureMap(asDocs(raw.teamFuture)),
+      recruitingClasses: buildRecruitingClassesMap(asDocs(raw.recruitingClasses)),
     })
   } catch (error) {
     console.warn('[view] cached api path failed, falling back to direct Firestore reads:', error?.message || error)
