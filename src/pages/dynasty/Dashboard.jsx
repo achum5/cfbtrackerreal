@@ -98,6 +98,7 @@ import { buildTrainingResultsSave, buildTrainingResultsAttributesSave } from '..
 import { buildRecruitOverallsSave, buildRecruitOverallsAttributesSave } from '../../api/recruitOveralls'
 import { nextFreePid } from '../../api/pids'
 import { partitionRecruitingRows, reconcileRecruitingRows, isMyTarget } from '../../utils/recruitingTargets'
+import withDynasty from '../../components/withDynasty'
 
 // Helper function to normalize player names for consistent lookup
 const normalizePlayerName = (name) => {
@@ -206,7 +207,7 @@ function renderTodoList({ todos, isViewOnly }) {
   )
 }
 
-export default function Dashboard() {
+function Dashboard() {
   const { currentDynasty, dynasties, getDynastyPlayers, loadingDynastyId, saveSchedule, saveRoster, saveTeamRatings, saveCoachingStaff, saveConferences, saveConferenceAlignment, addGame, saveGameSetChanges, saveCPUBowlGames, saveCFPGames, saveCPUConferenceChampionships, updateDynasty, updatePlayer, processHonorPlayers, isViewOnly, exportDynasty, phaseOverride } = useDynasty()
 
   // CFB27 (PC) dynasties get everything below auto-synced from the save
@@ -1179,7 +1180,6 @@ export default function Dashboard() {
     updateDynasty(currentDynasty.id, { games: updatedGames })
   }, [currentDynasty?.id, currentDynasty?.currentYear, currentDynasty?.currentPhase, currentDynasty?.cfpSeedsByYear, currentDynasty?.games?.length, isViewOnly, isLoadingDynastyData])
 
-  if (!currentDynasty) return null
 
   // Last-week recap detector — the recap of the week that JUST completed
   // (lastCompletedWeekSlot: regular week N → N-1 incl. Week 1 → Week 0,
@@ -9870,3 +9870,5 @@ export default function Dashboard() {
     </div>
   )
 }
+
+export default withDynasty(Dashboard)

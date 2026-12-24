@@ -27,6 +27,7 @@ import { getRivalryTrophyForTeams } from '../../utils/trophyEngine'
 import { regularSeasonWeekOptions, weeksInUse } from '../../utils/seasonCalendar'
 import { useTeamColors } from '../../hooks/useTeamColors'
 import SportsbookPanel, { SPORTSBOOK_TABS, isChampConference } from '../../components/SportsbookPanel'
+import withDynasty from '../../components/withDynasty'
 
 // -1 = preseason preview (before week 0 games). Regular season is Week 0-14
 // (Week 15 appears only when this year's data still uses it — see
@@ -408,7 +409,7 @@ function GameCard({ game, teams, pathPrefix, recordsByTid, domId, compact = fals
   )
 }
 
-export default function WeeklyScores() {
+function WeeklyScores() {
   const { year: urlYear, week: urlWeek } = useParams()
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -472,7 +473,7 @@ export default function WeeklyScores() {
   // user's choice survives navigating into a game and back.
   const rawTab = searchParams.get('tab')
   const tabParam = displayWeek === -1 ? 'recap'
-    : (rawTab === 'recap' || rawTab === 'preview' || rawTab === 'social' || rawTab === 'sportsbook') ? rawTab
+    : (rawTab === 'recap' || rawTab === 'preview' || rawTab === 'social' || rawTab === 'sportsbook' || rawTab === 'week1preview') ? rawTab
     : (rawTab === 'coachCarousel' && showCoachCarousel) ? 'coachCarousel'
     : 'scores'
   const setTab = (next) => {
@@ -548,7 +549,6 @@ export default function WeeklyScores() {
     : null
   const teamColors = useTeamColors(userTeamName, currentDynasty?.teams)
 
-  if (!currentDynasty) return null
 
   const teams = currentDynasty.teams || TEAMS
   const allGames = currentDynasty.games || []
@@ -1393,3 +1393,5 @@ export default function WeeklyScores() {
     </div>
   )
 }
+
+export default withDynasty(WeeklyScores)

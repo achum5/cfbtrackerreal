@@ -11,6 +11,7 @@ import { getTeamConference, canonicalizeConferenceName } from '../../data/confer
 import { isPcAutoDynasty } from '../../editions'
 import { PageHero, Card, EmptyState, Input } from '../../components/ui'
 import ConferenceChampionshipsHistorySheetModal from '../../components/ConferenceChampionshipsHistorySheetModal'
+import withDynasty from '../../components/withDynasty'
 
 const getMascotName = (abbr, teamsData = null) => {
   if (teamsData) {
@@ -108,7 +109,7 @@ const CONFERENCES = [
   'Sun Belt'
 ]
 
-export default function ConferenceChampionshipHistory() {
+function ConferenceChampionshipHistory() {
   const { id } = useParams()
   const [searchParams] = useSearchParams()
   const { currentDynasty, isViewOnly } = useDynasty()
@@ -132,7 +133,6 @@ export default function ConferenceChampionshipHistory() {
     }
   }, [searchParams])
 
-  if (!currentDynasty) return null
 
   const filteredConferences = CONFERENCES.filter(conf => {
     if (searchQuery === '') return true
@@ -754,3 +754,5 @@ export default function ConferenceChampionshipHistory() {
     </div>
   )
 }
+
+export default withDynasty(ConferenceChampionshipHistory)

@@ -11,6 +11,7 @@ import { PageHero, Card, EmptyState, Input, Select, Badge, Button } from '../../
 import { isOpenTarget } from '../../utils/recruitingTargets'
 import { getTeamLogoByTid } from '../../data/teams'
 import { getTidFromAbbr } from '../../data/teamRegistry'
+import withDynasty from '../../components/withDynasty'
 
 const POSITION_GROUPS = {
   'All': [],
@@ -35,7 +36,7 @@ const DEV_TRAIT_VARIANT = {
   'Normal': 'outline'
 }
 
-export default function Players() {
+function Players() {
   const { id } = useParams()
   const { currentDynasty, isViewOnly } = useDynasty()
   const pathPrefix = usePathPrefix()
@@ -56,7 +57,6 @@ export default function Players() {
     window.scrollTo(0, 0)
   }, [])
 
-  if (!currentDynasty) return null
 
   // Exclude uncommitted recruiting targets — they're tracked board records with
   // no team/stats and shouldn't appear in the all-players directory. Committed
@@ -409,3 +409,5 @@ export default function Players() {
     </div>
   )
 }
+
+export default withDynasty(Players)

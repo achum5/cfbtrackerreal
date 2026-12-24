@@ -13,6 +13,7 @@ import { InlineYearSelect } from '../../components/ui'
 import GameEntryModal from '../../components/GameEntryModal'
 import { isPcAutoDynasty } from '../../editions'
 import { readableTextOn } from '../../utils/colorUtils'
+import withDynasty from '../../components/withDynasty'
 
 // Broadcast gold used for round labels, eyebrow, and trophy accents.
 const CFP_GOLD = '#e4b04a'
@@ -203,7 +204,7 @@ function EditMatchup({ slotId, style, resolved, teamVisual, teamOptions, onChang
   )
 }
 
-export default function CFPBracket() {
+function CFPBracket() {
   const { id, year: urlYear } = useParams()
   const navigate = useNavigate()
   const { currentDynasty, updateDynasty, updateGame, addGame, isViewOnly } = useDynasty()
@@ -260,9 +261,6 @@ export default function CFPBracket() {
     setBracketScale(Math.max(floor, Math.min(0.8, fit)))
   }, [bracketBoxWidth])
 
-  if (!currentDynasty) {
-    return <div className="p-6">Loading…</div>
-  }
 
   // Get available years that have CFP seeds data (most recent first)
   // Always include current year so user can view/enter current season's bracket
@@ -1899,3 +1897,4 @@ export default function CFPBracket() {
   )
 }
 
+export default withDynasty(CFPBracket, <div className="p-6">Loading…</div>)

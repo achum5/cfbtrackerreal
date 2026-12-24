@@ -15,6 +15,7 @@ import { PageHero, Card, EmptyState, TeamLogo, Badge } from '../../components/ui
 import { getRole, ROLE_COMMISH, ROLE_COCOMMISH } from '../../data/leagueModel'
 import { getAllCoachSummaries, getCoachStintsForCoach } from '../../data/coachStats'
 import { getCoach } from '../../data/coachModel'
+import withDynasty from '../../components/withDynasty'
 
 const SORT_OPTIONS = [
   { key: 'wins',     label: 'Wins' },
@@ -35,14 +36,13 @@ const ROLE_LABEL = {
   [ROLE_COCOMMISH]: 'Co-Commish',
 }
 
-export default function Coaches() {
+function Coaches() {
   const { currentDynasty } = useDynasty()
   const { user } = useAuth()
   const pathPrefix = usePathPrefix()
   const navigate = useNavigate()
   const [sortBy, setSortBy] = useState('wins')
 
-  if (!currentDynasty) return null
 
   const teamsSource = currentDynasty.teams || {}
   const summaries = useMemo(
@@ -246,3 +246,5 @@ export default function Coaches() {
     </div>
   )
 }
+
+export default withDynasty(Coaches)

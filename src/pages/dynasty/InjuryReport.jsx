@@ -7,6 +7,7 @@ import { getTeamColors } from '../../data/teamColors'
 import { getContrastTextColor } from '../../utils/colorUtils'
 import { proxyImageUrl } from '../../utils/imageProxy'
 import { PageHero, Card, EmptyState, Select, TeamLogo } from '../../components/ui'
+import withDynasty from '../../components/withDynasty'
 
 // Shared CFB-aesthetic gradient overlay for team-colored panels — same
 // constant CoachCareer.jsx uses for its stint header band, reused here so
@@ -21,14 +22,13 @@ const CFB_GRADIENT =
 // cfb27SaveImport.js's mapInjuryType. Team-scoped like the in-game screen
 // (a team selector, defaulting to the user's own team), not a flat
 // whole-league list.
-export default function InjuryReport() {
+function InjuryReport() {
   const { tid: urlTid } = useParams()
   const navigate = useNavigate()
   const { currentDynasty } = useDynasty()
   const pathPrefix = usePathPrefix()
   const [positionFilter, setPositionFilter] = useState('ALL')
 
-  if (!currentDynasty) return null
 
   const teamsSource = currentDynasty.teams || {}
   const currentYear = Number(currentDynasty.currentYear)
@@ -172,3 +172,5 @@ export default function InjuryReport() {
     </div>
   )
 }
+
+export default withDynasty(InjuryReport)

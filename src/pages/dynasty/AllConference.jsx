@@ -22,6 +22,7 @@ import {
   Tabs,
   InlineYearSelect,
 } from '../../components/ui'
+import withDynasty from '../../components/withDynasty'
 
 // Map abbreviation to mascot name for logo lookup
 const getMascotName = (abbr, teamsData = null) => {
@@ -100,7 +101,7 @@ const DESIGNATION_LABEL = {
   freshman: 'Freshman',
 }
 
-export default function AllConference() {
+function AllConference() {
   const { year: urlYear, conference: urlConference } = useParams()
   const navigate = useNavigate()
   const { currentDynasty, updateDynasty, isViewOnly, processHonorPlayers } = useDynasty()
@@ -118,7 +119,6 @@ export default function AllConference() {
   useEffect(() => { setExplicitView(null) }, [urlYear])
   const teamColors = useTeamColors(currentDynasty?.teamName, currentDynasty?.teams || currentDynasty?.customTeams)
 
-  if (!currentDynasty) return null
 
   const allAmericansByYear = currentDynasty.allAmericansByYear || {}
   const startYear = currentDynasty.startYear || currentDynasty.currentYear
@@ -708,3 +708,5 @@ export default function AllConference() {
     </div>
   )
 }
+
+export default withDynasty(AllConference)

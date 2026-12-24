@@ -241,6 +241,8 @@ export default function DangerZone() {
   const [commitCheckStatus, setCommitCheckStatus] = useState(null)
   const [commitCheckDetail, setCommitCheckDetail] = useState(null)
   const [commitDrifted, setCommitDrifted] = useState(null) // array of {tid, year, abbr} pending re-sync
+  const [rankByWeekStatus, setRankByWeekStatus] = useState(null)
+  const [syncGamesStatus, setSyncGamesStatus] = useState(null)
 
   if (!currentDynasty) {
     return <LoadingState message="Loading..." />
@@ -2340,7 +2342,6 @@ export default function DangerZone() {
     }
   }
 
-  const [rankByWeekStatus, setRankByWeekStatus] = useState(null)
   const handleRankByWeekMigration = async () => {
     setRankByWeekStatus('running')
     try {
@@ -2364,7 +2365,6 @@ export default function DangerZone() {
     }
   }
 
-  const [syncGamesStatus, setSyncGamesStatus] = useState(null)
   const handleSyncGamesFromRankByWeek = async () => {
     setSyncGamesStatus('running')
     try {

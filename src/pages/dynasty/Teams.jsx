@@ -10,8 +10,9 @@ import { getContrastTextColor } from '../../utils/colorUtils'
 import { PageHero, Card, EmptyState, Input } from '../../components/ui'
 import TeambuilderEditModal from '../../components/TeambuilderEditModal'
 import { useToast } from '../../components/ui/Toast'
+import withDynasty from '../../components/withDynasty'
 
-export default function Teams() {
+function Teams() {
   const { currentDynasty, updateTeambuilderTeam, addCustomTeam, isViewOnly } = useDynasty()
   const pathPrefix = usePathPrefix()
   const { toast } = useToast()
@@ -19,7 +20,6 @@ export default function Teams() {
   const [editingTid, setEditingTid] = useState(null)
   const [adding, setAdding] = useState(false)
 
-  if (!currentDynasty) return null
 
   const teamsSource = currentDynasty.teams || TEAMS
 
@@ -231,3 +231,5 @@ export default function Teams() {
     </div>
   )
 }
+
+export default withDynasty(Teams)

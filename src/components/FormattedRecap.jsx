@@ -251,8 +251,6 @@ function renderInline(text, keyPrefix, playerRegex, lookup) {
 }
 
 function FormattedRecapImpl({ text, className = '', playerLinks = null, caseInsensitive = false }) {
-  if (!text) return null
-
   // `playerLinks` was the original prop name (back when it only auto-linked
   // player names). It now accepts any mix of literal-string patterns AND raw
   // regex source — the compiled value carries both the combined regex and
@@ -261,6 +259,7 @@ function FormattedRecapImpl({ text, className = '', playerLinks = null, caseInse
   // combined regex on every render of the parent (Dashboard / WeeklyScores
   // / Game) and showed up as a perceptible lag during tab switches.
   const playerRegex = useMemo(() => compilePlayerRegex(playerLinks, caseInsensitive), [playerLinks, caseInsensitive])
+  if (!text) return null
   const lookup = null // legacy arg slot — no longer used by linkifyText
 
   // Strip any outer ```markdown ... ``` wrapper added by the AI per our

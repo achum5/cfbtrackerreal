@@ -11,6 +11,7 @@ import Top25SheetModal from '../../components/Top25SheetModal'
 import Top25MovementChart from '../../components/Top25MovementChart'
 import { isPcAutoDynasty } from '../../editions'
 import { APP_PRESEASON_WEEK } from '../../data/cfb27SaveImport'
+import withDynasty from '../../components/withDynasty'
 
 const getSchoolName = stripMascotFromName
 
@@ -77,7 +78,7 @@ const getMascotName = (abbr, teamsData = null) => {
   return mascotMap[abbr] || null
 }
 
-export default function Rankings() {
+function Rankings() {
   const { year: urlYear } = useParams()
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -85,7 +86,6 @@ export default function Rankings() {
   const pathPrefix = usePathPrefix()
   const [showEditSheet, setShowEditSheet] = useState(false)
 
-  if (!currentDynasty) return null
 
   // Year selector: include any year with a saved final poll, any year with
   // games entered, plus the current dynasty year so an empty current
@@ -632,3 +632,5 @@ function InlineWeekSelect({ value, label, options, onChange }) {
     </span>
   )
 }
+
+export default withDynasty(Rankings)

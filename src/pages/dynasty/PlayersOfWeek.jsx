@@ -7,6 +7,7 @@ import { getTeamColors } from '../../data/teamColors'
 import { HonorPlayerTile } from '../../components/HonorsUI'
 import { currentPollRank } from '../../utils/teamRanking'
 import { PageHero, Card, EmptyState, TitleWithYear, Select } from '../../components/ui'
+import withDynasty from '../../components/withDynasty'
 
 // Real (auto-synced) CFP games never carry a numeric `week` — buildPostseasonGames
 // (cfb27SaveSync.js) stamps them 'Bowl'/'Bowl N' — only these 4 gameType values,
@@ -135,7 +136,7 @@ function findBoxScoreGameSummary(dynasty, honoree, week, year, allWeeksForYear) 
   return { noGame: false, oppName, won, teamScore, oppScore, statLine: parts.length ? parts.join(', ') : null }
 }
 
-export default function PlayersOfWeek() {
+function PlayersOfWeek() {
   const { year: urlYear } = useParams()
   const navigate = useNavigate()
   const { currentDynasty } = useDynasty()
@@ -143,7 +144,6 @@ export default function PlayersOfWeek() {
   const [scope, setScope] = useState('national')
   const [conference, setConference] = useState(null)
 
-  if (!currentDynasty) return null
 
   const startYear = currentDynasty.startYear || currentDynasty.currentYear
   const availableYears = []
@@ -266,3 +266,5 @@ export default function PlayersOfWeek() {
     </div>
   )
 }
+
+export default withDynasty(PlayersOfWeek)

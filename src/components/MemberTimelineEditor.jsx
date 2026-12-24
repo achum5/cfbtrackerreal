@@ -33,13 +33,28 @@ export default function MemberTimelineEditor({ isOpen, onClose, cid }) {
   const [busyYear, setBusyYear] = useState(null)
   const [pendingPick, setPendingPick] = useState({}) // { [year]: tidString }
 
+  const startYear = Number(currentDynasty?.startYear) || Number(currentDynasty?.currentYear)
+  const currentYear = Number(currentDynasty?.currentYear)
+  const teamsSource = currentDynasty?.teams
+
+  const years = useMemo(() => {
+    if (!Number.isFinite(startYear) || !Number.isFinite(currentYear)) return []
+    const out = []
+    for (let y = currentYear; y >= startYear; y--) out.push(y)
+    return out
+  }, [startYear, currentYear])
+
+  const teamOptions = useMemo(() => (
+    Object.entries(teamsSource || {})
+      .filter(([, t]) => t && t.name)
+      .map(([tid, t]) => ({ tid: Number(tid), name: t.name, abbr: t.abbr || '' }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+  ), [teamsSource])
+
   if (!currentDynasty || !cid) return null
   const coach = getCoach(currentDynasty, cid)
   if (!coach) return null
 
-  const startYear = Number(currentDynasty.startYear) || Number(currentDynasty.currentYear)
-  const currentYear = Number(currentDynasty.currentYear)
-  const teamsSource = currentDynasty.teams || {}
   const memberName = coach.name || getCoachNameForUid(currentDynasty, coach.controlledBy, 'Coach')
 
   // The team this coach ran in a given year (0 or 1), as an array so the
@@ -69,20 +84,6 @@ export default function MemberTimelineEditor({ isOpen, onClose, cid }) {
       _coachesControlMigrated: true,
     })
   }
-
-  const years = useMemo(() => {
-    if (!Number.isFinite(startYear) || !Number.isFinite(currentYear)) return []
-    const out = []
-    for (let y = currentYear; y >= startYear; y--) out.push(y)
-    return out
-  }, [startYear, currentYear])
-
-  const teamOptions = useMemo(() => (
-    Object.entries(teamsSource)
-      .filter(([, t]) => t && t.name)
-      .map(([tid, t]) => ({ tid: Number(tid), name: t.name, abbr: t.abbr || '' }))
-      .sort((a, b) => a.name.localeCompare(b.name))
-  ), [teamsSource])
 
   // A coach runs at most one team per season.
   const cap = 1

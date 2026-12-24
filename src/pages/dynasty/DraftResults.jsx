@@ -6,6 +6,7 @@ import { getUserTeamTid, getAbbrFromTid } from '../../data/teamRegistry'
 import { getTeamLogoByTid, getMascotName } from '../../data/teams'
 import { getNflTeamName, getNflTeamLogo, NFL_TEAM_NAMES } from '../../data/nflTeams'
 import { PageHero, Card, EmptyState, TitleWithYear, Badge, Select, Button, Input } from '../../components/ui'
+import withDynasty from '../../components/withDynasty'
 
 const ROUNDS = [1, 2, 3, 4, 5, 6, 7]
 
@@ -66,7 +67,7 @@ function DraftRow({ r, teams, showRoundBadge = true }) {
 // cfb27SaveSync.js's leagueDraftResultsUpdate) from the save's own
 // LeavingPlayer projections — verified against a real save's Draft Results
 // screen (exact round-for-round match for a real 9-player draft class).
-export default function DraftResults() {
+function DraftResults() {
   const { year: urlYear } = useParams()
   const navigate = useNavigate()
   const { currentDynasty } = useDynasty()
@@ -79,7 +80,6 @@ export default function DraftResults() {
   const [selectedNflTeam, setSelectedNflTeam] = useState('')
   const [selectedRound, setSelectedRound] = useState(1)
 
-  if (!currentDynasty) return null
 
   const startYear = currentDynasty.startYear || currentDynasty.currentYear
   const availableYears = []
@@ -322,3 +322,5 @@ export default function DraftResults() {
     </div>
   )
 }
+
+export default withDynasty(DraftResults)

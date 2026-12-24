@@ -19,6 +19,7 @@ import {
   Input,
   TitleWithYear,
 } from '../../components/ui'
+import withDynasty from '../../components/withDynasty'
 
 // Extract school name from full mascot name. Delegates to the shared
 // helper in src/data/teams.js so the known-mascot list lives in one
@@ -188,7 +189,7 @@ function FittedName({ full, abbr, className, style }) {
   )
 }
 
-export default function ConferenceStandings() {
+function ConferenceStandings() {
   const { year: urlYear } = useParams()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
@@ -227,7 +228,6 @@ export default function ConferenceStandings() {
     return () => cancelAnimationFrame(rafId)
   }, [focusConf])
 
-  if (!currentDynasty) return null
 
   // PC (CFB27 auto-sync) dynasties get standings entirely from the save —
   // conferenceStandingsByYear is a legacy manual-entry snapshot
@@ -942,3 +942,5 @@ export default function ConferenceStandings() {
     </div>
   )
 }
+
+export default withDynasty(ConferenceStandings)

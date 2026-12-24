@@ -13,6 +13,7 @@ import { PageHero, Card, EmptyState, TitleWithYear, Select } from '../../compone
 import { APP_PRESEASON_WEEK } from '../../data/cfb27SaveImport'
 import { getHeismanVideoUrl } from '../../utils/heismanVideo'
 import { HeismanPlayButton } from '../../components/HeismanVideo'
+import withDynasty from '../../components/withDynasty'
 
 // This candidate's most recent played game AT OR BEFORE the week being
 // viewed (not just "most recent in the whole season" — viewing an older
@@ -147,13 +148,12 @@ function RankChange({ rank, prevRank }) {
   )
 }
 
-export default function HeismanWatch() {
+function HeismanWatch() {
   const { year: urlYear } = useParams()
   const navigate = useNavigate()
   const { currentDynasty } = useDynasty()
   const pathPrefix = usePathPrefix()
 
-  if (!currentDynasty) return null
 
   const startYear = currentDynasty.startYear || currentDynasty.currentYear
   const availableYears = []
@@ -277,3 +277,5 @@ export default function HeismanWatch() {
     </div>
   )
 }
+
+export default withDynasty(HeismanWatch)

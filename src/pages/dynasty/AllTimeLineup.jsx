@@ -9,6 +9,7 @@ import { getColorsFromTid, getTidFromAbbr } from '../../data/teamRegistry'
 import { proxyImageUrl } from '../../utils/imageProxy'
 import { getContrastTextColor } from '../../utils/colorUtils'
 import { computeCareerAV } from '../../utils/approximateValue'
+import withDynasty from '../../components/withDynasty'
 
 // ─── Slot definitions ─────────────────────────────────────────────────────────
 
@@ -1024,7 +1025,7 @@ function SectionGrid({ rows, hideTitle, title, teamData, onSelect, eligibleBySlo
 
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
-export default function AllTimeLineup({ embedded = false }) {
+function AllTimeLineup({ embedded = false }) {
   const { currentDynasty, updateDynasty, isViewOnly } = useDynasty()
   const pathPrefix = usePathPrefix()
   const { user } = useAuth()
@@ -1048,7 +1049,6 @@ export default function AllTimeLineup({ embedded = false }) {
     setAllTimeTeam(currentDynasty?.allTimeTeam || {})
   }, [persistedAllTimeStr])
 
-  if (!currentDynasty) return null
 
   const uid = user?.uid || currentDynasty.userId || ''
   const players = currentDynasty.players || []
@@ -1352,3 +1352,5 @@ export default function AllTimeLineup({ embedded = false }) {
     </div>
   )
 }
+
+export default withDynasty(AllTimeLineup)

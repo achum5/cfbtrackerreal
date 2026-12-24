@@ -168,8 +168,6 @@ export default function TeambuilderEditModal({
     }
   }
 
-  if (!isOpen) return null
-
   const teamColors = {
     primary: formData.primaryColor || '#1f2937',
     secondary: formData.secondaryColor || '#ffffff'
@@ -179,7 +177,7 @@ export default function TeambuilderEditModal({
   const primaryTextColor = 'var(--surface-1)'
   const previewName = combineName(formData.teamName, formData.nickname)
 
-  if (typeof document === 'undefined') return null
+  if (!isOpen || typeof document === 'undefined') return null
 
   return createPortal(
     <div
