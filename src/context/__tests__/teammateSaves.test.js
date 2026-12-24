@@ -92,3 +92,15 @@ it("editing one recruit keeps a teammate's new recruit and their edit of another
   await settle(30)
   expect([100, 101, 102].map(pid => inCloud(`${CLOUD_ID}/recruitingDatabase/${pid}`)?.stars)).toEqual([5, 4, 3])
 })
+
+it('the dynasties still load when premium changes right after a save', async () => {
+  seed()
+  signIn({ premium: true })
+  const app = await openApp(CLOUD_ID)
+  await app.v.addGame(CLOUD_ID, game('g3', { week: 3 }))
+  signIn()
+  app.rerender()
+  await settle(3300)
+  expect(app.v.cloudSyncing).toBe(false)
+  expect(gameIds(app)).toEqual(['g1', 'g3'])
+}, 10000)

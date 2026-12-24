@@ -7784,18 +7784,20 @@ export function DynastyProvider({ children }) {
   // A snapshot skipped because this page was saving can carry somebody else's
   // save too, and Firestore doesn't send it again. Keep the latest one when it
   // does, and go through it once our own saves have reached the server.
-  const lastSaveSeenRef = useRef(new Map()) // `${listener}:${dynastyId}` -> lastModified
+  const savesSeenRef = useRef({}) // listener -> Map of dynasty id -> lastModified in its last snapshot
   const heldSnapshotsRef = useRef(new Map()) // listener -> goes through its latest skipped snapshot
   const heldTimerRef = useRef(null)
 
-  const hasSomeoneElsesSave = (listener, docs) => {
-    let found = false
-    for (const d of docs) {
-      const key = `${listener}:${d.id}`
-      if (lastSaveSeenRef.current.get(key) !== d.lastModified && !isOwnSave(d)) found = true
-      lastSaveSeenRef.current.set(key, d.lastModified)
-    }
-    return found
+  // The first snapshot of a subscription always counts: nothing is shown yet.
+  const hasNews = (listener, docs) => {
+    const seen = savesSeenRef.current[listener]
+    savesSeenRef.current[listener] = new Map(docs.map(d => [d.id, d.lastModified]))
+    return !seen || docs.some(d => seen.get(d.id) !== d.lastModified && !isOwnSave(d))
+  }
+
+  const stopListener = (listener) => {
+    delete savesSeenRef.current[listener]
+    heldSnapshotsRef.current.delete(listener)
   }
 
   const goThroughHeldSnapshots = () => {
@@ -9570,7 +9572,7 @@ export function DynastyProvider({ children }) {
         for (const d of firestoreDynasties) markPcDynastyPartConfirmed(d.id, 'dynastyDoc')
       }
 
-      const isNews = hasSomeoneElsesSave('own', firestoreDynasties)
+      const isNews = hasNews('own', firestoreDynasties)
       const hold = () => holdSnapshot('own', isNews, () => onDynasties(firestoreDynasties, meta, { held: true }))
 
       // Check if phase transition is in progress - ALWAYS skip during transitions
@@ -10189,7 +10191,7 @@ export function DynastyProvider({ children }) {
     }
     const unsubscribe = subscribeToDynasties(user.uid, onDynasties)
 
-    return () => { clearTimeout(bootWatchdog); unsubscribe(); heldSnapshotsRef.current.delete('own') }
+    return () => { clearTimeout(bootWatchdog); unsubscribe(); stopListener('own') }
     // Intentionally omitting currentDynasty?.id: the listener uses
     // currentDynastyIdRef internally, so navigating between dynasties
     // doesn't tear down and re-establish the Firestore subscription.
@@ -10873,7 +10875,7 @@ export function DynastyProvider({ children }) {
       await withTimeout(indexedDBStorage.createDynasty(newDynasty), 20000, 'Saving to local storage')
       await report('Finalizing…', 98)
 
-      setDynasties(prev => [...prev, newDynasty])
+      setDynasties(prev => [...prev.filter(d => d.id !== newDynasty.id), newDynasty])
       setCurrentDynasty(newDynasty)
       return newDynasty
     }
@@ -21034,7 +21036,7 @@ export function DynastyProvider({ children }) {
       const [importedDynasty] = applyMigrations([{ ...cleanDynastyData, id: newId, storageType: 'local' }])
 
       await withTimeout(indexedDBStorage.createDynasty(importedDynasty), 20000, 'Saving to local storage')
-      setDynasties(prev => [...prev, importedDynasty])
+      setDynasties(prev => [...prev.filter(d => d.id !== newId), importedDynasty])
 
       reportProgress('complete', 'Import complete!', 100)
     } else {
@@ -22387,7 +22389,7 @@ export function DynastyProvider({ children }) {
       return
     }
     const onShared = (leagues, { held = false } = {}) => {
-      const isNews = hasSomeoneElsesSave('shared', leagues)
+      const isNews = hasNews('shared', leagues)
       // Drain the write-echo skip counter here too. updateDynasty sets it to
       // 3 on EVERY cloud write, but only the OWNER listener decremented it —
       // a shared write never fires that listener for the writer, so a
@@ -22471,7 +22473,7 @@ export function DynastyProvider({ children }) {
       }
     }
     const unsub = subscribeToSharedDynasties(user.uid, onShared)
-    return () => { unsub(); heldSnapshotsRef.current.delete('shared') }
+    return () => { unsub(); stopListener('shared') }
   }, [user?.uid])
 
   // Merge owner dynasties + shared dynasties, dedup by id. Owner entries

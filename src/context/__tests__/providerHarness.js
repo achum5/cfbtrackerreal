@@ -14,7 +14,7 @@ vi.mock('../AuthContext', () => ({ useAuth: () => auth }))
 vi.mock('../../components/ui/Toast', () => ({ useToast: () => ({ toast: makeToast() }) }))
 
 const {
-  fsMock, lfMock, cloud, device, auth, toasts, makeToast, clone, settle, plain,
+  fsMock, lfMock, cloud, device, auth, toasts, makeToast, clone, settle,
 } = await vi.hoisted(async () => {
   const tick = (ms = 0) => new Promise(r => setTimeout(r, ms))
   const plain = (v) => v && typeof v === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(v))
@@ -234,7 +234,7 @@ const {
   globalThis.window = withEvents({ location: { pathname: '/' } })
   globalThis.document = withEvents({ hidden: false, querySelector: () => null })
 
-  return { fsMock, lfMock, cloud, device, auth, toasts, makeToast, clone, settle: tick, plain }
+  return { fsMock, lfMock, cloud, device, auth, toasts, makeToast, clone, settle: tick }
 })
 export { cloud, device, auth, toasts, clone, settle }
 

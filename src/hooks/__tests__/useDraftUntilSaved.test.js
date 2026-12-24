@@ -15,7 +15,7 @@ const page = () => {
     saving.catch(() => {})
     keepUntilSaved(next, { finally: (done) => saving.then(done, done) })
   }
-  return { app, add, picks: () => app.v[0] }
+  return { add, picks: () => app.v[0] }
 }
 
 it('picks made before the first save finishes build on each other', async () => {
