@@ -2301,6 +2301,7 @@ export default function TeamYear() {
     // (games where the opponent's team stats exist), points-allowed uses the
     // full played-games count (scores are always present for played games).
     let oppPassYards = 0, oppRushYards = 0, oppTotalYards = 0, oppFirstDowns = 0, defGames = 0
+    let offGames = 0 // games whose team stats were entered
 
     games.forEach(game => {
       if (Number(game.year) !== selectedYear) return
@@ -2477,6 +2478,7 @@ export default function TeamYear() {
       const ts = getTeamStatsForTid(game, tid, currentDynasty?.teams)
       if (ts) {
         // Offense
+        if (parseInt(ts.passYards || ts.passingYards) || parseInt(ts.rushYards) || parseInt(ts.totalOffense)) offGames++
         passYards += parseInt(ts.passYards || ts.passingYards) || 0
         rushYards += parseInt(ts.rushYards) || 0
         totalOffense += parseInt(ts.totalOffense) || 0
@@ -2547,7 +2549,7 @@ export default function TeamYear() {
       puntRetYards, kickRetYards, punts,
       penalties, penaltyYards,
       possMinutes, possSeconds,
-      gamesPlayed,
+      gamesPlayed, offGames,
       // Defense (yards/points allowed)
       oppPassYards, oppRushYards, oppTotalYards, oppFirstDowns, defGames,
       // Games arrays for modal
@@ -5206,7 +5208,7 @@ export default function TeamYear() {
                       <div className="divide-y" style={{ '--tw-divide-opacity': 1, borderColor: `${accentColor}15` }}>
                         {renderStatRow('Points/Game', teamStatsData.gamesPlayed > 0 ? (teamStatsData.pointsFor / teamStatsData.gamesPlayed).toFixed(1) : '-')}
                         {renderStatRow('Total Yards', teamStatsData.totalOffense.toLocaleString(), { combined: true, unit: 'YDS', total: teamStatsData.totalOffense, title: 'Total Offense' })}
-                        {renderStatRow('Yards/Game', (teamStatsData.totalOffense / teamStatsData.gamesPlayed).toFixed(1), { combined: true, unit: 'YDS', total: teamStatsData.totalOffense, title: 'Total Offense' })}
+                        {renderStatRow('Yards/Game', teamStatsData.offGames > 0 ? (teamStatsData.totalOffense / teamStatsData.offGames).toFixed(1) : '-', { combined: true, unit: 'YDS', total: teamStatsData.totalOffense, title: 'Total Offense' })}
                         {renderStatRow('Total Plays', teamStatsData.totalPlays || '-')}
                         {renderStatRow('First Downs', teamStatsData.firstDowns || '-')}
                       </div>
@@ -5219,7 +5221,7 @@ export default function TeamYear() {
                       </div>
                       <div className="divide-y" style={{ '--tw-divide-opacity': 1, borderColor: `${accentColor}15` }}>
                         {renderStatRow('Pass Yards', teamStatsData.passYards.toLocaleString(), { category: 'passing', field: 'yds', unit: 'YDS', total: teamStatsData.passYards, title: 'Passing Yards' })}
-                        {renderStatRow('Pass Yards/Game', teamStatsData.gamesPlayed > 0 ? (teamStatsData.passYards / teamStatsData.gamesPlayed).toFixed(1) : '-', { category: 'passing', field: 'yds', unit: 'YDS', total: teamStatsData.passYards, title: 'Passing Yards' })}
+                        {renderStatRow('Pass Yards/Game', teamStatsData.offGames > 0 ? (teamStatsData.passYards / teamStatsData.offGames).toFixed(1) : '-', { category: 'passing', field: 'yds', unit: 'YDS', total: teamStatsData.passYards, title: 'Passing Yards' })}
                         {renderStatRow('Completions', `${teamStatsData.completions || 0} / ${teamStatsData.passAttempts || 0}`, { category: 'passing', field: 'cmp', unit: 'CMP', total: teamStatsData.completions, title: 'Completions' })}
                         {renderStatRow('Comp %', teamStatsData.passAttempts > 0 ? `${((teamStatsData.completions / teamStatsData.passAttempts) * 100).toFixed(1)}%` : '-')}
                         {renderStatRow('Pass TDs', teamStatsData.passTds || 0, { category: 'passing', field: 'td', unit: 'TD', total: teamStatsData.passTds, title: 'Passing Touchdowns' })}
@@ -5233,7 +5235,7 @@ export default function TeamYear() {
                       </div>
                       <div className="divide-y" style={{ '--tw-divide-opacity': 1, borderColor: `${accentColor}15` }}>
                         {renderStatRow('Rush Yards', teamStatsData.rushYards.toLocaleString(), { category: 'rushing', field: 'yds', unit: 'YDS', total: teamStatsData.rushYards, title: 'Rushing Yards' })}
-                        {renderStatRow('Rush Yards/Game', teamStatsData.gamesPlayed > 0 ? (teamStatsData.rushYards / teamStatsData.gamesPlayed).toFixed(1) : '-', { category: 'rushing', field: 'yds', unit: 'YDS', total: teamStatsData.rushYards, title: 'Rushing Yards' })}
+                        {renderStatRow('Rush Yards/Game', teamStatsData.offGames > 0 ? (teamStatsData.rushYards / teamStatsData.offGames).toFixed(1) : '-', { category: 'rushing', field: 'yds', unit: 'YDS', total: teamStatsData.rushYards, title: 'Rushing Yards' })}
                         {renderStatRow('Attempts', teamStatsData.rushAttempts || 0, { category: 'rushing', field: 'car', unit: 'CAR', total: teamStatsData.rushAttempts, title: 'Rush Attempts' })}
                         {renderStatRow('Yards/Carry', teamStatsData.rushAttempts > 0 ? (teamStatsData.rushYards / teamStatsData.rushAttempts).toFixed(1) : '-')}
                         {renderStatRow('Rush TDs', teamStatsData.rushTds || 0, { category: 'rushing', field: 'td', unit: 'TD', total: teamStatsData.rushTds, title: 'Rushing Touchdowns' })}
@@ -5286,7 +5288,7 @@ export default function TeamYear() {
                         {renderStatRow('INTs Thrown', teamStatsData.interceptions || 0, { category: 'passing', field: 'int', unit: 'INT', total: teamStatsData.interceptions, title: 'Interceptions Thrown' })}
                         <div className="flex justify-between items-center px-4 py-2.5">
                           <span className="text-sm" style={{ color: accentColorMuted }}>TO/Game</span>
-                          <span className="text-sm font-semibold" style={{ color: accentColor, fontVariantNumeric: 'tabular-nums' }}>{teamStatsData.gamesPlayed > 0 ? (teamStatsData.turnovers / teamStatsData.gamesPlayed).toFixed(2) : '-'}</span>
+                          <span className="text-sm font-semibold" style={{ color: accentColor, fontVariantNumeric: 'tabular-nums' }}>{teamStatsData.offGames > 0 ? (teamStatsData.turnovers / teamStatsData.offGames).toFixed(2) : '-'}</span>
                         </div>
                       </div>
                     </div>
@@ -5310,8 +5312,8 @@ export default function TeamYear() {
                         <div className="flex justify-between items-center px-4 py-2.5">
                           <span className="text-sm" style={{ color: accentColorMuted }}>Avg Possession</span>
                           <span className="text-sm font-semibold" style={{ color: accentColor, fontVariantNumeric: 'tabular-nums' }}>
-                            {(teamStatsData.possMinutes > 0 || teamStatsData.possSeconds > 0)
-                              ? `${Math.floor((teamStatsData.possMinutes * 60 + teamStatsData.possSeconds) / teamStatsData.gamesPlayed / 60)}:${String(Math.floor((teamStatsData.possMinutes * 60 + teamStatsData.possSeconds) / teamStatsData.gamesPlayed % 60)).padStart(2, '0')}`
+                            {teamStatsData.offGames > 0 && (teamStatsData.possMinutes > 0 || teamStatsData.possSeconds > 0)
+                              ? `${Math.floor((teamStatsData.possMinutes * 60 + teamStatsData.possSeconds) / teamStatsData.offGames / 60)}:${String(Math.floor((teamStatsData.possMinutes * 60 + teamStatsData.possSeconds) / teamStatsData.offGames % 60)).padStart(2, '0')}`
                               : '-'}
                           </span>
                         </div>

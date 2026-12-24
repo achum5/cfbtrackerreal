@@ -39,7 +39,7 @@ function statCol(key, label, { format } = {}) {
       if (format === 'pct') return fmtPct(v)
       if (format === 'avg') return fmt1(v)
       if (format === 'poss') return fmtPoss(v)
-      return Math.round(v).toLocaleString()
+      return v.toLocaleString(undefined, { maximumFractionDigits: 1 })
     },
   }
 }
@@ -131,6 +131,7 @@ export default function TeamStats() {
       if ((t.gamesPlayed || 0) === 0) continue
 
       const gp = t.gamesPlayed
+      const ogp = t.offGames || 0
       const dgp = t.defGames || 0
       out.push({
         tid,
@@ -140,9 +141,9 @@ export default function TeamStats() {
         rank: currentPollRank(currentDynasty, tid, effectiveYear),
         gp,
         ppg: gp > 0 ? t.pointsFor / gp : 0,
-        ydsPerG: gp > 0 ? t.totalOffense / gp : 0,
-        passYdsPerG: gp > 0 ? t.passYards / gp : 0,
-        rushYdsPerG: gp > 0 ? t.rushYards / gp : 0,
+        ydsPerG: ogp > 0 ? t.totalOffense / ogp : 0,
+        passYdsPerG: ogp > 0 ? t.passYards / ogp : 0,
+        rushYdsPerG: ogp > 0 ? t.rushYards / ogp : 0,
         compPct: pct(t.completions, t.passAttempts),
         passTd: t.passTds,
         rushTd: t.rushTds,
@@ -150,7 +151,7 @@ export default function TeamStats() {
         turnovers: t.turnovers,
         penalties: t.penalties,
         penaltyYards: t.penaltyYards,
-        possAvgSec: gp > 0 ? (t.possMinutes * 60 + t.possSeconds) / gp : 0,
+        possAvgSec: ogp > 0 ? (t.possMinutes * 60 + t.possSeconds) / ogp : 0,
         ppgAllowed: gp > 0 ? t.pointsAgainst / gp : 0,
         ydsAllowedPerG: dgp > 0 ? t.oppTotalYards / dgp : 0,
         passYdsAllowedPerG: dgp > 0 ? t.oppPassYards / dgp : 0,

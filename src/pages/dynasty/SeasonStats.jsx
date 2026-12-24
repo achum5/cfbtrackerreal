@@ -115,7 +115,7 @@ function statColumn(key, label, { format } = {}) {
       const v = r[key] ?? 0
       if (format === 'pct') return fmtPct(v)
       if (format === 'avg') return fmt1(v)
-      return Math.round(v).toLocaleString()
+      return v.toLocaleString(undefined, { maximumFractionDigits: 1 })
     },
   }
 }
