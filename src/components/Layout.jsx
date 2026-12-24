@@ -581,6 +581,13 @@ export default function Layout({ children }) {
       return
     }
 
+    // The preview only changes the date shown. Advancing would move the real
+    // week, past every check below.
+    if (phaseOverride) {
+      toast.warning('You are previewing another week. Exit the preview before advancing.')
+      return
+    }
+
     console.log('[Layout:handleAdvanceWeek] Current state:', {
       phase: currentDynasty.currentPhase,
       week: currentDynasty.currentWeek,
@@ -847,15 +854,19 @@ export default function Layout({ children }) {
   // fire; co-commishes can still advance manually via the button.
   useEffect(() => {
     if (!advanceReadyInfo?.isShared || !advanceReadyInfo?.allReady || !advanceReadyInfo?.isOwner) return
-    if (isAdvancing) return
+    if (isAdvancing || phaseOverride) return
     if (autoAdvanceFiredStamp.current === advanceReadyInfo.stamp) return
     autoAdvanceFiredStamp.current = advanceReadyInfo.stamp
     handleAdvanceWeek()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [advanceReadyInfo?.isShared, advanceReadyInfo?.allReady, advanceReadyInfo?.isOwner, advanceReadyInfo?.stamp, isAdvancing])
+  }, [advanceReadyInfo?.isShared, advanceReadyInfo?.allReady, advanceReadyInfo?.isOwner, advanceReadyInfo?.stamp, isAdvancing, phaseOverride])
 
   const handleRevertWeek = async () => {
     if (!currentDynasty) return
+    if (phaseOverride) {
+      toast.warning('You are previewing another week. Exit the preview before going back a week.')
+      return
+    }
 
     const confirmMessage = currentDynasty.currentPhase === 'preseason' && currentDynasty.currentWeek === 0
       ? 'This will revert to the previous year\'s offseason. Any data from this preseason will be lost. Continue?'
