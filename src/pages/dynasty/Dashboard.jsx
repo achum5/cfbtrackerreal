@@ -67,6 +67,7 @@ import { applyPreviousSchool } from '../../utils/previousSchool'
 import { markRecommit } from '../../utils/portalRecommit'
 import RecruitingInsightLink from '../../components/ui/RecruitingInsightLink'
 import { useToast } from '../../components/ui/Toast'
+import { useConfirm } from '../../components/ui/ConfirmDialog'
 import EmptyState from '../../components/ui/EmptyState'
 import SellVsSendCalculator, { SellVsSendButton } from '../../components/SellVsSendCalculator'
 import PositionChangesModal from '../../components/PositionChangesModal'
@@ -208,7 +209,7 @@ function renderTodoList({ todos, isViewOnly }) {
 }
 
 function Dashboard() {
-  const { currentDynasty, dynasties, getDynastyPlayers, loadingDynastyId, saveSchedule, saveRoster, saveTeamRatings, saveCoachingStaff, saveConferences, saveConferenceAlignment, addGame, saveGameSetChanges, saveCPUBowlGames, saveCFPGames, saveCPUConferenceChampionships, updateDynasty, updatePlayer, processHonorPlayers, isViewOnly, exportDynasty, phaseOverride } = useDynasty()
+  const { currentDynasty, dynasties, getDynastyPlayers, loadingDynastyId, saveSchedule, saveRoster, saveTeamRatings, saveCoachingStaff, saveConferences, saveConferenceAlignment, addGame, deleteGame, saveGameSetChanges, saveCPUBowlGames, saveCFPGames, saveCPUConferenceChampionships, updateDynasty, updatePlayer, processHonorPlayers, isViewOnly, exportDynasty, phaseOverride } = useDynasty()
 
   // CFB27 (PC) dynasties get everything below auto-synced from the save
   // itself — Conference Championship results, CFP seeds/bracket, weekly
@@ -266,6 +267,7 @@ function Dashboard() {
   const { user } = useAuth()
   const isDynastyOwner = !currentDynasty?.userId || !user?.uid || currentDynasty.userId === user.uid
   const { toast } = useToast()
+  const { confirm } = useConfirm()
   const { id: dynastyId, shareCode } = useParams()
   const navigate = useNavigate()
   const location = useLocation()
@@ -4718,28 +4720,36 @@ function Dashboard() {
                 const bowlYear = currentDynasty.currentYear
                 const allBowlGames = getAllBowlGamesList(currentDynasty)
 
-                // Reset back to "Did you make a bowl?": clears the eligibility
-                // record and deletes the shell via the targeted write path.
+                // Reset back to "Did you make a bowl?": deletes the bowl game,
+                // then clears the answers.
                 const existingUserBowlShell = (currentDynasty.games || []).find(g =>
                   g && g.isBowlGame && Number(g.year) === Number(bowlYear) &&
                   (Number(g.team1Tid) === Number(userTeamTid) || Number(g.team2Tid) === Number(userTeamTid))
                 )
                 const resetBowl = async () => {
+                  if (existingUserBowlShell) {
+                    const hasDetails = isGameActuallyPlayed(existingUserBowlShell) ||
+                      ['boxScore', 'aiRecap', 'gameNote', 'links', 'photos', 'scoreGraphic']
+                        .some(key => Object.keys(existingUserBowlShell[key] || {}).length > 0)
+                    if (hasDetails && !await confirm({
+                      title: 'Change bowl game?',
+                      message: `This deletes your ${existingUserBowlShell.bowlName || 'bowl game'}, including its score, stats, recap and photos. This cannot be undone.`,
+                      confirmLabel: 'Delete game',
+                      variant: 'danger',
+                    })) return
+                    await deleteGame(currentDynasty.id, existingUserBowlShell.id)
+                  }
                   setBowlEligible(null)
                   setSelectedBowl('')
                   setBowlOpponentTid(null)
-                  const existingByYear = currentDynasty.bowlEligibilityDataByYear || {}
-                  const { [bowlYear]: _removed, ...restByYear } = existingByYear
-                  if (existingUserBowlShell) {
-                    const localGames = (currentDynasty.games || []).filter(g => g.id !== existingUserBowlShell.id)
-                    await saveGameSetChanges(currentDynasty.id, {
-                      gameIdsToDelete: [existingUserBowlShell.id],
-                      extraUpdates: { bowlEligibilityDataByYear: restByYear },
-                      localGamesArray: localGames,
-                    })
-                  } else {
-                    await updateDynasty(currentDynasty.id, { bowlEligibilityDataByYear: restByYear })
-                  }
+                  // Blank the year rather than drop it: cloud saves merge, so a
+                  // dropped year would come back.
+                  await updateDynasty(currentDynasty.id, {
+                    bowlEligibilityDataByYear: {
+                      ...currentDynasty.bowlEligibilityDataByYear,
+                      [bowlYear]: { eligible: null, bowlGame: '', opponentTid: null, opponent: null },
+                    },
+                  })
                 }
 
                 if (userBowlGame) {
