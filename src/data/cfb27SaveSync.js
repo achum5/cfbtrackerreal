@@ -381,6 +381,7 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
   }
 
   const matchedPids = new Set()
+  const rosteredPids = new Set() // on a real team in this save
   const toUpdate = []
   const toCreate = []
   let transferCount = 0
@@ -478,6 +479,7 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
 
       if (existing) {
         matchedPids.add(existing.pid)
+        rosteredPids.add(existing.pid)
         // Frozen — see hasTerminalDeparture's comment. Still counts as
         // "matched" above (the departures pass below must never mistake an
         // already-departed player for newly missing), but nothing about
@@ -645,6 +647,7 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
     toCreate,
     departures,
     draftedPlayers,
+    rosteredPids,
     unresolvedTeamNames,
     stats: {
       updated: toUpdate.length,
@@ -709,6 +712,25 @@ function bestDirectoryMatch(candidates, target) {
   return best
 }
 
+// What a recruiting-board row may change on a player already on file. For a high
+// school recruit that's everything. A portal player is one who already played
+// somewhere, so the seasons on his record, his dev trait and his current school
+// stay, and only the season he'd enroll for follows the board.
+function boardPatch(existing, fields, { enrollYear, committedToUser, rostered }) {
+  const { team, teamsByYear, ...rest } = fields
+  if (rostered) return { ...rest, cfb27AssetName: rest.cfb27AssetName || existing.cfb27AssetName || null }
+  // Object.entries lists year keys in ascending order.
+  const past = Object.entries(existing.teamsByYear || {}).filter(([y]) => Number(y) < enrollYear)
+  if (past.length === 0) return fields
+  return {
+    ...rest,
+    devTrait: rest.devTrait || existing.devTrait || null,
+    ...(rest.classByYear ? { classByYear: { ...existing.classByYear, ...rest.classByYear } } : {}),
+    team: committedToUser ? team : past[past.length - 1][1],
+    teamsByYear: { ...Object.fromEntries(past), ...teamsByYear },
+  }
+}
+
 /**
  * Reconcile the save's recruiting-board rows (your tracked targets/commits —
  * UserRecruitTarget rows are inherently scoped to the human-controlled team,
@@ -737,8 +759,10 @@ function bestDirectoryMatch(candidates, target) {
  *   the user's board) name -> candidate array, used to refresh pictureUrl for
  *   a target that's fallen off the user's own board — see the prune step
  *   below for why that's otherwise a permanently-stale photo.
+ * @param {Set<number>} [opts.rosteredPids] - pids reconcilePlayers found on a
+ *   real team in this save; the roster decides where those play.
  */
-export function reconcileRecruitingBoard(rawTargets, existingPlayers, { userTid, year, rawTeamIdMap, leagueRecruitDirectory }) {
+export function reconcileRecruitingBoard(rawTargets, existingPlayers, { userTid, year, rawTeamIdMap, leagueRecruitDirectory, rosteredPids = new Set() }) {
   const existingByAssetName = new Map()
   const existingByName = new Map()
   for (const p of existingPlayers) {
@@ -1023,11 +1047,12 @@ export function reconcileRecruitingBoard(rawTargets, existingPlayers, { userTid,
       // teamsByYear/attributes are object-valued — compare by content, not
       // reference, or a freshly-built {} would never equal an existing {}
       // and every synced target would show as "changed" forever.
-      const unchanged = Object.entries(fields).every(([k, v]) => {
+      const patch = boardPatch(existing, fields, { enrollYear: year + 1, committedToUser, rostered: rosteredPids.has(existing.pid) })
+      const unchanged = Object.entries(patch).every(([k, v]) => {
         if (k === 'teamsByYear' || k === 'attributes' || k === 'classByYear') return JSON.stringify(existing[k] || null) === JSON.stringify(v || null)
         return (existing[k] ?? null) === (v ?? null)
       })
-      if (!unchanged) toUpdate.push({ pid: existing.pid, patch: fields, name })
+      if (!unchanged) toUpdate.push({ pid: existing.pid, patch, name })
     } else {
       toCreate.push(fields)
     }
@@ -2123,6 +2148,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
     year, // the recruiting CLASS year — see reconcileRecruitingBoard's param comment for why NOT +1
     rawTeamIdMap,
     leagueRecruitDirectory: parsed.leagueRecruitDirectory,
+    rosteredPids: playerDiff.rosteredPids,
   })
 
   // Assign sequential pids to every brand-new record (roster arrivals +
