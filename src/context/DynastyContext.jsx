@@ -11828,7 +11828,7 @@ export function DynastyProvider({ children }) {
   }
 
   const updateDynasty = async (dynastyId, updates, options = {}) => {
-    const { skipLastModified = false, forceOverwrite = false, skipGamesSubcollection = false, skipPlayersSubcollection = false, changedPlayerPids = null, changedGameIds = null, replaceTeams = false, replaceSeasonal = [] } = options
+    const { skipLastModified = false, forceOverwrite = false, skipGamesSubcollection = false, skipPlayersSubcollection = false, changedPlayerPids = null, changedGameIds = null, replaceTeams = false, replaceSeasonal = [], confirmedRemovals = null } = options
 
     // Read-only chokepoint: most mutations route through updateDynasty,
     // so guarding here catches every modal whose parent forgot to gate
@@ -12001,6 +12001,15 @@ export function DynastyProvider({ children }) {
         setCurrentDynasty(updatedDynasty)
       }
       return
+    }
+
+    // { pids, gameIds } the user has confirmed deleting. The save layer refuses
+    // mass deletions because they usually mean a half-loaded roster; these exact
+    // ids are exempt. A dynasty that hasn't fully loaded can't name them all.
+    const confirmedPids = new Set((confirmedRemovals?.pids || []).map(String))
+    const confirmedGameIds = new Set((confirmedRemovals?.gameIds || []).map(String))
+    if (confirmedRemovals && !loadedDynastyIdsRef.current.has(dynastyId)) {
+      throw new Error('This dynasty is still loading. Wait a moment and try again.')
     }
 
     // Cloud storage: update Firestore
@@ -12286,7 +12295,7 @@ export function DynastyProvider({ children }) {
             const removedPids = comparable
               ? [...priorByPid.keys()].filter(k => !newPids.has(k))
               : []
-            if (comparable && removedPids.length <= 25) {
+            if (comparable && removedPids.filter(k => !confirmedPids.has(k)).length <= 25) {
               diffApplied = true
               console.log(`[updateDynasty] players diff: ${changedPlayers.length} changed, ${removedPids.length} removed (of ${normalizedPlayers.length})`)
               if (changedPlayers.length > 0 || removedPids.length > 0) {
@@ -12311,7 +12320,7 @@ export function DynastyProvider({ children }) {
               console.error('[updateDynasty] Refusing forced roster overwrite: in-memory roster is empty or not fully hydrated — saving with safety guards instead')
             }
             subcollectionPromises.push(
-              savePlayersToSubcollection(dynastyId, normalizedPlayers, { deleteOrphans: true, forceOverwrite: forceOverwrite && !forcedUnsafe })
+              savePlayersToSubcollection(dynastyId, normalizedPlayers, { deleteOrphans: true, removePids: [...confirmedPids], forceOverwrite: forceOverwrite && !forcedUnsafe })
             )
           }
         }
@@ -12387,7 +12396,7 @@ export function DynastyProvider({ children }) {
           const removedIds = comparable
             ? [...priorById.keys()].filter(k => !newIds.has(k))
             : []
-          if (comparable && removedIds.length <= 25) {
+          if (comparable && removedIds.filter(k => !confirmedGameIds.has(k)).length <= 25) {
             gamesDiffApplied = true
             console.log(`[updateDynasty] games diff: ${changedGames.length} changed, ${removedIds.length} removed (of ${mainDocUpdates.games.length})`)
             if (changedGames.length > 0 || removedIds.length > 0) {
@@ -12399,7 +12408,7 @@ export function DynastyProvider({ children }) {
         }
         if (!gamesDiffApplied) {
           subcollectionPromises.push(
-            saveGamesToSubcollection(dynastyId, mainDocUpdates.games, { deleteOrphans: true })
+            saveGamesToSubcollection(dynastyId, mainDocUpdates.games, { deleteOrphans: true, removeIds: [...confirmedGameIds] })
           )
         }
         }
@@ -12636,10 +12645,14 @@ export function DynastyProvider({ children }) {
         // For fields the caller is REPLACING (not just adding to), inject
         // deleteField() sentinels for entries removed vs the current value —
         // a merge-write can't otherwise clear a key that's simply absent now.
+        // Per-team values saved this session sit only on teams[tid].byYear, so
+        // when that map is replaced too, look for removed entries in both.
+        const inlineBefore = replaceTeams && updates.teams ? stripTeamsByYearFlatFields(dynasty?.teams).extracted : {}
         for (const field of replaceSeasonal) {
           if (!(field in seasonalCollect)) continue
-          const delPatch = diffSeasonalDeletions(field, dynasty?.[field], seasonalCollect[field])
-          for (const [yr, fields] of Object.entries(delPatch)) {
+          const delPatch = [dynasty?.[field], inlineBefore[field]]
+            .flatMap(before => Object.entries(diffSeasonalDeletions(field, before, seasonalCollect[field])))
+          for (const [yr, fields] of delPatch) {
             if (!byYear[yr]) byYear[yr] = {}
             for (const [sf, teamMap] of Object.entries(fields)) {
               if (teamMap && typeof teamMap === 'object' && !Array.isArray(teamMap) && byYear[yr][sf] && typeof byYear[yr][sf] === 'object') {

@@ -16,6 +16,7 @@ import { SEED_TO_SLOT, getCFPGameId, DEFAULT_BOWL_CONFIG, getBowlForSlot } from 
 import { findMatchingPlayer, normalizePlayerName } from '../../utils/playerMatching'
 import { findDuplicatePlayerGroups, mergeDuplicatePlayers } from '../../utils/playerMerge'
 import { findGhostYears, removeRosterYears } from '../../utils/ghostYears'
+import { buildCfb27Reset } from '../../utils/cfb27Reset'
 import { migrateDynastyToV2 } from '../../data/migrateDynastyV2'
 import { buildIntegrityReport, formatIntegrityReport } from '../../utils/integrityReport'
 import { syncDerivedFieldsFromV2 } from '../../data/rosterModel'
@@ -1083,7 +1084,7 @@ export default function DangerZone() {
     setClearRosterStatus('running')
     try {
       const remaining = players.filter(p => !removePids.has(p.pid))
-      await updateDynasty(currentDynasty.id, { players: remaining })
+      await updateDynasty(currentDynasty.id, { players: remaining }, { confirmedRemovals: { pids: [...removePids] } })
       setClearRosterStatus({ success: true, message: `Cleared ${removePids.size} player(s). Re-import via the Enter Roster task (use its Edit button).` })
     } catch (error) {
       setClearRosterStatus({ success: false, message: 'Clear failed: ' + error.message })
@@ -1120,36 +1121,8 @@ export default function DangerZone() {
 
     setResetCfb27Status('running')
     try {
-      const teams = currentDynasty?.teams || {}
-      const clearedTeams = {}
-      for (const [tid, team] of Object.entries(teams)) {
-        clearedTeams[tid] = {
-          ...team,
-          byYear: {},
-          pendingUserId: null,
-          coachPosition: team.userId ? team.coachPosition : null,
-        }
-      }
-
-      await updateDynasty(currentDynasty.id, {
-        players: [],
-        games: [],
-        teams: clearedTeams,
-        currentWeek: 0,
-        currentPhase: 'preseason',
-        playersOfWeekByYear: {},
-        heismanWatchByYear: {},
-        allAmericansByYear: {},
-        awardsByYear: {},
-        cfpSeedsByYear: {},
-        cfpSeedsByYearTid: {},
-        cfpBowlConfigByYear: {},
-        draftResultsByTeamYear: {},
-        coachOffers: [],
-        newJobData: null,
-        playersLeavingByYear: {},
-        playersLeavingByTeamYear: {},
-      })
+      const { updates, options } = buildCfb27Reset(currentDynasty)
+      await updateDynasty(currentDynasty.id, updates, options)
       setResetCfb27Status({ success: true, message: 'All CFB27 sync data cleared. Use "Advance Week" with the correct save file to rebuild.' })
     } catch (error) {
       setResetCfb27Status({ success: false, message: 'Reset failed: ' + error.message })
