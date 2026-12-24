@@ -15,6 +15,7 @@ import TeambuilderEditModal from '../../components/TeambuilderEditModal'
 import { SEED_TO_SLOT, getCFPGameId, DEFAULT_BOWL_CONFIG, getBowlForSlot } from '../../data/cfpConstants'
 import { findMatchingPlayer, normalizePlayerName } from '../../utils/playerMatching'
 import { findDuplicatePlayerGroups, mergeDuplicatePlayers } from '../../utils/playerMerge'
+import { findGhostYears, removeRosterYears } from '../../utils/ghostYears'
 import { migrateDynastyToV2 } from '../../data/migrateDynastyV2'
 import { buildIntegrityReport, formatIntegrityReport } from '../../utils/integrityReport'
 import { syncDerivedFieldsFromV2 } from '../../data/rosterModel'
@@ -841,27 +842,9 @@ export default function DangerZone() {
     }
   }
 
-  // Remove "ghost" roster years: seasons a player is still rostered AFTER a
-  // recorded departure they never returned from. Past builds of the season
-  // advance only consulted the Players Leaving list (not movementByYear), so
-  // players whose departure lived only in movement records — Draft Results
-  // rounds, player-editor transfers/graduations — got carried forward again
-  // ("my players who would have left ended up just coming back"). The
-  // advance is fixed; this repairs dynasties that already have the ghosts.
-  //
-  // Departure/return is judged by MOVEMENT records only — teamsByYear can't
-  // vouch for a return here because the ghost years ARE the false evidence.
-  // Only member-controlled teams are touched, and the class/OVR/dev-trait
-  // per-year entries written alongside a ghost year are cleaned with it.
+  // Remove "ghost" roster years: seasons a player is still rostered after a
+  // recorded departure he never returned from. See utils/ghostYears.js.
   const handleRemoveResurrected = async () => {
-    const ok = await confirm({
-      title: 'Remove returned departures?',
-      message: 'This removes roster years that a departed player (graduated, drafted, transferred out) wrongly got back after advancing the season. Players who truly returned via a recorded recommit or transfer-in are kept. Export a backup first if you want a safety net. Continue?',
-      confirmLabel: 'Remove Ghost Years',
-      variant: 'danger',
-    })
-    if (!ok) return
-
     setRemoveResurrectedStatus('running')
     try {
       const memberTids = new Set()
@@ -878,73 +861,29 @@ export default function DangerZone() {
       }
 
       const toTid = (v) => v == null ? null : (typeof v === 'number' ? v : getTidFromAbbr(v, currentDynasty))
-      const DEP_TYPES = new Set(['departure', 'entered_portal', 'transferred_out', 'graduated', 'declared_for_draft', 'encouraged_to_transfer'])
-      const ARR_TYPES = new Set(['arrival', 'recommit', 'recommitted', 'recruited', 'transfer', 'portal_in', 'added'])
-      const V2_DEP_SHAPES = new Set(['transfer_out', 'graduated', 'pro_draft'])
-      const V2_ARR_SHAPES = new Set(['recruit', 'transfer_in', 'walk_on', 'juco'])
-
-      // Earliest departure from homeTid with no later movement-recorded
-      // return. Returns null when the player never left or came back.
-      const unresolvedDepartureYear = (player, homeTid) => {
-        const entries = []
-        for (const [y, m] of Object.entries(player.movementByYear || {})) entries.push([Number(y), m])
-        for (const m of (Array.isArray(player.movements) ? player.movements : [])) entries.push([Number(m?.year), m])
-        let dep = null
-        for (const [y, m] of entries) {
-          if (!Number.isFinite(y)) continue
-          const isDep = (m?.type && DEP_TYPES.has(m.type)) || (m?.departure && V2_DEP_SHAPES.has(m.departure))
-          if (!isDep) continue
-          // A transfer_out whose destination is THIS team is an arrival
-          // mis-stored by an import, not a departure from us.
-          if (m?.departure === 'transfer_out' && toTid(m?.toTid) === homeTid) continue
-          if (dep == null || y < dep) dep = y
-        }
-        if (dep == null) return null
-        const returned = entries.some(([y, m]) => {
-          if (!Number.isFinite(y) || y <= dep) return false
-          if (m?.type && ARR_TYPES.has(m.type)) return true
-          if (m?.arrival && V2_ARR_SHAPES.has(m.arrival)) return true
-          return false
-        })
-        return returned ? null : dep
-      }
-
-      let strippedPlayers = 0, strippedYears = 0
-      const sampleNames = []
-      const updated = (currentDynasty.players || []).map(player => {
-        if (player.isHonorOnly || player.isRecruit) return player
-        const tby = { ...(player.teamsByYear || {}) }
-        const cls = { ...(player.classByYear || {}) }
-        const ovr = { ...(player.overallByYear || {}) }
-        const dev = { ...(player.devTraitByYear || {}) }
-        let changed = false
-        for (const [yStr, v] of Object.entries(player.teamsByYear || {})) {
-          const y = Number(yStr)
-          if (!Number.isFinite(y)) continue
-          const tid = toTid(v)
-          if (tid == null || !memberTids.has(tid)) continue
-          const dep = unresolvedDepartureYear(player, tid)
-          if (dep == null || y <= dep) continue
-          delete tby[yStr]
-          delete cls[yStr]
-          delete ovr[yStr]
-          delete dev[yStr]
-          changed = true
-          strippedYears++
-        }
-        if (!changed) return player
-        strippedPlayers++
-        if (sampleNames.length < 8 && player.name) sampleNames.push(player.name)
-        return { ...player, teamsByYear: tby, classByYear: cls, overallByYear: ovr, devTraitByYear: dev }
-      })
-
-      if (strippedPlayers === 0) {
+      const ghosts = findGhostYears(currentDynasty, memberTids, toTid)
+      if (ghosts.length === 0) {
         setRemoveResurrectedStatus({ success: true, message: 'No ghost roster years found — no departed player is still on a later roster.' })
         return
       }
+
+      const ok = await confirm({
+        title: `Remove ${ghosts.length} player${ghosts.length === 1 ? '' : 's'} from later rosters?`,
+        message: `These players have a recorded departure, but are still on your roster in the seasons shown and never played in them. Those roster years will be removed, with the class, OVR and dev trait saved for them. Export a backup first if you want a safety net.\n\n${ghosts.map(g => `${g.name} (${g.years.join(', ')})`).join('\n')}`,
+        confirmLabel: 'Remove Ghost Years',
+        variant: 'danger',
+      })
+      if (!ok) {
+        setRemoveResurrectedStatus(null)
+        return
+      }
+
+      const yearsByPid = new Map(ghosts.map(g => [g.pid, g.years]))
+      const updated = (currentDynasty.players || []).map(p =>
+        yearsByPid.has(p?.pid) ? removeRosterYears(p, yearsByPid.get(p.pid)) : p)
       await updateDynasty(currentDynasty.id, { players: updated })
-      const names = sampleNames.length ? ` (${sampleNames.join(', ')}${strippedPlayers > sampleNames.length ? ', …' : ''})` : ''
-      setRemoveResurrectedStatus({ success: true, message: `Removed ${strippedYears} ghost roster year(s) from ${strippedPlayers} player(s)${names}. Reload to see the corrected roster.` })
+      const removedYears = ghosts.reduce((sum, g) => sum + g.years.length, 0)
+      setRemoveResurrectedStatus({ success: true, message: `Removed ${removedYears} ghost roster year(s) from ${ghosts.length} player(s). Reload to see the corrected roster.` })
     } catch (error) {
       setRemoveResurrectedStatus({ success: false, message: 'Repair failed: ' + (error?.message || 'unknown error') })
     }
@@ -3532,7 +3471,7 @@ export default function DangerZone() {
           <ActionCard
             danger
             title="Remove Returned Departures"
-            description="Fixes rosters where graduated/drafted/transferred-out players came back after advancing to a new season. Removes the roster years a departed player wrongly regained (and the class/OVR entries added with them). Players who genuinely returned via a recorded recommit or transfer-in are kept. Reload after running."
+            description="Fixes rosters where graduated/drafted/transferred-out players came back after advancing to a new season. Removes the roster years a departed player wrongly regained (and the class/OVR entries added with them). Transfers in, players who came back, and anyone with stats or an award in those seasons are kept. Shows you the names before removing anything."
             buttonText="Remove Ghost Years"
             onClick={handleRemoveResurrected}
             status={removeResurrectedStatus}
