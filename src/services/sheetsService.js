@@ -17,6 +17,7 @@ import {
   normalizeArchetype,
   parseNilAmount as parseNil,
   parseNumberCell,
+  parseStatCell,
 } from '../utils/playerFieldNormalize'
 import { conferenceTeams as CANONICAL_CONFERENCES, CONFERENCE_ALIASES, canonicalizeConferenceName } from '../data/conferenceTeams'
 import { normalizeHonorDesignation } from '../utils/allConferenceRealign'
@@ -7130,18 +7131,10 @@ export async function readStatsFromSheet(spreadsheetId, dynastyTeams = null) {
     // both to 0 and silently wiped pre-existing GP/Snaps for any row
     // the user didn't touch. Returning null for blanks lets the
     // caller preserve existing values.
-    const parseIntOrNull = (raw) => {
-      if (raw === undefined || raw === null) return null
-      const s = String(raw).trim()
-      if (s === '') return null
-      const n = parseInt(s, 10)
-      return Number.isFinite(n) ? n : null
-    }
-
     return rows.map(row => ({
       name: row[0] || '',
-      gamesPlayed: parseIntOrNull(row[1]),
-      snapsPlayed: parseIntOrNull(row[2]),
+      gamesPlayed: parseNumberCell(row[1]),
+      snapsPlayed: parseNumberCell(row[2]),
     })).filter(player => player.name && player.name.trim()) // Filter by player name (must have selected from dropdown)
   } catch (error) {
     console.error('Error reading stats from sheet:', error)
@@ -7155,18 +7148,11 @@ export async function readStatsFromSheet(spreadsheetId, dynastyTeams = null) {
 // reader produces, so the existing onSave applies unchanged. Blank cell = null
 // ("don't touch the saved value"), never 0 — same semantics as the reader.
 export function parseGpSnapsLocal(rows) {
-  const parseIntOrNull = (raw) => {
-    if (raw === undefined || raw === null) return null
-    const s = String(raw).trim()
-    if (s === '') return null
-    const n = parseInt(s, 10)
-    return Number.isFinite(n) ? n : null
-  }
   return (rows || [])
     .map((row) => ({
       name: String(row[0] || '').trim(),
-      gamesPlayed: parseIntOrNull(row[1]),
-      snapsPlayed: parseIntOrNull(row[2]),
+      gamesPlayed: parseNumberCell(row[1]),
+      snapsPlayed: parseNumberCell(row[2]),
     }))
     // Drop a stray header row and require a real player name (the strict
     // dropdown the Google flow enforced is replaced here by this filter).
@@ -7714,8 +7700,7 @@ export async function readDetailedStatsFromSheet(spreadsheetId, dynastyTeams = n
         // Map stat columns (starting at column index 2, after Name and Snaps)
         statColumns.forEach((col, i) => {
           const value = row[i + 2]
-          // Try to parse as number, otherwise keep as string
-          player[col] = value !== undefined && value !== '' ? (isNaN(parseFloat(value)) ? value : parseFloat(value)) : null
+          player[col] = parseNumberCell(value)
         })
         return player
       }).filter(player => player.name) // Filter out empty rows (check for valid name)
@@ -7779,7 +7764,7 @@ export function parseDetailedStatsLocal(rows) {
       // Stat cells start at row index 2 (after TabName + PlayerName), mirroring
       // the Google reader's `row[i + 2]` (Name + Snaps offset).
       const value = row[i + 2]
-      player[col] = value !== undefined && value !== '' ? (isNaN(parseFloat(value)) ? value : parseFloat(value)) : null
+      player[col] = parseNumberCell(value)
     })
 
     if (!result[tabName]) result[tabName] = []
@@ -8168,12 +8153,12 @@ export async function readConferenceStandingsFromSheet(spreadsheetId, dynastyTea
 
     rows.forEach(row => {
       const conference = row[0]?.trim()
-      const rank = parseInt(row[1]) || 0
+      const rank = parseNumberCell(row[1]) ?? 0
       const teamAbbr = row[2]?.trim().toUpperCase() // Normalize to uppercase abbreviation
-      const wins = parseInt(row[3]) || 0
-      const losses = parseInt(row[4]) || 0
-      const pointsFor = parseInt(row[5]) || 0
-      const pointsAgainst = parseInt(row[6]) || 0
+      const wins = parseNumberCell(row[3]) ?? 0
+      const losses = parseNumberCell(row[4]) ?? 0
+      const pointsFor = parseNumberCell(row[5]) ?? 0
+      const pointsAgainst = parseNumberCell(row[6]) ?? 0
       const tid = teamAbbr ? getTidFromAbbr(teamAbbr, dynastyTeams) : null
 
       // Skip empty rows, spacer rows, or rows without a team
@@ -8865,7 +8850,7 @@ export async function readTeamStatsFromSheet(spreadsheetId, dynastyTeams = null)
       const value = offenseRows[index]?.[0]
       const key = TEAM_STATS_OFFENSE_KEY_MAP[col]
       if (key) {
-        stats[key] = value !== undefined && value !== '' ? (parseFloat(value) || 0) : null
+        stats[key] = value !== undefined && value !== '' ? (parseNumberCell(value) ?? 0) : null
       }
     })
 
@@ -8874,7 +8859,7 @@ export async function readTeamStatsFromSheet(spreadsheetId, dynastyTeams = null)
       const value = defenseRows[index]?.[0]
       const key = TEAM_STATS_DEFENSE_KEY_MAP[col]
       if (key) {
-        stats[key] = value !== undefined && value !== '' ? (parseFloat(value) || 0) : null
+        stats[key] = value !== undefined && value !== '' ? (parseNumberCell(value) ?? 0) : null
       }
     })
 
@@ -8935,12 +8920,7 @@ export function parseTeamStatsLocal(rows) {
     if (!key) key = offenseByLabel[label] || defenseByLabel[label]
     if (!key) continue
 
-    if (rawValue === undefined || rawValue === '' || rawValue === null) {
-      stats[key] = null
-    } else {
-      const n = parseFloat(rawValue)
-      stats[key] = Number.isFinite(n) ? n : null
-    }
+    stats[key] = parseNumberCell(rawValue)
   }
 
   return stats
@@ -14259,7 +14239,7 @@ export function parseUnifiedBoxScoreRows(rows) {
     current.headers.forEach((header, idx) => {
       if (idx === 0) return
       const value = row[idx] || ''
-      entry[headerToKey[idx]] = value === '' ? null : (isNaN(Number(value)) ? value : Number(value))
+      entry[headerToKey[idx]] = parseStatCell(value)
     })
     boxScore[current.key].push(entry)
   }
@@ -14775,7 +14755,7 @@ export async function readGameBoxScoreFromSheet(spreadsheetId, dynastyTeams = nu
             if (idx === 0) {
               entry.playerName = value.trim()
             } else {
-              entry[k] = value === '' ? null : (isNaN(Number(value)) ? value : Number(value))
+              entry[k] = parseStatCell(value)
             }
           })
           return entry
@@ -15278,8 +15258,8 @@ export async function readGameTeamStatsFromSheet(spreadsheetId, dynastyTeams = n
         .replace(/[^a-z0-9]+(.)/g, (_, c) => c.toUpperCase())
         .replace(/^./, c => c.toLowerCase())
 
-      awayEntry[camelKey] = awayValue === '' ? null : (isNaN(Number(awayValue)) ? awayValue : Number(awayValue))
-      homeEntry[camelKey] = homeValue === '' ? null : (isNaN(Number(homeValue)) ? homeValue : Number(homeValue))
+      awayEntry[camelKey] = parseStatCell(awayValue)
+      homeEntry[camelKey] = parseStatCell(homeValue)
     }
 
     const teamStatsByTid = {}
@@ -15319,8 +15299,8 @@ export function parseGameTeamStatsTsv(rows, { awayAbbr, homeAbbr, dynastyTeams =
     const camelKey = toCamelKey(TEAM_STATS_ROWS[i])
     const awayValue = (row[0] ?? '').toString().trim()
     const homeValue = (row[1] ?? '').toString().trim()
-    awayEntry[camelKey] = awayValue === '' ? null : (parseNumberCell(awayValue) ?? awayValue)
-    homeEntry[camelKey] = homeValue === '' ? null : (parseNumberCell(homeValue) ?? homeValue)
+    awayEntry[camelKey] = parseStatCell(awayValue)
+    homeEntry[camelKey] = parseStatCell(homeValue)
   }
 
   const teamStatsByTid = {}

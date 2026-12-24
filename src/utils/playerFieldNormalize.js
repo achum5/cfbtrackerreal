@@ -69,3 +69,10 @@ export function parseNumberCell(raw) {
   const n = parseFloat(s)
   return Number.isFinite(n) ? n : null
 }
+
+/** A box-score cell: blank → null, a plain number → that number, anything else as typed. */
+export function parseStatCell(raw) {
+  const s = String(raw ?? '').trim()
+  if (s === '') return null
+  return /^[-+\u2212]?[\d.,]+%?$/.test(s) ? parseNumberCell(s) ?? s : s
+}

@@ -21,6 +21,13 @@ export function removedByHand(meta, identityCols = [0]) {
   return [...(meta?.removed || []), ...renamed.map(({ seed, key }) => ({ seed, key }))]
 }
 
+/** True when no pre-filled row is left in the grid: a paste replaced it, or it started empty. */
+export const pastedOver = (meta) => !(meta?.rows || []).some((r) => r.seed)
+
+/** The rows that aren't an untouched pre-filled one: pasted, added or edited. */
+export const changedRows = (meta) =>
+  (meta?.rows || []).filter((r) => !r.seed || r.seed.join('\t') !== r.cells.join('\t')).map((r) => r.cells)
+
 const rowName = (r) => normalizePlayerName(r?.playerName ?? r?.name)
 
 /**
@@ -40,12 +47,42 @@ export function splitUnlisted(savedRows, importedRows, removedNames = null) {
   }
 }
 
+/** Stop an import with a team name the app doesn't know ({ team1, team1Tid, … } rows). */
+export function requireKnownTeams(rows) {
+  const unknown = (rows || []).flatMap((r) => [[r.team1, r.team1Tid], [r.team2, r.team2Tid]])
+    .filter(([name, tid]) => name && tid == null).map(([name]) => name)
+  if (unknown.length) throw new Error(`Could not match ${listNames(unknown)} to a team. Fix the name and import again.`)
+}
+
+/**
+ * A by-year ledger holds the rows of every team the dynasty controls. `others`
+ * = the ones whose player was on another team that season; an import for this
+ * team never touches those.
+ */
+export function splitByTeam(rows, players, { onTeam, year }) {
+  if (!rows?.length) return { own: [], others: [] }
+  const byPid = new Map((players || []).map((p) => [String(p?.pid), p]))
+  const isOther = (row) => {
+    const player = row?.pid == null ? null : byPid.get(String(row.pid))
+    return !!player && !onTeam(player) && (player.teamsByYear?.[year] ?? player.teamsByYear?.[String(year)]) != null
+  }
+  return { own: rows.filter((r) => !isOther(r)), others: rows.filter(isOther) }
+}
+
+const listNames = (names) => `${names.slice(0, 8).join(', ')}${names.length > 8 ? ` and ${names.length - 8} more` : ''}`
+
+/** Stop an import none of whose rows named a player on the roster. */
+export function requireMatches(rows, unmatchedNames) {
+  if (rows?.length > 0 && unmatchedNames.length === rows.length) {
+    throw new Error(`Nobody in this import is on the roster, so nothing was saved: ${listNames(unmatchedNames)}.`)
+  }
+}
+
 /** "Saved, but 2 names did not match anyone on the roster: …" — null when all matched. */
 export function unmatchedNamesMessage(names) {
   if (!names?.length) return null
-  const shown = names.slice(0, 8).join(', ')
   return `Saved, but ${names.length} name${names.length === 1 ? '' : 's'} did not match anyone on the roster: ` +
-    `${shown}${names.length > 8 ? ` and ${names.length - 8} more` : ''}. Fix the name${names.length === 1 ? '' : 's'} and import again.`
+    `${listNames(names)}. Fix the name${names.length === 1 ? '' : 's'} and import again.`
 }
 
 const isBlank = (v) => v == null || v === '' || v === 0

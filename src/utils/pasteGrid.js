@@ -73,6 +73,18 @@ export function parsePastedGrid(text, { columns = null, rowLabels = null, rowLab
   return labeled ? placeInSlots(rows, rowLabels, firstRowNumber) : rows
 }
 
+/**
+ * onPaste for a grid's text box. A multi-line paste is a whole AI reply: it goes
+ * to `apply` like the Paste button, instead of landing at the cursor in the
+ * middle of the current data.
+ */
+export function pasteWholeReply(e, apply) {
+  const clip = e.clipboardData?.getData('text') || ''
+  if (clip.split(/\r?\n/).filter((l) => l.trim()).length < 2) return
+  e.preventDefault()
+  apply(clip)
+}
+
 /** Grid rows -> the text an import reads. Fixed-slot rows lead with their number. */
 export function serializeGrid(grid, { labeled = false, firstRowNumber = 0 } = {}) {
   if (!labeled) return grid.map((r) => r.join('\t')).join('\n')

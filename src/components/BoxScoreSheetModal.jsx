@@ -18,6 +18,8 @@ import {
   sheetExists
 } from '../services/sheetsService'
 import { splitTsv } from '../utils/tsvParse'
+import { pasteWholeReply } from '../utils/pasteGrid'
+import { requireImportRows } from '../utils/importRows'
 import { emptyStatRows, mergeTeamStatRows, parseTeamStatRows, serializeTeamStatRows, teamStatKey } from '../utils/teamStatsPaste'
 import { getTeamLogoRobust } from '../utils/teamLogo'
 import PlayerStatsPasteGrid from './PlayerStatsPasteGrid'
@@ -1260,9 +1262,10 @@ FINAL CHECK before you send
   // Parse a pasted scoring-summary TSV through the SAME reader the Google sheet
   // uses (its rows short-circuit), then hand the play array to onSave — no sheet
   // created, matching the player/team-stats paste path.
-  const handleScoringImport = async (text) => {
+  const handleScoringImport = async (text, meta) => {
     const teams = currentDynasty?.teams || currentDynasty?.customTeams
     const data = await readScoringSummaryFromSheet(null, teams, { rows: splitTsv(text) })
+    if (!meta.removed.length) requireImportRows(data)
     await onSave(data)
     handleClose()
   }
@@ -1476,6 +1479,20 @@ FINAL CHECK before you send
     setStatRows(parseTeamStatRows(text))
   }
 
+  // A pasted reply over the grid. Stats it leaves blank keep their value.
+  const applyPaste = (text) => {
+    const pasted = parseTeamStatRows(text)
+    if (pasted.every((r) => !r.away && !r.home)) {
+      setRawText(text)
+      setShowRaw(true)
+      toast.error('No stats could be read from that paste, so the table was not changed.')
+      return
+    }
+    const next = mergeTeamStatRows(statRows, pasted)
+    setStatRows(next)
+    setRawText(serializeTeamStatRows(next))
+  }
+
   // Edit one cell -> update the grid AND regenerate the raw text so the table
   // and the (optional) textarea never diverge.
   const editStatCell = (index, side, value) => {
@@ -1526,16 +1543,7 @@ FINAL CHECK before you send
         toast.error('Clipboard is empty. Copy the AI reply first.')
         return
       }
-      const pasted = parseTeamStatRows(text)
-      if (pasted.every((r) => !r.away && !r.home)) {
-        setRawText(text)
-        setShowRaw(true)
-        toast.error('No stats could be read from that paste, so the table was not changed. Check the text box.')
-        return
-      }
-      const next = mergeTeamStatRows(statRows, pasted)
-      setStatRows(next)
-      setRawText(serializeTeamStatRows(next))
+      applyPaste(text)
     } catch {
       setShowRaw(true)
       toast.error('Could not read the clipboard. Tap the arrow and paste into the text box.')
@@ -1566,7 +1574,7 @@ FINAL CHECK before you send
       onClose()
     } catch (error) {
       console.error('Team stats paste import failed:', error)
-      toast.error('Could not import the stats. Check the values and try again.')
+      toast.error(error?.message || 'Could not import the stats. Check the values and try again.')
     } finally {
       setImporting(false)
     }
@@ -1934,6 +1942,7 @@ FINAL CHECK before you send
               <textarea
                 value={rawText}
                 onChange={(e) => applyRawText(e.target.value)}
+                onPaste={(e) => pasteWholeReply(e, applyPaste)}
                 placeholder={`Paste the AI's reply here. One line per stat: stat name, away value, home value, with a tab between each.`}
                 autoCorrect="off"
                 autoCapitalize="off"

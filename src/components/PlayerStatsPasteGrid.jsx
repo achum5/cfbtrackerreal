@@ -3,7 +3,9 @@ import Button from './ui/Button'
 import ComboboxCell from './ui/ComboboxCell'
 import PasteEntrySteps from './ui/PasteEntrySteps'
 import { useToast } from './ui/Toast'
-import { splitTsv } from '../utils/tsvParse'
+import { splitTsvTolerant } from '../utils/tsvParse'
+import { pasteWholeReply } from '../utils/pasteGrid'
+import { parseStatCell } from '../utils/playerFieldNormalize'
 import {
   parseUnifiedBoxScoreRows,
   serializeUnifiedBoxScoreToTsv,
@@ -18,12 +20,6 @@ import { getPlayerStatsForTid } from '../utils/boxScoreHelpers'
 // textarea (behind the arrow) stays in sync both ways. Paste fills it, existing
 // stats pre-fill it, Import hands the same boxScore shape the sheet reader
 // produces to the parent's onSave.
-
-const coerce = (v) => {
-  const s = (v ?? '').toString().trim()
-  if (s === '') return null
-  return isNaN(Number(s)) ? s : Number(s)
-}
 
 export default function PlayerStatsPasteGrid({
   game,
@@ -95,11 +91,27 @@ export default function PlayerStatsPasteGrid({
 
   const countRows = (g) => sections.reduce((n, s) => n + (g[s.key]?.length || 0), 0)
 
+  const parseText = (text) => toGrid(parseUnifiedBoxScoreRows(splitTsvTolerant(text)))
+
   const applyRawText = (text) => {
-    const g = toGrid(parseUnifiedBoxScoreRows(splitTsv(text)))
     setRawText(text)
-    setGrid(g)
-    return countRows(g)
+    setGrid(parseText(text))
+  }
+
+  // A pasted reply fills the categories it has players for and leaves the
+  // others as they are.
+  const applyPaste = (text) => {
+    const pasted = parseText(text)
+    if (countRows(pasted) === 0) {
+      setRawText(text)
+      setShowRaw(true)
+      toast.error("No players could be read from that paste, so the tables were not changed. Each category needs its header row (Player Name, …).")
+      return
+    }
+    syncFromGrid(sections.reduce((acc, s) => {
+      acc[s.key] = pasted[s.key].length > 0 ? pasted[s.key] : grid[s.key]
+      return acc
+    }, {}))
   }
 
   const editCell = (sectionKey, rowIdx, fieldKey, value) => {
@@ -130,13 +142,7 @@ export default function PlayerStatsPasteGrid({
         toast.error('Clipboard came back empty. Paste the AI reply into the text box below.')
         return
       }
-      const rows = applyRawText(text)
-      if (rows === 0) {
-        // Clipboard had text but nothing parsed — don't fail silently (the grid
-        // would just look blank). Surface the raw text so the user can fix it.
-        setShowRaw(true)
-        toast.error("Couldn't read any players from that paste. Make sure each category keeps its header row (Player Name, …) and the columns are tab-separated.")
-      }
+      applyPaste(text)
     } catch {
       setShowRaw(true)
       toast.error('Could not read the clipboard. Tap the arrow and paste into the text box.')
@@ -151,7 +157,7 @@ export default function PlayerStatsPasteGrid({
           const entry = { playerName: (row.playerName ?? '').toString().trim() }
           s.fieldKeys.forEach((fk, idx) => {
             if (idx === 0) return
-            entry[fk] = coerce(row[fk])
+            entry[fk] = parseStatCell(row[fk])
           })
           return entry
         })
@@ -173,7 +179,7 @@ export default function PlayerStatsPasteGrid({
       onClose()
     } catch (error) {
       console.error('Player stats paste import failed:', error)
-      toast.error('Could not import the stats. Check the values and try again.')
+      toast.error(error?.message || 'Could not import the stats. Check the values and try again.')
     } finally {
       setImporting(false)
     }
@@ -202,6 +208,7 @@ export default function PlayerStatsPasteGrid({
         <textarea
           value={rawText}
           onChange={(e) => applyRawText(e.target.value)}
+          onPaste={(e) => pasteWholeReply(e, applyPaste)}
           placeholder="Paste the AI's reply here. Each category has a banner, a header row, then one line per player."
           autoCorrect="off"
           autoCapitalize="off"

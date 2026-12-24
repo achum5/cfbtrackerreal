@@ -1,7 +1,7 @@
 import { useState, useMemo, useEffect, useRef } from 'react'
 import Button from './Button'
 import { useToast } from './Toast'
-import { parsePastedGrid, serializeGrid, isBlankRow } from '../../utils/pasteGrid'
+import { parsePastedGrid, pasteWholeReply, serializeGrid, isBlankRow } from '../../utils/pasteGrid'
 import { uploadImage } from '../../utils/imageUpload'
 import ComboboxCell from './ComboboxCell'
 import PasteEntrySteps from './PasteEntrySteps'
@@ -503,18 +503,11 @@ export default function LocalDataEntry({
           <textarea
             value={text}
             onChange={(e) => applyText(e.target.value)}
-            // A multi-line paste is a whole AI reply: it replaces the box, the
-            // same as the Paste button, instead of landing at the cursor. The
-            // app sends people here when it can't read the clipboard (common
-            // on phones), and a box pre-filled with the current data (or the
-            // All-Americans' 25 position rows) kept that ABOVE the reply, so
-            // the import read the old rows and saved nothing new.
-            onPaste={(e) => {
-              const clip = e.clipboardData?.getData('text') || ''
-              if (clip.split(/\r?\n/).filter((l) => l.trim()).length < 2) return
-              e.preventDefault()
-              applyText(clip)
-            }}
+            // The app sends people here when it can't read the clipboard
+            // (common on phones), and a box pre-filled with the current data
+            // (or the All-Americans' 25 position rows) kept that ABOVE the
+            // reply, so the import read the old rows and saved nothing new.
+            onPaste={(e) => pasteWholeReply(e, applyText)}
             placeholder="Paste the AI's TSV reply here."
             autoCorrect="off"
             autoCapitalize="off"
