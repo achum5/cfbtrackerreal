@@ -12,6 +12,7 @@ import {
 import { saveGamesToSubcollection } from '../services/dynastyService'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { POLL_COLUMNS, normalizePollRows, pollGridText, pollPromptStructure } from '../utils/pollRows'
 import { buildAIPrompt } from '../utils/aiPrompt'
 import { getTeamNameOptions, getTeamNameLabel, getTeamNameAliases } from '../data/teamRegistry'
 
@@ -24,8 +25,11 @@ import {
   applyTop25SheetDiff,
   buildTop25Diff,
   syncGameRanksFromRankByWeek,
+  carryPreseasonEdits,
   affectedYearWeeksFromTop25Diff,
-  derivePreseasonPollFromTeams,
+  derivePollFromTeams,
+  currentPollSlot,
+  RANK_SLOT,
 } from '../context/DynastyContext'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from './ui/Toast'
@@ -78,11 +82,12 @@ export default function Top25SheetModal({ isOpen, onClose }) {
   const [useLocal, setUseLocal] = useState(true)
   const weekOptions = useMemo(() => getTop25WeekOptions(), [])
   const targetYear = Number(currentDynasty?.currentYear)
-  // Default the picker to the dynasty's current in-season week (1–16); else Preseason.
+  // Open on the poll the game is showing now (Conf Championship and bowl weeks
+  // included), so a paste lands where the Top 25 page looks for it.
   const defaultWeekKey = useMemo(() => {
-    const cw = Number(currentDynasty?.currentWeek)
-    return Number.isFinite(cw) && cw >= 1 && cw <= 16 ? cw : 0
-  }, [currentDynasty?.currentWeek])
+    const slot = currentPollSlot(currentDynasty)
+    return weekOptions.some((o) => o.key === slot) ? slot : 0
+  }, [currentDynasty, weekOptions])
   const [selectedWeek, setSelectedWeek] = useState(0)
   const selectedWeekLabel = useMemo(
     () => weekOptions.find((o) => o.key === selectedWeek)?.label || `Week ${selectedWeek}`,
@@ -106,25 +111,7 @@ export default function Top25SheetModal({ isOpen, onClose }) {
   // AI emits abbreviations the parser can resolve to tids.
   const aiPrompt = useMemo(() => buildAIPrompt({
     title: `${targetYear} Top 25 — ${selectedWeekLabel}`,
-    structure: `Output the Top 25 poll for ONE week: ${targetYear}, ${selectedWeekLabel}.
-
-═══════════════════════════════════════════════════════════
-CRITICAL RULES — read before anything else
-═══════════════════════════════════════════════════════════
-1. EXACTLY 2 tab-separated fields per line: Rank<TAB>Team name.
-2. Rank is an integer 1–25, in ascending order (1 first). Output at most 25 lines.
-3. Team is an team name from the list at the bottom — NEVER a full name or nickname.
-4. Each team name appears AT MOST ONCE. Omit any rank you cannot see — never guess.
-5. NO header row, NO commentary inside the data, NO commas.
-
-═══════════════════════════════════════════════════════════
-REQUIRED OUTPUT FORMAT
-═══════════════════════════════════════════════════════════
-=== TOP 25 ===
-1\\t<Rank 1 name>
-2\\t<Rank 2 name>
-…
-25\\t<Rank 25 name>`,
+    structure: pollPromptStructure(`${targetYear}, ${selectedWeekLabel}`),
     includeTeamMap: true,
     dynastyTeams: currentDynasty?.teams,
   }), [targetYear, selectedWeekLabel, currentDynasty?.teams])
@@ -154,12 +141,7 @@ REQUIRED OUTPUT FORMAT
     // including empty slots like #15 — shows up as an editable row with its
     // rank pre-filled. Omitting empty ranks made them look "skipped" and left
     // no cell to type the team into. Blank team cells are ignored on save.
-    const lines = []
-    for (let r = 1; r <= 25; r++) {
-      const abbr = byRank.get(r)
-      lines.push(`${r}\t${abbr || ''}`)
-    }
-    return lines.join('\n')
+    return pollGridText((r) => byRank.get(r))
   }, [currentDynasty, targetYear, selectedWeek])
 
   // Track mobile breakpoint so we can swap the iframe for an
@@ -264,7 +246,7 @@ REQUIRED OUTPUT FORMAT
   // exact same guard → buildTop25Diff → confirm → apply pipeline. No sheet.
   const handleLocalImport = async (text) => {
     if (!currentDynasty) return
-    const result = parseTop25WeekLocal(splitTsv(text), currentDynasty, targetYear, selectedWeek)
+    const result = parseTop25WeekLocal(normalizePollRows(splitTsv(text)), currentDynasty, targetYear, selectedWeek)
     // Same guardrail as the sheet read: refuse to clear a full poll on empty input.
     const totals = result.yearTotals?.[targetYear]
     if (totals && totals.newCount === 0 && totals.oldCount >= 10) {
@@ -327,9 +309,10 @@ REQUIRED OUTPUT FORMAT
     if (!pendingSave || !currentDynasty) return
     setSyncing(true)
     try {
+      const diff = carryPreseasonEdits(currentDynasty.teams, pendingSave.diff)
       // In-memory compute (cheap) — needed for local React state.
-      const newTeams = applyTop25SheetDiff(currentDynasty, pendingSave.diff)
-      const affectedWeeks = affectedYearWeeksFromTop25Diff(pendingSave.diff)
+      const newTeams = applyTop25SheetDiff(currentDynasty, diff)
+      const affectedWeeks = affectedYearWeeksFromTop25Diff(diff)
       // syncGameRanksFromRankByWeek also keeps games[].team1Rank /
       // team2Rank in lockstep with rankByWeek so Game page + recap text
       // don't drift from the corrected Rankings page picture (root
@@ -353,7 +336,7 @@ REQUIRED OUTPUT FORMAT
         const base = { ...(currentDynasty.preseasonRankingsByYear || {}) }
         let changed = false
         for (const yr of preseasonYears) {
-          const derived = derivePreseasonPollFromTeams(newTeams, yr)
+          const derived = derivePollFromTeams(newTeams, yr, 0)
           const existing = base[yr] || base[String(yr)] || []
           // DATA-LOSS GUARD: never let a week-0 edit that derives an EMPTY poll
           // (e.g. teams.rankByWeek[0] stale/unloaded at save time) overwrite a
@@ -367,6 +350,20 @@ REQUIRED OUTPUT FORMAT
         // Only write when something actually changed — avoids re-writing the
         // whole map (and touching every year's season doc) for a no-op.
         if (changed) preseasonPatch = base
+      }
+
+      // The Final Poll lives in two places as well: finalPollsByYear is what the
+      // Top 25 page opens on once it exists. Without this, an edit made here was
+      // saved but the page kept showing the old Final Poll.
+      const finalYears = Object.entries(affectedWeeks)
+        .filter(([, weeks]) => weeks?.has?.(RANK_SLOT.FINAL))
+        .map(([yr]) => Number(yr))
+      let finalPatch = null
+      for (const yr of finalYears) {
+        const media = derivePollFromTeams(newTeams, yr, RANK_SLOT.FINAL)
+        if (media.length === 0) continue // same guard as above
+        const base = finalPatch || { ...(currentDynasty.finalPollsByYear || {}) }
+        finalPatch = { ...base, [yr]: { coaches: [], ...(base[yr] || {}), media } }
       }
 
       const isCloud = currentDynasty.storageType === 'cloud'
@@ -388,7 +385,7 @@ REQUIRED OUTPUT FORMAT
         //     with deleteOrphans:false so it doesn't enumerate the entire
         //     subcollection or rewrite untouched games
         const teamPathUpdates = {}
-        for (const [tidKey, byYear] of Object.entries(pendingSave.diff || {})) {
+        for (const [tidKey, byYear] of Object.entries(diff || {})) {
           if (!byYear || typeof byYear !== 'object') continue
           for (const [yearKey, weekUpdates] of Object.entries(byYear)) {
             if (!weekUpdates || typeof weekUpdates !== 'object') continue
@@ -423,6 +420,7 @@ REQUIRED OUTPUT FORMAT
         const stateUpdates = { ...teamPathUpdates }
         if (changedGames.length > 0) stateUpdates.games = newGames
         if (preseasonPatch) stateUpdates.preseasonRankingsByYear = preseasonPatch
+        if (finalPatch) stateUpdates.finalPollsByYear = finalPatch
         if (Object.keys(stateUpdates).length > 0) {
           await updateDynasty(currentDynasty.id, stateUpdates, { skipGamesSubcollection: true })
         }
@@ -435,6 +433,7 @@ REQUIRED OUTPUT FORMAT
           updatePayload.games = newGames
         }
         if (preseasonPatch) updatePayload.preseasonRankingsByYear = preseasonPatch
+        if (finalPatch) updatePayload.finalPollsByYear = finalPatch
         await updateDynasty(currentDynasty.id, updatePayload)
       }
 
@@ -541,7 +540,8 @@ REQUIRED OUTPUT FORMAT
                 onCancel={onClose}
                 importLabel="Preview changes"
                 initialText={initialTop25Text}
-                columns={['Rank', 'Team']}
+                columns={POLL_COLUMNS}
+                normalizeRows={normalizePollRows}
                 comboboxColumns={{ 'Team': teamAbbrs }}
                 comboboxAliases={getTeamNameAliases(currentDynasty?.teams)}
               />

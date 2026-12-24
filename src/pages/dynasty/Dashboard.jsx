@@ -4,7 +4,7 @@ import { LAST_REGULAR_SEASON_WEEK, CONF_CHAMP_WEEK_SLOT, regularSeasonWeekOption
 import { preserveHeismanVideo, stripVideoUrl } from '../../utils/heismanVideo'
 import { saveWeeklyGamesChanges } from '../../services/dynastyService'
 import { Link, useParams, useNavigate, useLocation } from 'react-router-dom'
-import { useDynasty, getCurrentSchedule, getScheduleWithGameData, getCurrentRoster, getCurrentPreseasonSetup, getCurrentTeamRatings, getCurrentCoachingStaff, getCurrentGoogleSheet, findCurrentTeamGame, getCurrentTeamGames, GAME_TYPES, getGamesByType, getCurrentCustomConferences, MOVEMENT_TYPES, createMovement, getUserGamePerspective, isTeamInGame, getTeamGamePerspective, isFirstYearOnTeam, getCurrentTeamRecord, getTeamRecord, getCurrentTeamRanking, getTeamRanking, getEncourageTransfers, getRecruitingCommitments, buildRecruitingCommitmentUpdate, getConferenceChampionshipData, createOrUpdateCFPGameShells, createOrUpdateBowlGameShell, getUserCFPGameStatus, getCFPRoundDisplayName, propagateCFPWinner, findUserCFPGameShell, isPlayerOnRoster, getPlayerClassForYear, lookupByTeamYear, getTeamConferenceForDynasty, CLASS_PROGRESSION } from '../../context/DynastyContext'
+import { useDynasty, getCurrentSchedule, getScheduleWithGameData, getCurrentRoster, getCurrentPreseasonSetup, getCurrentTeamRatings, getCurrentCoachingStaff, getCurrentGoogleSheet, findCurrentTeamGame, getCurrentTeamGames, GAME_TYPES, getGamesByType, getCurrentCustomConferences, MOVEMENT_TYPES, createMovement, getUserGamePerspective, isTeamInGame, getTeamGamePerspective, isFirstYearOnTeam, getCurrentTeamRecord, getTeamRecord, getCurrentTeamRanking, getTeamRanking, getEncourageTransfers, getRecruitingCommitments, buildRecruitingCommitmentUpdate, getConferenceChampionshipData, createOrUpdateCFPGameShells, createOrUpdateBowlGameShell, getUserCFPGameStatus, getCFPRoundDisplayName, propagateCFPWinner, findUserCFPGameShell, isPlayerOnRoster, getPlayerClassForYear, lookupByTeamYear, getTeamConferenceForDynasty, CLASS_PROGRESSION, replacePoll, RANK_SLOT } from '../../context/DynastyContext'
 import { useAuth } from '../../context/AuthContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { useTeamColors } from '../../hooks/useTeamColors'
@@ -9283,59 +9283,15 @@ export default function Dashboard() {
         onClose={() => setShowFinalPollsModal(false)}
         onSave={async (polls) => {
           const year = currentDynasty.currentYear
-          const yearKey = String(year)
           const existingByYear = currentDynasty.finalPollsByYear || {}
 
-          // Mirror the saved media poll into each ranked team's
-          // rankByWeek[105] entry — that's the per-team-per-week
-          // store the Top 25 page + Edit-Rankings sheet read from.
-          // Clearing semantics: any team that USED to be in the
-          // prior media poll but isn't anymore gets its
-          // rankByWeek[105] entry removed too, so removing a team
-          // from the poll also drops them out of the Final column
-          // on the rankings sheet.
-          const oldMedia = existingByYear[year]?.media
-            || existingByYear[yearKey]?.media
-            || []
-          const oldTids = new Set(
-            (Array.isArray(oldMedia) ? oldMedia : [])
-              .map(e => e?.tid != null ? Number(e.tid) : null)
-              .filter(t => t != null)
-          )
-          const newTids = new Set()
-          const teamsCopy = { ...(currentDynasty.teams || {}) }
-          const writeRank = (tid, rank) => {
-            if (tid == null) return
-            const tidKey = String(tid)
-            const team = teamsCopy[tidKey] || teamsCopy[tid] || {}
-            const byYear = { ...(team.byYear || {}) }
-            const yearEntry = { ...(byYear[yearKey] || byYear[year] || {}) }
-            const rankByWeek = { ...(yearEntry.rankByWeek || {}) }
-            if (rank == null) {
-              delete rankByWeek[105]
-              delete rankByWeek['105']
-            } else {
-              rankByWeek[105] = rank
-            }
-            yearEntry.rankByWeek = rankByWeek
-            byYear[yearKey] = yearEntry
-            teamsCopy[tidKey] = { ...team, byYear }
-          }
-          const newMedia = polls?.media
-          if (Array.isArray(newMedia)) {
-            for (const e of newMedia) {
-              if (!e || typeof e.rank !== 'number') continue
-              if (e.tid == null) continue
-              const tidNum = Number(e.tid)
-              writeRank(tidNum, e.rank)
-              newTids.add(tidNum)
-            }
-          }
-          // Clear rankByWeek[105] for any tid that was in the OLD
-          // media poll but isn't in the new one.
-          for (const oldTid of oldTids) {
-            if (!newTids.has(oldTid)) writeRank(oldTid, null)
-          }
+          // Mirror the saved poll into every team's rankByWeek[105], the
+          // per-week store the Top 25 page reads. A team no longer in the poll
+          // is cleared there too.
+          const ranks = new Map((polls?.media || [])
+            .filter(e => e?.tid != null && typeof e.rank === 'number')
+            .map(e => [Number(e.tid), e.rank]))
+          const teamsCopy = replacePoll(currentDynasty.teams, Number(year), RANK_SLOT.FINAL, ranks)
 
           await updateDynasty(currentDynasty.id, {
             finalPollsByYear: {

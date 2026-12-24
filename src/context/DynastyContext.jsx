@@ -1676,6 +1676,25 @@ export function rankSlotForGame(game) {
   }
 }
 
+/**
+ * The slot of the poll the game is showing right now: what a Top 25 entered
+ * today belongs to. dynasty.currentWeek restarts at 1 in every phase, so on its
+ * own it named a regular-season week: a poll entered during the bowls was
+ * saved over Week 1's and never showed up as the current one.
+ */
+export function currentPollSlot(dynasty) {
+  const week = Number(dynasty?.currentWeek)
+  switch (dynasty?.currentPhase) {
+    case 'conference_championship': return RANK_SLOT.CCG
+    case 'postseason':
+      // Weeks 1–4 are the bowl weeks and the title game; 5 is the season recap.
+      return week >= 1 && week <= 4 ? RANK_SLOT.CCG + week : RANK_SLOT.FINAL
+    case 'offseason': return RANK_SLOT.FINAL
+    case 'preseason': return 0
+    default: return Number.isFinite(week) && week >= 0 ? week : 0
+  }
+}
+
 // Legacy CFP-round slots (101 = First Round … 104 = National Championship)
 // that some writers used for CFP game ranks. Folded onto the calendar slots
 // above at load by healCfpRankSlots; kept here so readers can still fall back
@@ -2571,88 +2590,54 @@ export function getTeamRankForWeek(dynasty, tidOrAbbr, year, week) {
 }
 
 /**
- * Migration: walk every stored game and seed each team's
- * rankByWeek map. Each game's stored team1Rank/team2Rank IS the
- * rank entering that game's week — no shift required, regardless of
- * whether the game was a user game or a CPU game. The save flow
- * (saveWeeklyScores + addGame/updateGame's applyGameRanksToTeams)
- * persists ranks consistently with this semantic, so the migration
- * just mirrors them straight into rankByWeek[gameWeek].
+ * Fill in polls that older versions stored only on the games, in
+ * preseasonRankingsByYear or in finalPollsByYear, then put each game's stored
+ * ranks in step with the polls. A game's team1Rank/team2Rank is the rank that
+ * team carried into it, so it belongs to the game's own slot, unshifted.
  *
- * Idempotent — gated on dynasty._rankByWeekMigratedV5. Re-running
- * (via a Danger Zone admin action) will overwrite existing rankByWeek
- * data with the freshly recomputed values.
+ * It only ever fills gaps. The flag below is set on the in-memory dynasty and
+ * nothing saves it, so this runs again on EVERY load, over polls the user has
+ * entered since. It used to write unconditionally: each reopening replaced
+ * Week 1's poll with the preseason poll and undid corrections wherever a game
+ * still held the old rank ("it is not updating the top 25"). So a week that
+ * already has a poll is left exactly as stored, and in any other week a team's
+ * own entry (an explicit null included) and a rank someone already holds win.
+ * That makes a second run a no-op.
  */
-export function migrateRanksToRankByWeek(dynasty, options = {}) {
+export function migrateRanksToRankByWeek(dynasty) {
   if (!dynasty || !Array.isArray(dynasty.games)) return dynasty
-  const { force = false } = options
-  // V5 of the migration: bumps from V4 to re-run with the corrected
-  // semantic. Earlier versions applied a +1 week shift to CPU games
-  // ("post-game → entering next week"), but the live save flow has
-  // since been pinned to write entering-week ranks directly. Running
-  // V4 on a post-fix dynasty would re-shift already-correct data and
-  // corrupt rankByWeek by one week for every CPU-game team. V5 drops
-  // the shift entirely so migration ↔ rebuild ↔ live save all use
-  // the same model: stored game rank = entering-week rank.
-  if (dynasty._rankByWeekMigratedV5 && !force) return dynasty
+  if (dynasty._rankByWeekMigratedV5) return dynasty
 
   const games = dynasty.games
   const teamsCopy = { ...(dynasty.teams || {}) }
 
-  // Helper: bump a single rank into a team-year's rankByWeek slot.
-  const writeRank = (tid, year, weekKey, rank) => {
-    if (tid == null || year == null || weekKey == null) return
+  const readSlots = (tid, year) => {
+    const t = teamsCopy[String(tid)]
+    return t?.byYear?.[String(year)]?.rankByWeek || null
+  }
+  const hasPoll = (year, week) => getRankPollIndex(dynasty, year).full.has(week)
+  // Ranks filled in below from a poll; the stored ones are in the poll index.
+  const filled = new Set()
+  const fillRank = (tid, year, week, rank, fromPoll) => {
+    if (tid == null || year == null || week == null) return
     if (typeof rank !== 'number' || rank < 1 || rank > 25) return
+    if (hasPoll(year, week)) return
+    const slots = readSlots(tid, year)
+    if (slots && String(week) in slots) return
+    const slotKey = `${year}|${week}|${rank}`
+    if (filled.has(slotKey) || getRankPollIndex(dynasty, year).weeks.get(week)?.has(rank)) return
+    if (fromPoll) filled.add(slotKey)
     const tidKey = String(tid)
     const yearKey = String(year)
-    const team = teamsCopy[tidKey] || teamsCopy[tid] || {}
-    const byYear = { ...(team.byYear || {}) }
-    const yearEntry = { ...(byYear[yearKey] || byYear[year] || {}) }
-    const rankByWeek = { ...(yearEntry.rankByWeek || {}) }
-    rankByWeek[weekKey] = rank
-    yearEntry.rankByWeek = rankByWeek
-    byYear[yearKey] = yearEntry
-    teamsCopy[tidKey] = { ...team, byYear }
+    const team = teamsCopy[tidKey] || {}
+    const yearEntry = team.byYear?.[yearKey] || {}
+    teamsCopy[tidKey] = {
+      ...team,
+      byYear: { ...(team.byYear || {}), [yearKey]: { ...yearEntry, rankByWeek: { ...(slots || {}), [week]: rank } } },
+    }
   }
 
-  // Determine each game's "week key" — regular weeks use the integer
-  // week; CC / CFP / bowls use 100+ to match getGameOrder() semantics
-  // and avoid collision with regular weeks.
-  // One slot numbering for every game — see rankSlotForGame. CFP rounds
-  // land on the bowl week they're played in (17–20), never on 101–104.
-  const weekKeyOf = (g) => rankSlotForGame(g)
-
-  // Single pass — every game's stored rank goes to rankByWeek[gameWeek]
-  // unshifted. The earlier two-pass user/CPU split existed to overlay
-  // user-game writes on top of shifted CPU-game writes; with the shift
-  // gone, both flavors target the same slot and the order doesn't matter.
-  for (const g of games) {
-    if (!g || g.year == null) continue
-    const wk = weekKeyOf(g)
-    if (wk == null) continue
-    const t1 = g.team1Tid != null ? Number(g.team1Tid) : null
-    const t2 = g.team2Tid != null ? Number(g.team2Tid) : null
-    const r1 = typeof g.team1Rank === 'number' ? g.team1Rank : null
-    const r2 = typeof g.team2Rank === 'number' ? g.team2Rank : null
-    if (t1 != null && r1 != null) writeRank(t1, g.year, wk, r1)
-    if (t2 != null && r2 != null) writeRank(t2, g.year, wk, r2)
-  }
-
-  // Seed week-0 / week-1 from preseason rankings so display lookups
-  // for early-season games don't return null when no game has been
-  // played yet.
-  // Preseason poll seeding is below (uses the loose tid resolver
-  // defined just before — handles legacy abbr-only entries that
-  // getTidFromAbbr alone can't always resolve).
-  const presByYear = dynasty.preseasonRankingsByYear || {}
-
-  // Seed week-105 ("Final Poll" — post-Natty rank) from existing
-  // finalPollsByYear data. Mirrors the per-team-per-week store with
-  // whatever the user already entered through the end-of-season
-  // recap flow, so the Top 25 page's "Final Poll" column and the
-  // Edit-Rankings sheet stay in sync without requiring a re-save.
-  //
-  // Aggressive tid resolution: legacy entries often have only an abbr
+  // Aggressive tid resolution: legacy poll entries often have only an abbr
   // (no tid). Try multiple paths to resolve every entry — explicit
   // tid → getTidFromAbbr → walk dynasty.teams for a case-insensitive
   // abbr match → walk dynasty.teams for a case-insensitive name match.
@@ -2678,57 +2663,43 @@ export function migrateRanksToRankByWeek(dynasty, options = {}) {
     }
     return null
   }
-  const finalPollsByYear = dynasty.finalPollsByYear || {}
-  for (const [year, polls] of Object.entries(finalPollsByYear)) {
-    const media = polls?.media
-    if (!Array.isArray(media)) continue
-    for (const e of media) {
-      const tid = resolveTidLoose(e)
-      if (tid == null) continue
-      if (typeof e.rank !== 'number') continue
-      writeRank(tid, year, 105, e.rank)
-    }
-  }
-  // Same loose resolution for preseason polls — also legacy data
-  // that might predate the tid-everywhere migration.
-  for (const [year, polls] of Object.entries(presByYear)) {
-    if (!Array.isArray(polls)) continue
-    for (const p of polls) {
-      const tid = resolveTidLoose(p)
-      if (tid == null) continue
-      if (typeof p.rank !== 'number') continue
-      writeRank(tid, year, 0, p.rank)
-      writeRank(tid, year, 1, p.rank)
-    }
+  const fillFromPoll = (year, week, entries) => {
+    if (!Array.isArray(entries)) return
+    for (const e of entries) fillRank(resolveTidLoose(e), year, week, e?.rank, true)
   }
 
-  // Now that rankByWeek is fully populated, rewrite every game's
-  // team1Rank/team2Rank to the team's ENTERING rank for that game's
-  // week. After this rewrite, every game record's stored rank IS the
-  // rank during the game — no further derivation needed at read time.
-  const readEntering = (tid, year, week) => {
-    if (tid == null || year == null || week == null) return null
-    const t = teamsCopy[String(tid)] || teamsCopy[tid]
-    const rbw = t?.byYear?.[String(year)]?.rankByWeek ?? t?.byYear?.[year]?.rankByWeek
-    if (!rbw) return null
-    const v = rbw[week] ?? rbw[String(week)]
-    if (typeof v !== 'number' || v < 1 || v > 25) return null
-    return v
+  for (const [year, polls] of Object.entries(dynasty.finalPollsByYear || {})) {
+    fillFromPoll(year, RANK_SLOT.FINAL, polls?.media)
   }
+  const preseasonPolls = Object.entries(dynasty.preseasonRankingsByYear || {})
+  for (const [year, poll] of preseasonPolls) fillFromPoll(year, 0, poll)
+
+  for (const g of games) {
+    if (!g || g.year == null) continue
+    const week = rankSlotForGame(g)
+    if (week == null) continue
+    if (g.team1Tid != null) fillRank(Number(g.team1Tid), g.year, week, g.team1Rank)
+    if (g.team2Tid != null) fillRank(Number(g.team2Tid), g.year, week, g.team2Rank)
+  }
+
+  // Until a Week 1 poll is entered, the preseason poll is the one in force.
+  for (const [year, poll] of preseasonPolls) fillFromPoll(year, 1, poll)
+
+  // Put each game's stored ranks in step with its week's poll. A team with no
+  // entry that week keeps whatever its game says.
   const rewrittenGames = games.map(g => {
     if (!g || g.year == null) return g
-    const wk = weekKeyOf(g)
-    if (wk == null) return g
+    const week = rankSlotForGame(g)
+    if (week == null) return g
     let next = g
-    if (g.team1Tid != null) {
-      const r = readEntering(Number(g.team1Tid), g.year, wk)
-      const stored = typeof g.team1Rank === 'number' ? g.team1Rank : null
-      if (r !== stored) next = { ...next, team1Rank: r }
-    }
-    if (g.team2Tid != null) {
-      const r = readEntering(Number(g.team2Tid), g.year, wk)
-      const stored = typeof g.team2Rank === 'number' ? g.team2Rank : null
-      if (r !== stored) next = { ...next, team2Rank: r }
+    for (const [tidField, rankField] of [['team1Tid', 'team1Rank'], ['team2Tid', 'team2Rank']]) {
+      if (g[tidField] == null) continue
+      const slots = readSlots(Number(g[tidField]), g.year)
+      if (!slots || !(String(week) in slots)) continue
+      const v = slots[week]
+      const rank = typeof v === 'number' && v >= 1 && v <= 25 ? v : null
+      const stored = typeof g[rankField] === 'number' ? g[rankField] : null
+      if (rank !== stored) next = { ...next, [rankField]: rank }
     }
     return next
   })
@@ -2745,17 +2716,95 @@ export function migrateRanksToRankByWeek(dynasty, options = {}) {
 }
 
 /**
+ * Move postseason polls stored under an old slot numbering onto the current one
+ * (RANK_SLOT). Two leftovers:
+ *   - The oldest numbering had Conf Champ at 15 and the bowl weeks at 16–19,
+ *     one below today's.
+ *   - A "CC" sheet column once filed the Conf Champ poll under slot 100.
+ *
+ * Like every load-time clean-up here its flag is never saved, so it sees polls
+ * already on the current numbering on every load. It used to move them all up
+ * one regardless: a Bowl Week 1 poll reopened as Bowl Week 2, then Bowl Week 3.
+ * So a season only moves when its own postseason games say so: their stored
+ * ranks match the slot BELOW theirs more often than their own. Without that
+ * proof the one safe move is a poll at 15 with nothing at 16, in a season with
+ * no Week 15 games. Pure and a fixed point; returns the same object when
+ * nothing moves.
+ */
+export function healPostseasonPollSlots(dynasty) {
+  const teams = dynasty?.teams
+  if (!teams || typeof teams !== 'object') return dynasty
+
+  const heldSlotsByYear = new Map()
+  for (const team of Object.values(teams)) {
+    for (const [year, yd] of Object.entries(team?.byYear || {})) {
+      for (const [slot, rank] of Object.entries(yd?.rankByWeek || {})) {
+        if (typeof rank !== 'number' || !((slot >= 15 && slot <= 19) || slot === '100')) continue
+        if (!heldSlotsByYear.has(year)) heldSlotsByYear.set(year, new Set())
+        heldSlotsByYear.get(year).add(Number(slot))
+      }
+    }
+  }
+  if (heldSlotsByYear.size === 0) return dynasty
+
+  const evidence = new Map() // year -> { own, below, week15 }
+  for (const g of dynasty.games || []) {
+    if (!g || !heldSlotsByYear.has(String(g.year))) continue
+    const slot = rankSlotForGame(g)
+    if (slot == null || slot < 15 || slot > 20) continue
+    const e = evidence.get(String(g.year)) || { own: 0, below: 0, week15: false }
+    evidence.set(String(g.year), e)
+    if (slot === 15) { e.week15 = true; continue }
+    for (const [tid, rank] of [[g.team1Tid, g.team1Rank], [g.team2Tid, g.team2Rank]]) {
+      if (tid == null || typeof rank !== 'number') continue
+      const slots = teams[tid]?.byYear?.[g.year]?.rankByWeek
+      if (slots?.[slot] === rank) e.own += 1
+      if (slots?.[slot - 1] === rank) e.below += 1
+    }
+  }
+
+  // year -> [from, to] moves, highest first so nothing is overwritten.
+  const movesByYear = new Map()
+  for (const [year, held] of heldSlotsByYear) {
+    const { own = 0, below = 0, week15 = false } = evidence.get(year) || {}
+    const moves = []
+    if (!week15 && below > own) moves.push([19, 20], [18, 19], [17, 18], [16, 17], [15, 16])
+    else if (!week15 && held.has(15) && !held.has(16)) moves.push([15, 16])
+    if (held.has(100)) moves.push([100, 16])
+    if (moves.length > 0) movesByYear.set(year, moves)
+  }
+  if (movesByYear.size === 0) return dynasty
+
+  const nextTeams = {}
+  for (const [tidKey, team] of Object.entries(teams)) {
+    let byYear = team?.byYear
+    for (const [year, moves] of movesByYear) {
+      const slots = team?.byYear?.[year]?.rankByWeek
+      if (!slots || !moves.some(([from]) => from in slots)) continue
+      const next = { ...slots }
+      for (const [from, to] of moves) {
+        if (!(from in next)) continue
+        // The old "CC" column never beats a poll already at the real slot.
+        if (from !== 100 || next[to] == null) next[to] = next[from]
+        delete next[from]
+      }
+      byYear = { ...byYear, [year]: { ...byYear[year], rankByWeek: next } }
+    }
+    nextTeams[tidKey] = byYear === team?.byYear ? team : { ...team, byYear }
+  }
+  return { ...dynasty, teams: nextTeams }
+}
+
+/**
  * Safe rebuild for already-migrated dynasties. Walks every game and
  * rewrites dynasty.teams[*].byYear[*].rankByWeek using each game's
  * CURRENT team1Rank/team2Rank — which after migration IS the entering
  * rank, no shift required. Re-applies preseason poll seeds at week 0/1
  * and final poll seeds at week 105.
  *
- * Why this exists: migrateRanksToRankByWeek's CPU-shift logic assumes
- * raw post-game-rank data. Running it twice corrupts everything (the
- * second pass shifts already-shifted entering ranks by +1). The Danger
- * Zone "Rebuild" button uses THIS function instead, which is safe to
- * run any number of times because it doesn't apply any shifts.
+ * The Danger Zone "Rebuild" button uses this one: it starts from nothing,
+ * where migrateRanksToRankByWeek only fills in what is missing. No shifts, so
+ * it is safe to run any number of times.
  */
 export function rebuildRankByWeekFromCurrentState(dynasty) {
   if (!dynasty) return dynasty?.teams || {}
@@ -2940,6 +2989,98 @@ export function applyTop25SheetDiff(dynasty, diff) {
 }
 
 /**
+ * The teams a newly entered poll pushes out of `week`: any team still holding a
+ * rank the new poll gives to someone else. Left in place, the old team and the
+ * new one shared the rank, and the Top 25 page kept showing the old one.
+ *
+ * `ranks` is Map<tid, rank>. `unranked` lists teams the entry shows WITHOUT a
+ * rank; those are only believed when the entry looks like a whole poll, since
+ * an AI reply can also just leave the ranks out.
+ */
+export function teamsDroppedFromPoll(teams, year, week, ranks, unranked = new Set()) {
+  if (!ranks || ranks.size === 0) return []
+  const taken = new Set(ranks.values())
+  const wholePoll = ranks.size >= FULL_POLL_MIN
+  const dropped = []
+  for (const [key, team] of Object.entries(teams || {})) {
+    const tid = Number(key)
+    const rbw = team?.byYear?.[year]?.rankByWeek
+    const held = rbw?.[week]
+    if (typeof held !== 'number' || ranks.has(tid)) continue
+    if (taken.has(held) || (wholePoll && unranked.has(tid))) dropped.push(tid)
+  }
+  return dropped
+}
+
+function writePoll(teams, year, week, ranks, droppedTids) {
+  const next = { ...(teams || {}) }
+  const write = (tid, rank) => {
+    const team = next[tid] || {}
+    const byYear = { ...(team.byYear || {}) }
+    byYear[year] = { ...(byYear[year] || {}), rankByWeek: { ...(byYear[year]?.rankByWeek || {}), [week]: rank } }
+    next[tid] = { ...team, byYear }
+  }
+  // null, not a deleted key: cloud saves merge, so a missing key left the old
+  // rank on the server and it came back on the next load.
+  for (const tid of droppedTids) write(tid, null)
+  for (const [tid, rank] of ranks) write(tid, rank)
+  return next
+}
+
+/**
+ * `teams` with one week's poll entered from an import that may be partial: the
+ * new ranks written, and the teams they push out marked unranked.
+ */
+export function enterPollRanks(teams, year, week, ranks, unranked) {
+  return writePoll(teams, year, week, ranks, teamsDroppedFromPoll(teams, year, week, ranks, unranked))
+}
+
+/** `teams` with `ranks` (Map<tid, rank>) as the WHOLE poll for that week. */
+export function replacePoll(teams, year, week, ranks) {
+  const gone = Object.entries(teams || {})
+    .filter(([key, team]) => typeof team?.byYear?.[year]?.rankByWeek?.[week] === 'number' && !ranks.has(Number(key)))
+    .map(([key]) => Number(key))
+  return writePoll(teams, year, week, ranks, gone)
+}
+
+// Whether a year's Week 1 poll is just its preseason poll, the way loading fills
+// it in until a Week 1 poll is entered (migrateRanksToRankByWeek).
+function week1IsPreseason(teams, year) {
+  let ranked = 0
+  for (const team of Object.values(teams || {})) {
+    const slots = team?.byYear?.[year]?.rankByWeek
+    const pre = typeof slots?.[0] === 'number' ? slots[0] : null
+    if (pre !== (typeof slots?.[1] === 'number' ? slots[1] : null)) return false
+    if (pre != null) ranked += 1
+  }
+  return ranked > 0
+}
+
+/**
+ * `teams` with `ranks` as the whole preseason poll. A Week 1 poll that was only
+ * a copy of the old one follows it; an entered Week 1 poll stays.
+ */
+export function replacePreseasonPoll(teams, year, ranks) {
+  const next = replacePoll(teams, year, 0, ranks)
+  return week1IsPreseason(teams, year) ? replacePoll(next, year, 1, ranks) : next
+}
+
+/** The same for a Top 25 sheet diff: { [tid]: { [year]: { [week]: rank|null } } }. */
+export function carryPreseasonEdits(teams, diff) {
+  const weeksByYear = affectedYearWeeksFromTop25Diff(diff)
+  const years = Object.keys(weeksByYear)
+    .filter((yr) => weeksByYear[yr].has(0) && !weeksByYear[yr].has(1) && week1IsPreseason(teams, yr))
+  if (years.length === 0) return diff
+  return Object.fromEntries(Object.entries(diff).map(([tid, byYear]) => {
+    const next = { ...byYear }
+    for (const yr of years) {
+      if (next[yr] && 0 in next[yr]) next[yr] = { ...next[yr], 1: next[yr][0] }
+    }
+    return [tid, next]
+  }))
+}
+
+/**
  * Sync games[].team1Rank/team2Rank to match the canonical rankByWeek
  * snapshot in `teams`. Walks every game whose (year, week) appears in
  * the affected map and rewrites its stored ranks from rankByWeek.
@@ -2951,8 +3092,8 @@ export function applyTop25SheetDiff(dynasty, diff) {
  * "putting the last week ranking" trace back to this divergence.
  *
  * `affectedYears`: { [year]: Set<weekNumber> } — only games at these
- * (year, week) coordinates get touched. CFP/bowl/CC week keys (>=100)
- * pass through; the helper walks the integer week coords only.
+ * (year, week) coordinates get touched. Weeks are rank slots, so an edited
+ * bowl-week poll reaches the bowl games (whose own week is the text 'Bowl').
  *
  * Returns the new games array. Pure / immutable.
  */
@@ -2973,10 +3114,10 @@ export function syncGameRanksFromRankByWeek(games, teams, affectedYears) {
 
   let mutated = false
   const next = games.map(g => {
-    if (!g || g.year == null || g.week == null) return g
+    if (!g || g.year == null) return g
     const yr = Number(g.year)
-    const wk = Number(g.week)
-    if (!Number.isFinite(yr) || !Number.isFinite(wk)) return g
+    const wk = rankSlotForGame(g)
+    if (!Number.isFinite(yr) || wk == null) return g
     const weeks = affectedYears[yr] || affectedYears[String(yr)]
     if (!weeks || !weeks.has(wk)) return g
 
@@ -3050,7 +3191,7 @@ export function affectedYearWeeksFromTop25Diff(diff) {
  * This lets that editor rebuild the array form from rankByWeek[0] and keep the
  * two in lockstep.
  */
-export function derivePreseasonPollFromTeams(teams, year) {
+export function derivePollFromTeams(teams, year, week) {
   const out = []
   if (!teams || typeof teams !== 'object') return out
   const yearNum = Number(year)
@@ -3059,8 +3200,7 @@ export function derivePreseasonPollFromTeams(teams, year) {
     if (!team) continue
     const rbw = team.byYear?.[yearNum]?.rankByWeek ?? team.byYear?.[yearStr]?.rankByWeek
     if (!rbw) continue
-    const v = rbw[0] ?? rbw['0']
-    const n = Number(v)
+    const n = Number(rbw[week])
     if (!Number.isFinite(n) || n < 1 || n > 25) continue
     out.push({ rank: n, team: team.abbr || null, tid: team.tid != null ? Number(team.tid) : null })
   }
@@ -8774,101 +8914,6 @@ export function DynastyProvider({ children }) {
         migrated = touched ? next : { ...migrated, _week15MigratedV2: true }
       }
 
-      // Collapse phantom rankByWeek slot 100 into the canonical CCG-week
-      // slot 15. The Top 25 sheet schema used to expose BOTH a "Week 15"
-      // column (slot 15) AND a "CC" column (slot 100) — only slot 15 was
-      // ever written to by code, but users who typed CCG-week rankings
-      // into the "CC" column stranded data at slot 100 where nothing
-      // else in the app reads it. After the schema simplification that
-      // drops slot 100 from TOP25_WEEK_KEYS, that stray data needs to
-      // land at slot 15 so the Rankings page and getTeamRanking see it.
-      // Conflict policy: existing slot-15 data wins (the canonical slot
-      // is authoritative); slot-100-only entries fall through.
-      // Idempotent — gated by _rankSlot100MigratedV1.
-      if (!migrated._rankSlot100MigratedV1) {
-        let touched = false
-        const teamsObj = migrated.teams || {}
-        const nextTeams = {}
-        for (const [tidKey, team] of Object.entries(teamsObj)) {
-          if (!team?.byYear) {
-            nextTeams[tidKey] = team
-            continue
-          }
-          let teamTouched = false
-          const nextByYear = {}
-          for (const [yearKey, yearEntry] of Object.entries(team.byYear)) {
-            const rbw = yearEntry?.rankByWeek
-            if (!rbw || !(100 in rbw || '100' in rbw)) {
-              nextByYear[yearKey] = yearEntry
-              continue
-            }
-            const slot100 = rbw[100] ?? rbw['100']
-            const slot15 = rbw[15] ?? rbw['15']
-            const nextRbw = { ...rbw }
-            delete nextRbw[100]
-            delete nextRbw['100']
-            if (slot15 == null && typeof slot100 === 'number') {
-              nextRbw[15] = slot100
-            }
-            nextByYear[yearKey] = { ...yearEntry, rankByWeek: nextRbw }
-            teamTouched = true
-          }
-          nextTeams[tidKey] = teamTouched ? { ...team, byYear: nextByYear } : team
-          if (teamTouched) touched = true
-        }
-        migrated = touched
-          ? { ...migrated, teams: nextTeams, _rankSlot100MigratedV1: true }
-          : { ...migrated, _rankSlot100MigratedV1: true }
-      }
-
-      // Adding a real regular-season Week 15 pushed every postseason rankByWeek
-      // slot up by one: Conf Champ 15→16, Bowl Week 1 16→17, Bowl Week 2 17→18,
-      // Bowl Week 3/Semis 18→19, Natl Champ 19→20. Shift any stored rank data so
-      // the freed slot 15 can hold the new Week 15 poll. Regular weeks 0–14 and
-      // CFP slots (101–105) are untouched. Shift in DESCENDING order so a
-      // destination is never clobbered before it's moved (slot 20 was unused).
-      // Runs AFTER the slot-100 collapse (which lands CCG data at slot 15).
-      // Idempotent — gated by _week15RankShiftV1.
-      if (!migrated._week15RankShiftV1) {
-        const teamsObj = migrated.teams || {}
-        let touched = false
-        const nextTeams = {}
-        for (const [tidKey, team] of Object.entries(teamsObj)) {
-          if (!team?.byYear) { nextTeams[tidKey] = team; continue }
-          let teamTouched = false
-          const nextByYear = {}
-          for (const [yearKey, yearEntry] of Object.entries(team.byYear)) {
-            const rbw = yearEntry?.rankByWeek
-            const has = (k) => rbw && (k in rbw || String(k) in rbw)
-            // The CC/bowl rank slots span 15–19 (CC=15, BW1=16, BW2=17, BW3/Semis=18,
-            // NatChamp=19 — bowl modals offer all of these; older CPU-game writes
-            // also populated 18). They ALL shift up one (→16–20). CFP poll slots
-            // (101–105) and regular weeks 0–14 are untouched. Slot 20 was unused.
-            if (!rbw || ![15, 16, 17, 18, 19].some(has)) {
-              nextByYear[yearKey] = yearEntry
-              continue
-            }
-            const get = (k) => rbw[k] ?? rbw[String(k)]
-            const v15 = get(15), v16 = get(16), v17 = get(17), v18 = get(18), v19 = get(19)
-            const nextRbw = { ...rbw }
-            ;[15, 16, 17, 18, 19].forEach(k => { delete nextRbw[k]; delete nextRbw[String(k)] })
-            // Assign HIGH→LOW so no destination is overwritten before it's moved.
-            if (v19 != null) nextRbw[20] = v19
-            if (v18 != null) nextRbw[19] = v18
-            if (v17 != null) nextRbw[18] = v17
-            if (v16 != null) nextRbw[17] = v16
-            if (v15 != null) nextRbw[16] = v15
-            nextByYear[yearKey] = { ...yearEntry, rankByWeek: nextRbw }
-            teamTouched = true
-          }
-          nextTeams[tidKey] = teamTouched ? { ...team, byYear: nextByYear } : team
-          if (teamTouched) touched = true
-        }
-        migrated = touched
-          ? { ...migrated, teams: nextTeams, _week15RankShiftV1: true }
-          : { ...migrated, _week15RankShiftV1: true }
-      }
-
       // Apply stats migration if needed
       if (!migrated._statsMigrated) {
         migrated = migrateStatsToPlayers(migrated)
@@ -8940,22 +8985,6 @@ export function DynastyProvider({ children }) {
       // idempotent: derives from the full `name` via the same strip the frontend
       // already uses, and never touches `name`, so nothing changes on screen.
       try { if (migrated.teams) migrateTeamNameParts(migrated.teams) } catch (e) { console.error('[migrateTeamNameParts] skipped:', e) }
-
-      // Per-team-per-week ranks. Walks every stored game and seeds
-      // dynasty.teams[tid].byYear[year].rankByWeek so display sites
-      // can do a one-line lookup ("what's team T's rank entering
-      // Week N?") instead of deriving entering rank from a prior
-      // game's stored rank. User games' stored team1Rank/team2Rank
-      // are pre-game ranks (entering); CPU games' are post-game
-      // ranks (= entering next week). Migration handles both.
-      // Gate on the latest migration version so dynasties that ran
-      // older versions get re-migrated with the corrected semantic
-      // (V5 dropped the buggy CPU-game shift). Without bumping the
-      // gate flag, a V4-marked dynasty would skip the rerun and stay
-      // off-by-one for every CPU-game team.
-      if (!migrated._rankByWeekMigratedV5) {
-        migrated = migrateRanksToRankByWeek(migrated)
-      }
 
       // Collapse the offseason from the old 8-week layout to the new 7-week one.
       //   old wk8 (Conferences/Transfers) → new wk7 (same tasks)
@@ -9403,9 +9432,14 @@ export function DynastyProvider({ children }) {
       // one (pre-2026-09-08 writer). Keeps the canonical copy only.
       migrated = healDuplicateEncouragedMarkers(migrated)
 
+      // Poll clean-ups. They have to follow the fold above: a cloud dynasty's
+      // teams carry no polls until then, and these must see what is already
+      // stored to leave it alone.
       // Legacy CFP-round rank slots (101–104) → the bowl-week slots (17–20)
       // they were played in, so one poll lives in one slot.
       migrated = healCfpRankSlots(migrated)
+      migrated = healPostseasonPollSlots(migrated)
+      migrated = migrateRanksToRankByWeek(migrated)
 
       // ─── Versioned, PERSISTED migrations (src/migrations) ─────────────
       // Everything above is a read-time transform re-run on every load.
@@ -15093,43 +15127,27 @@ export function DynastyProvider({ children }) {
     const currentWeek = haveOverride ? overrideWeek : Number(dynasty.currentWeek)
     const haveCurrentWeek = Number.isFinite(currentWeek) && currentWeek > 0
 
-    const teamsCopy = { ...(dynasty.teams || {}) }
-    const writeRankByWeek = (tid, weekKey, rank) => {
-      if (tid == null || weekKey == null || typeof rank !== 'number' || rank < 1 || rank > 25) return
-      const tidKey = String(tid)
-      const team = teamsCopy[tidKey] || teamsCopy[tid] || {}
-      const byYear = { ...(team.byYear || {}) }
-      const yearKey = String(yearNum)
-      const yearEntry = { ...(byYear[yearKey] || byYear[yearNum] || {}) }
-      const rankByWeek = { ...(yearEntry.rankByWeek || {}) }
-      rankByWeek[weekKey] = rank
-      yearEntry.rankByWeek = rankByWeek
-      byYear[yearKey] = yearEntry
-      teamsCopy[tidKey] = { ...team, byYear }
+    // Every rank in this entry, and the teams it shows with none.
+    const enteredRanks = new Map()
+    const shownUnranked = new Set()
+    const enterRank = (tid, rank) => {
+      if (tid == null) return
+      if (typeof rank === 'number' && rank >= 1 && rank <= 25) enteredRanks.set(Number(tid), rank)
+      else shownUnranked.add(Number(tid))
     }
-    const readRankByWeek = (tid, weekKey) => {
-      if (tid == null || weekKey == null) return null
-      const t = teamsCopy[String(tid)] || teamsCopy[tid]
-      const rbw = t?.byYear?.[String(yearNum)]?.rankByWeek ?? t?.byYear?.[yearNum]?.rankByWeek
-      if (!rbw) return null
-      const v = rbw[weekKey] ?? rbw[String(weekKey)]
-      if (typeof v !== 'number' || v < 1 || v > 25) return null
-      return v
-    }
-
     // (1a) Played-team ranks → rankByWeek[currentWeek].
     if (haveCurrentWeek) {
       for (const g of newGamesArr) {
-        if (typeof g._team1CurrentWeekRank === 'number') writeRankByWeek(g.team1Tid, currentWeek, g._team1CurrentWeekRank)
-        if (typeof g._team2CurrentWeekRank === 'number') writeRankByWeek(g.team2Tid, currentWeek, g._team2CurrentWeekRank)
+        enterRank(g.team1Tid, g._team1CurrentWeekRank)
+        enterRank(g.team2Tid, g._team2CurrentWeekRank)
       }
       // (1a-user) The user's own game is excluded from newGamesArr (it has its
       // own entry flow), but its row's poll ranks still belong in the current
       // poll — otherwise the user's team is missing from the Top 25 after a
       // weekly-scores save (this is the "my team's rank spot went blank" bug).
       for (const r of userGameRankRows) {
-        if (typeof r.homeRank === 'number') writeRankByWeek(r.homeTid, currentWeek, r.homeRank)
-        if (typeof r.awayRank === 'number') writeRankByWeek(r.awayTid, currentWeek, r.awayRank)
+        enterRank(r.homeTid, r.homeRank)
+        enterRank(r.awayTid, r.awayRank)
       }
     }
 
@@ -15155,8 +15173,20 @@ export function DynastyProvider({ children }) {
         if (seenByeRanks.has(r)) continue
         if (playedTids.has(Number(entry.tid))) continue
         seenByeRanks.add(r)
-        writeRankByWeek(entry.tid, currentWeek, r)
+        enterRank(entry.tid, r)
       }
+    }
+    const teamsCopy = haveCurrentWeek
+      ? enterPollRanks(dynasty.teams, yearNum, currentWeek, enteredRanks, shownUnranked)
+      : { ...(dynasty.teams || {}) }
+    const readRankByWeek = (tid, weekKey) => {
+      if (tid == null || weekKey == null) return null
+      const t = teamsCopy[String(tid)] || teamsCopy[tid]
+      const rbw = t?.byYear?.[String(yearNum)]?.rankByWeek ?? t?.byYear?.[yearNum]?.rankByWeek
+      if (!rbw) return null
+      const v = rbw[weekKey] ?? rbw[String(weekKey)]
+      if (typeof v !== 'number' || v < 1 || v > 25) return null
+      return v
     }
 
     // (2) Each saved game stores the team's rank "during the game"
@@ -15342,12 +15372,16 @@ export function DynastyProvider({ children }) {
     // edits in a shared dynasty MERGE instead of overwriting the whole teams map
     // (last-write-wins). updateDynasty expands dot-notation for local storage and
     // passes it through as a Firestore field-path merge for cloud.
-    const updates = {}
+    const ranks = new Map()
     for (const { tid, rank } of rankings) {
       if (tid == null || typeof rank !== 'number' || rank < 1 || rank > 25) continue
-      updates[`teams.${tid}.byYear.${yearNum}.rankByWeek.${rankWeekNum}`] = rank
+      ranks.set(Number(tid), rank)
     }
-    if (!Object.keys(updates).length) return
+    if (!ranks.size) return
+    const slotPath = (tid) => `teams.${tid}.byYear.${yearNum}.rankByWeek.${rankWeekNum}`
+    const updates = {}
+    for (const tid of teamsDroppedFromPoll(dynasty.teams, yearNum, rankWeekNum, ranks)) updates[slotPath(tid)] = null
+    for (const [tid, rank] of ranks) updates[slotPath(tid)] = rank
 
     await updateDynasty(dynastyId, updates)
   }

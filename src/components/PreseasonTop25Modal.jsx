@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { useDynasty } from '../context/DynastyContext'
+import { useDynasty, replacePreseasonPoll } from '../context/DynastyContext'
 import { useToast } from './ui/Toast'
 import { useConfirm } from './ui/ConfirmDialog'
 import SheetModalHeader from './ui/SheetModalHeader'
@@ -21,6 +21,7 @@ import {
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { POLL_COLUMNS, normalizePollRows, pollGridText, pollPromptStructure } from '../utils/pollRows'
 import { getTeamNameOptions, getTeamNameLabel, getTeamNameAliases } from '../data/teamRegistry'
 
 const isMobileDevice = () => {
@@ -172,35 +173,23 @@ Sheet Row | Col A (PROTECTED, DO NOT OUTPUT) | Your output: Top 25 team
     dynastyTeams: currentDynasty?.teams,
   }), [yearNum, currentDynasty?.teams])
 
-  // Pre-fill the local grid with this year's saved preseason Top 25. This is a
-  // SINGLE-COLUMN, POSITION-BASED format: handleLocalImport reads rows[r][1] for
-  // r = 1..25 with the rank derived from line position (splitTsv drops blank
-  // lines). So the pre-fill can only round-trip when the saved poll is a
-  // CONTIGUOUS 1..N (no internal gaps). Abbr is derived from tid (mirroring
-  // createPreseasonRankingsSheet's seed: dynasty.teams[tid].abbr preferred,
-  // else e.team). When ranks are dense from 1, emit one team name per line in rank
-  // order; when ragged, leave the grid blank rather than mis-rank the pre-fill.
+  // The paste window's own prompt: rank and team on each line. The sheet prompt
+  // above asks for a blank line where a rank can't be read, and pasted text
+  // loses its blank lines, which moved every team below it up a rank.
+  const localAiPrompt = useMemo(() => buildAIPrompt({
+    title: `${yearNum} Preseason Top 25`,
+    structure: pollPromptStructure(`${yearNum}, Preseason`),
+    includeTeamMap: true,
+    dynastyTeams: currentDynasty?.teams,
+  }), [yearNum, currentDynasty?.teams])
+
+  // This year's saved preseason Top 25, one row for each rank.
   const initialText = useMemo(() => {
     const poll = currentDynasty?.preseasonRankingsByYear?.[yearNum]
-      || currentDynasty?.preseasonRankingsByYear?.[String(yearNum)]
-      || []
-    if (!Array.isArray(poll) || poll.length === 0) return ''
     const teams = currentDynasty?.teams || {}
-    const sorted = poll
-      .filter(e => e && typeof e.rank === 'number' && e.rank >= 1)
-      .map(e => {
-        const abbr = e.tid != null
-          ? (getTeamNameLabel(teams, e.tid) || e.team)
-          : e.team
-        return { rank: e.rank, abbr }
-      })
-      .filter(e => e.abbr)
-      .sort((a, b) => a.rank - b.rank)
-    if (sorted.length === 0) return ''
-    for (let i = 0; i < sorted.length; i++) {
-      if (sorted[i].rank !== i + 1) return ''
-    }
-    return sorted.map(e => String(e.abbr).toUpperCase()).join('\n')
+    const nameAt = new Map((Array.isArray(poll) ? poll : [])
+      .map((e) => [Number(e?.rank), (e?.tid != null && getTeamNameLabel(teams, e.tid)) || e?.team]))
+    return pollGridText((r) => nameAt.get(r))
   }, [currentDynasty?.preseasonRankingsByYear, currentDynasty?.teams, yearNum])
 
   const persistEntries = async (entries) => {
@@ -208,28 +197,8 @@ Sheet Row | Col A (PROTECTED, DO NOT OUTPUT) | Your output: Top 25 team
     const cur = currentDynasty.preseasonRankingsByYear || {}
     const nextPolls = { ...cur, [yearNum]: entries }
 
-    const teamsCopy = { ...(currentDynasty.teams || {}) }
-    const yearKey = String(yearNum)
-    const writeRank = (tid, rank) => {
-      if (tid == null) return
-      const tidKey = String(tid)
-      const team = teamsCopy[tidKey] || teamsCopy[tid] || {}
-      const byYear = { ...(team.byYear || {}) }
-      const yearEntry = { ...(byYear[yearKey] || byYear[yearNum] || {}) }
-      const rankByWeek = { ...(yearEntry.rankByWeek || {}) }
-      if (rank == null) { delete rankByWeek[0]; delete rankByWeek['0'] } else { rankByWeek[0] = rank }
-      yearEntry.rankByWeek = rankByWeek
-      byYear[yearKey] = yearEntry
-      teamsCopy[tidKey] = { ...team, byYear }
-    }
-    const oldEntries = cur[yearNum] || cur[String(yearNum)] || []
-    const newTids = new Set(entries.map(e => e.tid).filter(t => t != null))
-    for (const oe of oldEntries) {
-      if (oe?.tid != null && !newTids.has(Number(oe.tid))) writeRank(Number(oe.tid), null)
-    }
-    for (const e of entries) {
-      if (e.tid != null) writeRank(Number(e.tid), e.rank)
-    }
+    const ranks = new Map(entries.filter((e) => e.tid != null).map((e) => [Number(e.tid), e.rank]))
+    const teamsCopy = replacePreseasonPoll(currentDynasty.teams, yearNum, ranks)
 
     await updateDynasty(currentDynasty.id, {
       preseasonRankingsByYear: nextPolls,
@@ -244,13 +213,9 @@ Sheet Row | Col A (PROTECTED, DO NOT OUTPUT) | Your output: Top 25 team
   // Sheets API A1:B26 read returns. Reuses handleSheetSync's guardrails.
   const handleLocalImport = async (text) => {
     if (!currentDynasty) return
-    // Accept a bare "Team" per line OR a rank-led "1<TAB>Team": take the team
-    // from cell 1 when cell 0 is a rank number, else cell 0. The reader reads
-    // the team from column index 1 (the A1:B26 [rank, abbr] shape).
-    const rows = [[], ...splitTsv(text).map((cells) => {
-      const rankLed = cells.length >= 2 && /^\d{1,2}$/.test(String(cells[0]).trim())
-      return ['', (rankLed ? cells[1] : cells[0]) ?? '']
-    })]
+    // The reader takes a team's rank from its row: rows[7][1] is #7.
+    const rows = []
+    for (const [rank, team] of normalizePollRows(splitTsv(text))) rows[Number(rank)] = [rank, team]
     const result = await readPreseasonRankingsFromSheet(null, currentDynasty, yearNum, { rows })
 
     const oldCount = (currentDynasty.preseasonRankingsByYear?.[yearNum] || []).length
@@ -270,7 +235,7 @@ Sheet Row | Col A (PROTECTED, DO NOT OUTPUT) | Your output: Top 25 team
     }
     if (result.unknownAbbrs?.length > 0) {
       toast.error(
-        `Skipped ${result.unknownAbbrs.length} unknown abbreviation${result.unknownAbbrs.length === 1 ? '' : 's'}: ${result.unknownAbbrs.slice(0, 3).map(u => u.raw).join(', ')}${result.unknownAbbrs.length > 3 ? '…' : ''}`,
+        `Skipped ${result.unknownAbbrs.length} unknown team${result.unknownAbbrs.length === 1 ? '' : 's'}: ${result.unknownAbbrs.slice(0, 3).map(u => u.raw).join(', ')}${result.unknownAbbrs.length > 3 ? '…' : ''}`,
         { duration: 8000 },
       )
     }
@@ -308,7 +273,7 @@ Sheet Row | Col A (PROTECTED, DO NOT OUTPUT) | Your output: Top 25 team
       }
       if (result.unknownAbbrs?.length > 0) {
         toast.error(
-          `Skipped ${result.unknownAbbrs.length} unknown abbreviation${result.unknownAbbrs.length === 1 ? '' : 's'}: ${result.unknownAbbrs.slice(0, 3).map(u => u.raw).join(', ')}${result.unknownAbbrs.length > 3 ? '…' : ''}`,
+          `Skipped ${result.unknownAbbrs.length} unknown team${result.unknownAbbrs.length === 1 ? '' : 's'}: ${result.unknownAbbrs.slice(0, 3).map(u => u.raw).join(', ')}${result.unknownAbbrs.length > 3 ? '…' : ''}`,
           { duration: 8000 },
         )
       }
@@ -409,12 +374,13 @@ Sheet Row | Col A (PROTECTED, DO NOT OUTPUT) | Your output: Top 25 team
         <div className="flex-1 flex flex-col overflow-hidden p-4 sm:p-6">
           {useLocal ? (
             <LocalDataEntry
-              aiPrompt={aiPrompt}
+              aiPrompt={localAiPrompt}
               onImport={handleLocalImport}
               onUseGoogle={() => setUseLocal(false)}
               onCancel={onClose}
               importLabel="Import Top 25"
-              columns={['Team']}
+              columns={POLL_COLUMNS}
+              normalizeRows={normalizePollRows}
               comboboxColumns={{ 'Team': teamAbbrs }}
               comboboxAliases={getTeamNameAliases(currentDynasty?.teams)}
               initialText={initialText}

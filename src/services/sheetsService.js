@@ -8563,7 +8563,7 @@ export async function readFinalPollsFromSheet(spreadsheetId, dynastyTeams = null
       const rank = parseInt(row[0]) || 0
       const teamAbbr = row[1]?.trim().toUpperCase() || ''
       if (rank >= 1 && rank <= 25 && teamAbbr) {
-        const tid = getTidFromAbbr(teamAbbr, dynastyTeams)
+        const tid = getTidFromTeamText(teamAbbr, dynastyTeams)
         media.push({ rank, team: teamAbbr, tid: tid != null ? Number(tid) : null })
       }
     })

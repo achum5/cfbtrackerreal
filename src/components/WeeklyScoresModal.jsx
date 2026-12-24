@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
-import { regularSeasonWeekOptions } from '../utils/seasonCalendar'
+import { regularSeasonWeekOptions, LAST_REGULAR_SEASON_WEEK } from '../utils/seasonCalendar'
 import { createPortal } from 'react-dom'
 import { useDynasty } from '../context/DynastyContext'
 import { useAuth } from '../context/AuthContext'
@@ -17,16 +17,17 @@ import {
   normalizeWeeklyScoreRows,
   deleteGoogleSheet,
   getSheetEmbedUrl,
+  getTop25WeekOptions,
   WEEKLY_SCORES_MAX_ROWS,
 } from '../services/sheetsService'
 import { getCurrentTeamTid, getTeamNameLabel, getTeamNameOptions, getTidFromAbbr, getTeamNameAliases } from '../data/teamRegistry'
 import { getModalColors } from '../utils/colorUtils'
 import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
-import { getCustomConferencesForYear } from '../context/DynastyContext'
+import { getCustomConferencesForYear, currentPollSlot, RANK_SLOT, FULL_POLL_MIN } from '../context/DynastyContext'
 import { conferenceTeams as DEFAULT_CONFERENCE_TEAMS } from '../data/conferenceTeams'
 import LocalDataEntry from './ui/LocalDataEntry'
-import { splitTsv } from '../utils/tsvParse'
+import { splitTsv, splitLooseLine } from '../utils/tsvParse'
 
 const isMobileDevice = () => {
   if (typeof window === 'undefined') return false
@@ -38,6 +39,12 @@ const isMobileDevice = () => {
 // rows put the team + rank in the first two and leave the rest blank. Kept
 // short so all seven fit (and scroll) on a phone.
 const WEEKLY_SCORES_COLUMNS = ['Home', 'Rk', 'Score', 'Away', 'Rk', 'Score', 'Neutral']
+
+// Pasted rows -> grid rows. Lines that lost their tabs on the way (a rendered
+// table, tabs turned into spaces) are split first; then column shifts are fixed.
+const readPastedRows = (rows) => normalizeWeeklyScoreRows(rows
+  .map((row) => (row.length === 1 ? splitLooseLine(row[0]) : row))
+  .filter((row) => row && !/^home( team)?$/i.test(String(row[0]).trim())))
 
 /**
  * WeeklyScoresModal — paste-and-sync entry for league-wide regular-season
@@ -87,18 +94,14 @@ export default function WeeklyScoresModal({ isOpen, onClose, year, week, teamCol
   // forgot to save last week, so the screenshot they're pasting actually
   // shows last week's poll, not today's. Without the override, every
   // re-save silently overwrites the current poll with stale data.
-  // Compute the "rank-entry slot that represents the dynasty's current
-  // moment". During regular_season this is just currentWeek. During
-  // conference_championship the dynasty's currentWeek=1 (CCG week is
-  // its own phase, week 1 within the phase) but the SEMANTIC current
-  // rank-entry slot is 16 — that's the post-Week-14 / heading-
-  // into-CCG poll, which is what the user is entering when they
-  // import polls during CCG week. Without this distinction the
-  // dropdown labeled regular-season Week 1 as "(current)" while the
-  // dynasty was in CCG week, which is what the user reported.
-  const dynastyCurrentWeek = Number(currentDynasty?.currentWeek)
-  const isCCGPhase = currentDynasty?.currentPhase === 'conference_championship'
-  const effectiveCurrentRankWeek = isCCGPhase ? 16 : dynastyCurrentWeek
+  // The poll the game is showing now, in any phase (see currentPollSlot). The
+  // Final Poll is never picked here: it has its own entry, and catching up on an
+  // old week after the season must not write over it. Then it's the poll that
+  // followed the week being entered.
+  const currentSlot = currentPollSlot(currentDynasty)
+  const effectiveCurrentRankWeek = currentSlot <= RANK_SLOT.NATTY
+    ? currentSlot
+    : (Number(week) >= LAST_REGULAR_SEASON_WEEK ? RANK_SLOT.CCG : Number(week) + 1)
 
   const [rankWeek, setRankWeek] = useState(null)
   useEffect(() => {
@@ -1028,7 +1031,24 @@ Don't just glance at this list. Physically execute each check on your draft.
     const parts = []
     if (newCount > 0 || schedCount === 0) parts.push(`${newCount} game${newCount === 1 ? '' : 's'}`)
     if (schedCount > 0) parts.push(`${schedCount} scheduled matchup${schedCount === 1 ? '' : 's'}`)
-    toast.success(`Saved ${parts.join(' + ')} for Week ${week}.`)
+    // Say what happened to the Top 25 too. It's saved with the scores, and when
+    // the AI left the ranks out the only sign was a poll that didn't change.
+    const ranked = new Set([
+      ...games.flatMap(g => [g.homeRank, g.awayRank]),
+      ...(games.byeRanks || []).map(b => b.rank),
+    ].filter(n => typeof n === 'number')).size
+    const pollSaved = rankWeek > 0 && ranked > 0 && !allowEmptyClear
+    toast.success(`Saved ${parts.join(' + ')} for Week ${week}.${pollSaved ? ` Top 25 for ${pollWeekLabel(rankWeek)}: ${ranked} team${ranked === 1 ? '' : 's'}.` : ''}`)
+    const alreadyRanked = Object.values(currentDynasty?.teams || {})
+      .filter(t => typeof t?.byYear?.[year]?.rankByWeek?.[rankWeek] === 'number').length
+    if (rankWeek > 0 && newCount > 0 && (ranked === 0 || (ranked < FULL_POLL_MIN && alreadyRanked < FULL_POLL_MIN))) {
+      toast.warning(
+        ranked === 0
+          ? 'The Top 25 was not updated: the AI’s reply had no rankings in it. Ask it to add the rank next to each ranked team, or use Edit Rankings on the Top 25 page.'
+          : `Only ${ranked} ranked team${ranked === 1 ? '' : 's'} came through, so the Top 25 for ${pollWeekLabel(rankWeek)} is incomplete. Fill in the rest with Edit Rankings on the Top 25 page.`,
+        { duration: 12000 },
+      )
+    }
     return true
   }
 
@@ -1044,6 +1064,12 @@ Don't just glance at this list. Physically execute each check on your draft.
       currentDynasty?.teams || currentDynasty?.customTeams,
       { rows: splitTsv(text) },
     )
+    // "Saved 0 games" is not a success. (Emptying a saved week on purpose still
+    // works: commitWeeklyGames asks about it.)
+    const hasSavedWeek = Number(currentDynasty?.weeklyScoresEntered?.[year]?.[week]?.gameCount) > 0
+    if (games.length === 0 && games.byeRanks.length === 0 && games.droppedRows.length === 0 && !hasSavedWeek) {
+      throw new Error('No games found. Paste the AI’s whole reply, with one game on each line.')
+    }
     const saved = await commitWeeklyGames(games)
     if (saved) onClose()
   }
@@ -1143,19 +1169,21 @@ Don't just glance at this list. Physically execute each check on your draft.
     }
   }
 
+  // Regular-season weeks, then slot 16 for "after Week 14 / heading into CCG
+  // week". Slot 15 (the old phantom Week 15) is offered only when this modal is
+  // opened on it, and a bowl week only while the dynasty is in it: those polls
+  // have their own windows.
+  const rankWeekOptions = useMemo(
+    () => [...new Set([...regularSeasonWeekOptions([week]), RANK_SLOT.CCG, effectiveCurrentRankWeek])],
+    [week, effectiveCurrentRankWeek],
+  )
+  const pollWeekLabel = (w) => getTop25WeekOptions().find((o) => o.key === w)?.label || `Week ${w}`
+
   if (!isOpen) return null
 
   const embedUrl = sheetId && sheetTitle ? getSheetEmbedUrl(sheetId, sheetTitle) : null
   const isLoading = creatingSheet
   const headerLabel = `${year} Week ${week} Scores`
-
-  const rankWeekOptions = useMemo(() => {
-    // Weeks 0-14 are the regular season; 16 is the slot for "after Week
-    // 14 / heading into CCG week" rank entry. Slot 15 (the old phantom
-    // Week 15) is offered only when this modal is opened on it. Bowls / CFP
-    // have their own modals so we don't extend further.
-    return [...regularSeasonWeekOptions([week]), 16]
-  }, [week])
 
   const rankWeekSelect = (
     <select
@@ -1166,13 +1194,9 @@ Don't just glance at this list. Physically execute each check on your draft.
       className="px-3 py-2 rounded-md bg-surface-2 border border-surface-4 hover:border-surface-5 text-txt-primary text-sm font-medium tabular-nums focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-surface-3 disabled:opacity-60 transition-colors"
     >
       {rankWeekOptions.map(w => {
-        // Slot 16 isn't a real regular-season week — it's the rank-entry
-        // slot for the post-Week-14 / heading-into-CCG poll. Label it
-        // accordingly so users in CCG phase don't see a phantom "Week 16".
-        const label = w === 16 ? 'Conf Champ Week' : `Week ${w}`
         return (
           <option key={w} value={w}>
-            {label}{w === effectiveCurrentRankWeek ? ' (current)' : ''}
+            {w === 0 ? 'Week 0' : pollWeekLabel(w)}{w === currentSlot ? ' (current)' : ''}
           </option>
         )
       })}
@@ -1226,7 +1250,7 @@ Don't just glance at this list. Physically execute each check on your draft.
                 columns={WEEKLY_SCORES_COLUMNS}
                 comboboxColumns={weeklyComboboxColumns}
                 comboboxAliases={getTeamNameAliases(currentDynasty?.teams)}
-                normalizeRows={normalizeWeeklyScoreRows}
+                normalizeRows={readPastedRows}
                 instructions={"Screenshot — or record a video of — this week's full scoreboard, every game and its final score. It doesn't have to be perfect, just clear and complete. The AI reads the scores AND derives the Top 25 from them, so there's no separate rankings screenshot."}
               >
                 <div className="flex flex-wrap items-center gap-2 pt-1">

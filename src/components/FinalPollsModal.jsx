@@ -16,6 +16,7 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { POLL_COLUMNS, normalizePollRows, pollGridText, pollPromptStructure } from '../utils/pollRows'
 import { getTeamNameOptions, getTeamNameLabel, getTidFromAbbr, getTeamNameAliases } from '../data/teamRegistry'
 import {
   createFinalPollsSheet,
@@ -225,40 +226,36 @@ FINAL CHECK before you send
     }
   }, [isOpen])
 
-  // Local paste import: feed the parser the SAME [rank, abbr] rows the sheet
-  // produces. The AI reply lists teams in rank order (rank column is normally
-  // pre-filled on the sheet), so a 1-cell line gets its rank from position.
+  // The paste window's own prompt: rank and team on each line. The sheet prompt
+  // above asks for a blank line where a rank can't be read, and pasted text
+  // loses its blank lines, which moved every team below it up a rank.
+  const localAiPrompt = useMemo(() => buildAIPrompt({
+    title: `${currentYear} Final Top 25 Poll`,
+    structure: pollPromptStructure(`${currentYear}, Final Poll`),
+    includeTeamMap: true,
+    dynastyTeams: currentDynasty?.teams,
+  }), [currentYear, currentDynasty?.teams])
+
   const handleLocalImport = async (text) => {
-    const lines = splitTsv(text)
-    const rows = lines.map((cells, i) => (cells.length >= 2 ? cells : [String(i + 1), (cells[0] ?? '')]))
-    const polls = await readFinalPollsFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows })
-    await onSave(polls)
+    const polls = await readFinalPollsFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows: normalizePollRows(splitTsv(text)) })
+    const media = polls.media.filter((e) => e.tid != null)
+    const unknown = polls.media.filter((e) => e.tid == null).map((e) => `#${e.rank} ${e.team}`)
+    const skipped = unknown.length ? `Not recognized: ${unknown.slice(0, 3).join(', ')}${unknown.length > 3 ? '…' : ''}.` : ''
+    // Saving an empty list would erase the Final Poll that's already there.
+    if (media.length === 0) throw new Error(`No ranked teams found. ${skipped}`.trim())
+    await onSave({ ...polls, media })
+    if (skipped) toast.warning(`Saved ${media.length} teams. ${skipped}`, { duration: 10000 })
+    else toast.success(`Saved the Final Top ${media.length}.`)
     onClose()
   }
 
-  // Pre-fill the local grid with this year's saved Top 25. This is a
-  // SINGLE-COLUMN, POSITION-BASED format: handleLocalImport derives each team's
-  // rank from its line position (line i -> rank i+1) because splitTsv drops
-  // blank lines. So the pre-fill can only round-trip when the saved poll is a
-  // CONTIGUOUS 1..N (no internal gaps) — otherwise a blank rank would collapse
-  // and shift every team below it. When the saved media list is dense from
-  // rank 1, emit one team name per line in rank order; when it is ragged (has a gap),
-  // leave the grid blank rather than emit a mis-ranked pre-fill.
+  // This year's saved Final Poll, one row for each rank.
   const initialText = useMemo(() => {
     const media = currentDynasty?.finalPollsByYear?.[currentYear]?.media
-      || currentDynasty?.finalPollsByYear?.[String(currentYear)]?.media
-      || []
-    if (!Array.isArray(media) || media.length === 0) return ''
-    const sorted = [...media]
-      .filter(m => m && m.team && typeof m.rank === 'number' && m.rank >= 1)
-      .sort((a, b) => a.rank - b.rank)
-    if (sorted.length === 0) return ''
-    // Require a contiguous 1..N sequence for a safe positional round-trip.
-    for (let i = 0; i < sorted.length; i++) {
-      if (sorted[i].rank !== i + 1) return ''
-    }
-    return sorted.map(m => getTeamNameLabel(currentDynasty?.teams, m.tid ?? getTidFromAbbr(m.team, currentDynasty)) || m.team).join('\n')
-  }, [currentDynasty?.finalPollsByYear, currentYear])
+    const nameAt = new Map((Array.isArray(media) ? media : [])
+      .map((m) => [Number(m?.rank), getTeamNameLabel(currentDynasty?.teams, m?.tid ?? getTidFromAbbr(m?.team, currentDynasty)) || m?.team]))
+    return pollGridText((r) => nameAt.get(r))
+  }, [currentDynasty?.finalPollsByYear, currentDynasty?.teams, currentYear])
 
   const handleSyncFromSheet = async () => {
     if (!sheetId) return
@@ -365,12 +362,13 @@ FINAL CHECK before you send
         <div className="flex-1 flex flex-col overflow-hidden p-4 sm:p-6">
         {useLocal && !showDeletedNote ? (
           <LocalDataEntry
-            aiPrompt={aiPrompt}
+            aiPrompt={localAiPrompt}
             onImport={handleLocalImport}
             onUseGoogle={() => setUseLocal(false)}
             onCancel={handleClose}
             importLabel="Import Final Polls"
-            columns={['Team']}
+            columns={POLL_COLUMNS}
+            normalizeRows={normalizePollRows}
             comboboxColumns={{ 'Team': teamAbbrs }}
             comboboxAliases={getTeamNameAliases(currentDynasty?.teams)}
             initialText={initialText}
