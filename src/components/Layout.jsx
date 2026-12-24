@@ -15,6 +15,7 @@ import { useToast, useConfirm } from './ui'
 import { preloadCommonDynastyPages } from '../routes/lazyPages'
 import { isPcAutoDynasty, hasPcDynastySynced } from '../editions'
 import { titleForPath } from '../utils/pageTitle'
+import { isStoredInCloud } from '../utils/dynastyStorage'
 
 // Build-time version stamp injected by vite.config.js. Format is
 // "YYYY.MM.DD-<short-sha>" so every commit produces a distinct value —
@@ -365,10 +366,7 @@ export default function Layout({ children }) {
     const dyn = currentDynasty
     if (!dyn?.id || isViewOnly) return
     if (dyn._subcollectionsMigrated) return
-    // Cloud only. A firebase-style id is the same signal updateDynasty uses.
-    const looksLikeFirebaseId = typeof dyn.id === 'string' && dyn.id.length >= 20 && !/^\d+$/.test(dyn.id)
-    const isCloud = dyn.storageType === 'cloud' || looksLikeFirebaseId
-    if (!isCloud) return
+    if (!isStoredInCloud(dyn)) return
     if (subcollectionMigrationAttemptedRef.current.has(dyn.id)) return
     subcollectionMigrationAttemptedRef.current.add(dyn.id)
 

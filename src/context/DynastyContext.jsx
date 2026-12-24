@@ -153,6 +153,7 @@ import { shapeTargetForDatabase } from '../utils/recruitAttributes'
 import { settleOrProceed } from '../utils/firestoreWriteGuard'
 import { describeInvalidFirestoreValues, findInvalidFirestoreValues } from '../utils/firestorePayloadAudit'
 import { withTimeout } from '../utils/withTimeout'
+import { isStoredInCloud } from '../utils/dynastyStorage'
 import { normalizeEditionKey, DEFAULT_EDITION, isPcAutoDynasty, getEditionKey } from '../editions'
 import { getSyncStamp, setSyncStamp } from '../utils/subcollectionSyncStamp'
 import { SYNC_PHASES, getPhaseDurations, recordPhaseDuration } from '../utils/syncPhaseTiming'
@@ -9082,6 +9083,7 @@ export function DynastyProvider({ children }) {
         if (migrated.id) {
           recruitingWeekShifts.push({
             id: migrated.id,
+            storageType: migrated.storageType,
             updates: {
               _recruitingWeekExpandV1: true,
               ...(weekShifted ? { currentWeek: migrated.currentWeek } : {}),
@@ -9456,7 +9458,7 @@ export function DynastyProvider({ children }) {
           migrated = versioned
           if (migrated.id && !schemaWriteScheduledRef.current.has(migrated.id)) {
             schemaWriteScheduledRef.current.add(migrated.id)
-            recruitingWeekShifts.push({ id: migrated.id, updates })
+            recruitingWeekShifts.push({ id: migrated.id, storageType: migrated.storageType, updates })
             console.warn(`[migrations] ${migrated.id}: applied ${applied.join(', ')} -> schemaVersion ${updates.schemaVersion}`)
           }
         }
@@ -9475,7 +9477,9 @@ export function DynastyProvider({ children }) {
   // Also carries src/migrations' { id, updates } entries (schemaVersion and
   // whatever the applied steps changed) — same fire-and-forget contract.
   const persistRecruitingWeekShifts = (shifts) => {
-    for (const { id, updates } of shifts) {
+    for (const { id, storageType, updates } of shifts) {
+      // Device dynasties are stored whole, flags included, by the save effect.
+      if (storageType === 'local') continue
       updateDynasty(id, updates).catch(err => {
         console.warn(`[migration persist] failed for ${id}:`, err?.code || err?.message || err)
       })
@@ -11930,10 +11934,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Route based on dynasty's storageType, not global premium status
-    // SAFEGUARD: Firebase IDs are 20+ character alphanumeric strings (not timestamps)
-    // If the ID looks like a Firebase ID, we should route to cloud even if storageType is missing
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isLocalStorage = !looksLikeFirebaseId && (!dynasty || dynasty.storageType !== 'cloud' || !user)
+    const isLocalStorage = !isStoredInCloud(dynasty, dynastyId)
 
     // Helper to recursively remove undefined values (Firestore doesn't accept undefined)
     const removeUndefined = (obj) => {
@@ -12985,8 +12986,7 @@ export function DynastyProvider({ children }) {
       : dynasties.find(d => String(d.id) === String(dynastyId))
     if (!dynasty) throw new Error('Dynasty not found')
 
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloud = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloud = isStoredInCloud(dynasty, dynastyId)
 
     const yearN = Number(year)
     const weekN = Number(week)
@@ -13049,8 +13049,7 @@ export function DynastyProvider({ children }) {
       : dynasties.find(d => String(d.id) === String(dynastyId))
     if (!dynasty) throw new Error('Dynasty not found')
 
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloud = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloud = isStoredInCloud(dynasty, dynastyId)
 
     const yearN = Number(year)
     const weekN = Number(week)
@@ -13143,11 +13142,6 @@ export function DynastyProvider({ children }) {
     (String(currentDynasty?.id) === String(dynastyId) ? currentDynasty : null) ||
     dynasties.find(d => String(d.id) === String(dynastyId))
 
-  const socialIsCloud = (dynasty, dynastyId) => {
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    return looksLikeFirebaseId || (dynasty?.storageType === 'cloud' && !!user)
-  }
-
   // Social data lives in dedicated state (keyed by dynasty id), NOT on the
   // dynasty object — the dynasty listener rebuilds currentDynasty constantly,
   // which would wipe lazily-loaded social fields and re-trigger an infinite
@@ -13188,7 +13182,7 @@ export function DynastyProvider({ children }) {
     const dynasty = socialFindDynasty(dynastyId)
     if (!dynasty) return { socialCharacters: {}, socialFeedByYear: {} }
 
-    if (!socialIsCloud(dynasty, dynastyId)) {
+    if (!isStoredInCloud(dynasty, dynastyId)) {
       const rawCharacters = dynasty.socialCharacters
       const rawFeed = dynasty.socialFeedByYear
       const last = localSocialSourceRef.current[dynastyId]
@@ -13257,7 +13251,7 @@ export function DynastyProvider({ children }) {
   // the social subcollections, so this is how remote imports/edits propagate).
   useEffect(() => {
     const d = currentDynasty
-    if (!d?.id || !socialIsCloud(d, d.id)) return
+    if (!d?.id || !isStoredInCloud(d, d.id)) return
     if (!socialFetchedRef.current[d.id]) return // initial mount-load handles first fetch
     const remote = Number(d.socialUpdatedAt || 0)
     const loaded = Number(socialLoadedAtRef.current[d.id] || 0)
@@ -13277,7 +13271,7 @@ export function DynastyProvider({ children }) {
     if (!dynasty) throw new Error('Dynasty not found')
     const validTids = new Set(Object.keys(dynasty.teams || {}).map(Number).filter(Number.isFinite))
     const { byId, count, skipped, dupHandles } = importUniverse(rawArray, { validTids })
-    if (socialIsCloud(dynasty, dynastyId)) {
+    if (isStoredInCloud(dynasty, dynastyId)) {
       // On a replace import the file is authoritative — wipe stale per-account
       // overrides first so they can't mask the freshly imported bios/avatars.
       if (replace) await settleOrProceed(clearSocialCharacterOverrides(dynastyId), 10000, 'clearSocialOverrides')
@@ -13322,7 +13316,7 @@ export function DynastyProvider({ children }) {
     const nextFeed = { ...cur.feed, [yearN]: { ...(cur.feed[yearN] || {}), [weekN]: mergedWeek } }
     const nextChars = hasNewChars ? { ...cur.characters, ...newCharacters } : cur.characters
 
-    if (socialIsCloud(dynasty, dynastyId)) {
+    if (isStoredInCloud(dynasty, dynastyId)) {
       // Guarded so a wedged WebChannel ack can't spin the "Adding…"/"Saving…"
       // UI forever (these subcollection writes are durable in
       // persistentLocalCache and sync in the background). Mirrors updateDynasty.
@@ -13355,7 +13349,7 @@ export function DynastyProvider({ children }) {
     const hasNewChars = newCharacters && Object.keys(newCharacters).length > 0
     const nextFeed = { ...cur.feed, [yearN]: { ...(cur.feed[yearN] || {}), [weekN]: posts } }
     const nextChars = hasNewChars ? { ...cur.characters, ...newCharacters } : cur.characters
-    if (socialIsCloud(dynasty, dynastyId)) {
+    if (isStoredInCloud(dynasty, dynastyId)) {
       // Guarded (see saveSocialPosts) so an un-acked write can't hang the UI.
       await settleOrProceed(Promise.all([
         saveSocialFeedToSubcollection(dynastyId, yearN, weekN, posts),
@@ -13377,7 +13371,7 @@ export function DynastyProvider({ children }) {
     if (!dynasty || !charsById || Object.keys(charsById).length === 0) return
     const cur = getSocialFor(dynastyId)
     const nextChars = { ...cur.characters, ...charsById }
-    if (socialIsCloud(dynasty, dynastyId)) {
+    if (isStoredInCloud(dynasty, dynastyId)) {
       await settleOrProceed(saveSocialCharacterOverrides(dynastyId, charsById), 10000, 'saveSocialCharacters')
     } else {
       await updateDynasty(dynastyId, { socialCharacters: nextChars, socialUpdatedAt: Date.now() })
@@ -14105,8 +14099,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Determine storage type for optimization
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     // OPTIMIZATION: For cloud storage with simple game (no box score processing),
     // save just the single game doc instead of rewriting all games
@@ -14240,8 +14233,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Determine storage type
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     // Build updated games array for local state
     const games = dynasty.games || []
@@ -14654,8 +14646,7 @@ export function DynastyProvider({ children }) {
     const updatedGames = [...games]
     updatedGames[idx] = updatedGame
 
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     if (isCloudStorage) {
       try {
@@ -14707,8 +14698,7 @@ export function DynastyProvider({ children }) {
     // mutated ones.
     const changed = updatedPlayers.filter((p, i) => p !== originalPlayers[i])
 
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     // Too many changes for the fast batch path → fall back to the
     // full subcollection rewrite (same behavior as before this fix).
@@ -14772,8 +14762,7 @@ export function DynastyProvider({ children }) {
     const dynasty = await findDynastyById(dynastyId)
     if (!dynasty) return
 
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     if (isCloudStorage) {
       try {
@@ -15232,8 +15221,7 @@ export function DynastyProvider({ children }) {
     // game in the subcollection on every weekly save and was the
     // source of the "Write stream exhausted" Firestore error on
     // multi-year dynasties.
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     if (isCloudStorage) {
       try {
@@ -19626,8 +19614,7 @@ export function DynastyProvider({ children }) {
     const nameChanged = oldName && newName && oldName !== newName
 
     // Determine storage type
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     // Prepare the final player object (with yearStats if provided)
     let finalPlayer = { ...updatedPlayer }
@@ -19881,8 +19868,7 @@ export function DynastyProvider({ children }) {
       console.error('Dynasty not found:', dynastyId)
       return
     }
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     if (!isCloudStorage) {
       await updateDynasty(dynastyId, { recruitingDatabasePlayers: players })
@@ -20319,8 +20305,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Determine storage type
-    const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
-    const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
+    const isCloudStorage = isStoredInCloud(dynasty, dynastyId)
 
     // Find the player being deleted to add a removal movement
     const playerToDelete = (dynasty.players || []).find(p => p.pid === playerPid)
