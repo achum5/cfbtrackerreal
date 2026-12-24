@@ -2,7 +2,7 @@ import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { resolvePortraitUrl } from '../../utils/imageProxy'
 import { createPortal } from 'react-dom'
-import { useDynasty, getPlayerClassForYear } from '../../context/DynastyContext'
+import { useDynasty, getPlayerClassForYear, getPlayerOverallForYear } from '../../context/DynastyContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { useTeamColors } from '../../hooks/useTeamColors'
 import { isOpenTarget } from '../../utils/recruitingTargets'
@@ -475,7 +475,7 @@ export default function ComparePlayers() {
         colors,
         position: player.positionByYear?.[slot.year] || player.positionByYear?.[String(slot.year)] || player.position,
         cls: getPlayerClassForYear(player, slot.year),
-        ovr: player.overallByYear?.[slot.year] ?? player.overallByYear?.[String(slot.year)] ?? player.overall ?? null,
+        ovr: getPlayerOverallForYear(player, slot.year),
         stats: normalizeSeason(player, slot.year),
         attrs: seasonAttributes(player, slot.year),
       }

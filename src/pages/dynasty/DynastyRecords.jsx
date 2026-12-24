@@ -16,6 +16,7 @@ import {
   Select,
 } from '../../components/ui'
 import { computeSeasonAV, explainSeasonAV } from '../../utils/approximateValue'
+import { passerRating } from '../../utils/passerRating'
 import { getPlayerTid } from '../../data/rosterModel'
 import AllTimeLineup from './AllTimeLineup'
 
@@ -350,7 +351,7 @@ export default function DynastyRecords() {
         const yearStats = playerOwnStats[yearStr] || playerOwnStats[year]
         if (!yearStats) return
 
-        const hasAnyStats = yearStats.gamesPlayed ||
+        const hasAnyStats = yearStats.gamesPlayed || yearStats.snapsPlayed ||
           yearStats.passing || yearStats.rushing || yearStats.receiving ||
           yearStats.defense || yearStats.kicking || yearStats.punting ||
           yearStats.kickReturn || yearStats.puntReturn
@@ -362,6 +363,7 @@ export default function DynastyRecords() {
           name: player.name,
           year,
           gamesPlayed: yearStats.gamesPlayed || 0,
+          snapsPlayed: yearStats.snapsPlayed || 0,
           passing: yearStats.passing || null,
           rushing: yearStats.rushing || null,
           receiving: yearStats.receiving || null,
@@ -510,6 +512,8 @@ export default function DynastyRecords() {
           punting: ps.punting,
           kickReturn: ps.kickReturn,
           puntReturn: ps.puntReturn,
+          // Linemen are scored mostly on snaps.
+          snapsPlayed: ps.snapsPlayed,
         }
 
         const seasonAv = computeSeasonAV(yearStats, positionForYear)
@@ -571,15 +575,7 @@ export default function DynastyRecords() {
 
                 if (stat.key === 'compPct') value = att > 0 ? (cmp / att * 100) : 0
                 else if (stat.key === 'ypa') value = att > 0 ? (yds / att) : 0
-                else if (stat.key === 'rating') {
-                  if (att > 0) {
-                    const a = Math.max(0, Math.min(((cmp / att) - 0.3) * 20, 2.375))
-                    const b = Math.max(0, Math.min(((yds / att) - 3) * 0.25, 2.375))
-                    const c = Math.max(0, Math.min((tds / att) * 20, 2.375))
-                    const d = Math.max(0, 2.375 - ((ints / att) * 25))
-                    value = ((a + b + c + d) / 6) * 100
-                  } else value = 0
-                }
+                else if (stat.key === 'rating') value = passerRating(cmp, att, yds, tds, ints)
 
                 if (stat.minAtt) {
                   const minReq = mode === 'career' ? stat.minAtt.career : stat.minAtt.season

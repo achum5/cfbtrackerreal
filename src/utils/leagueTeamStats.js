@@ -1,7 +1,7 @@
 import { getTeamStatsForTid } from './boxScoreHelpers'
 import { resolveTid } from '../data/teamRegistry'
 import { getPlayerTid } from '../data/rosterModel'
-import { recalculateStatsFromBoxScores } from '../context/DynastyContext'
+import { withSeasonStats } from '../context/DynastyContext'
 
 function num(v) {
   return parseInt(v) || 0
@@ -12,6 +12,8 @@ function ensureTeam(map, tid) {
     map.set(tid, {
       tid,
       gamesPlayed: 0, wins: 0, losses: 0,
+      // Games whose team stats were entered: what per-game averages divide by.
+      offGames: 0,
       pointsFor: 0, pointsAgainst: 0,
       // Offense
       passYards: 0, rushYards: 0, totalOffense: 0, totalPlays: 0,
@@ -75,6 +77,7 @@ export function computeLeagueTeamStats(dynasty, year) {
       const t = ensureTeam(acc, tid)
       const ts = getTeamStatsForTid(game, tid, teamsSource)
       if (ts) {
+        if (num(ts.passYards ?? ts.passingYards) || num(ts.rushYards) || num(ts.totalOffense ?? ts.totalYards)) t.offGames++
         t.passYards += num(ts.passYards ?? ts.passingYards)
         t.rushYards += num(ts.rushYards)
         t.totalOffense += num(ts.totalOffense ?? ts.totalYards)
@@ -118,13 +121,9 @@ export function computeLeagueTeamStats(dynasty, year) {
     }
   }
 
-  // player.statsByYear is only recomputed from game.boxScore on a few
-  // narrow triggers (revert week, a manual Danger Zone "Sync Stats") — not
-  // automatically after every CFB27 "Sync from Save" — so it can lag well
-  // behind the games actually on record. Recomputing it live here (the
-  // same pure aggregator the app's own recovery paths use) keeps Sacks/
-  // INT/TFL/FF accurate instead of reading a stale partial-season total.
-  const freshPlayers = recalculateStatsFromBoxScores(dynasty?.players || [], dynasty?.games || [], yearNum)
+  // Box scores and stored totals can each be ahead of the other, see
+  // withSeasonStats.
+  const freshPlayers = withSeasonStats(dynasty?.players || [], dynasty?.games || [], yearNum)
   for (const player of freshPlayers) {
     if (player?.isHonorOnly) continue
     const yearStats = player.statsByYear?.[yearNum] ?? player.statsByYear?.[String(yearNum)]
@@ -134,9 +133,10 @@ export function computeLeagueTeamStats(dynasty, year) {
     const tid = rawTid != null && rawTid !== '' && Number.isFinite(Number(rawTid)) ? Number(rawTid) : null
     if (tid == null) continue
     const t = ensureTeam(acc, tid)
-    t.sacks += num(d.sacks)
+    // Shared sacks and tackles for loss are saved as halves.
+    t.sacks += Number(d.sacks) || 0
     t.ints += num(d.int)
-    t.tfl += num(d.tfl)
+    t.tfl += Number(d.tfl) || 0
     t.ff += num(d.ff)
   }
 

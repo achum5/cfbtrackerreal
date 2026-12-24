@@ -202,33 +202,27 @@ export const findMatchingPlayer = (name, team, year, players, dynastyTeams = nul
     return { player: null, matchType: 'new', existingTeams: [], existingYears: [] }
   }
 
-  // For each name match, check year and team
-  for (const player of nameMatches) {
-    const existingYears = getPlayerYears(player)
-    const existingTeams = getPlayerTeams(player, dynastyTeams)
+  const candidates = nameMatches
+    .map(player => ({
+      player,
+      existingYears: getPlayerYears(player),
+      existingTeams: getPlayerTeams(player, dynastyTeams),
+    }))
+    .filter(c => isWithinEligibilityWindow(year, c.existingYears)) // 5 seasons
 
-    // Check if within eligibility window (5 seasons)
-    if (isWithinEligibilityWindow(year, existingYears)) {
-      // Same team = exact match (auto-link). Compare by tid; guard null so an
-      // unresolved incoming team never matches an unresolved existing entry.
-      if (normalizedTeam != null && existingTeams.includes(normalizedTeam)) {
-        return {
-          player,
-          matchType: 'exact',
-          existingTeams,
-          existingYears
-        }
-      }
-
-      // Different team but within window = probable transfer (needs confirmation)
-      return {
-        player,
-        matchType: 'transfer',
-        existingTeams,
-        existingYears
-      }
-    }
+  // Same team = exact match (auto-link), whichever of the same-named players
+  // that is; the one on the team that very season first. Compare by tid; guard
+  // null so an unresolved team never matches an unresolved existing entry.
+  if (normalizedTeam != null) {
+    const onTeam = candidates.filter(c => c.existingTeams.includes(normalizedTeam))
+    const exact = onTeam.find(({ player }) =>
+      normalizeTeamForComparison(player.teamsByYear?.[year], dynastyTeams) === normalizedTeam
+    ) || onTeam[0]
+    if (exact) return { ...exact, matchType: 'exact' }
   }
+
+  // Different team but within window = probable transfer (needs confirmation)
+  if (candidates.length > 0) return { ...candidates[0], matchType: 'transfer' }
 
   // Name matches but all are outside eligibility window = new player
   return { player: null, matchType: 'new', existingTeams: [], existingYears: [] }

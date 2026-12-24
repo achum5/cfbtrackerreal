@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { synthOwnerCoachFromCoachTeamByYear } from '../coachModel'
+import { renameCoach, synthOwnerCoachFromCoachTeamByYear } from '../coachModel'
 import { getEarnedTrophies } from '../../utils/trophyEngine'
 
 // Regression guard for the "Trophy Room comes up blank after winning a bowl"
@@ -94,5 +94,24 @@ describe('materializeOwnerCoach', () => {
 
   it('mints a fresh cid every time', () => {
     expect(materializeOwnerCoach(dynasty).cid).not.toBe(materializeOwnerCoach(dynasty).cid)
+  })
+})
+
+describe('renameCoach', () => {
+  const staff = (hcName) => ({ byYear: { 2026: { coachingStaff: { hcName, ocName: 'Pat Other' } } } })
+  const dynasty = {
+    coaches: { c_1: { cid: 'c_1', name: 'Old Name', byYear: { 2026: { teamTid: 10, role: 'HC' } } }, c_2: { cid: 'c_2', name: 'Pat Other' } },
+    teams: { 10: staff('Old Name') },
+  }
+
+  it('changes the coach and the staff name saved for his season', () => {
+    const next = renameCoach(dynasty, 'c_1', 'New Name')
+    expect(next.coaches.c_1).toEqual({ ...dynasty.coaches.c_1, name: 'New Name' })
+    expect(next.coaches.c_2).toBe(dynasty.coaches.c_2)
+    expect(next.teams[10].byYear[2026].coachingStaff).toEqual({ hcName: 'New Name', ocName: 'Pat Other' })
+  })
+
+  it('leaves a staff name typed for someone else alone', () => {
+    expect(renameCoach({ ...dynasty, teams: { 10: staff('Somebody Else') } }, 'c_1', 'New Name').teams).toBeUndefined()
   })
 })

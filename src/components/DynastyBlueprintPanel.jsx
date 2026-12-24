@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { Link } from 'react-router-dom'
-import { useDynasty, isPlayerOnRoster } from '../context/DynastyContext'
+import { useDynasty, isPlayerOnRoster, getPlayerOverallForYear } from '../context/DynastyContext'
 import { isTargetPlayer, getTargetStatus, isMyTarget } from '../utils/recruitingTargets'
 import { useEdition } from '../editions/useEdition'
 import { isDynastyBlueprintEnabled } from '../editions'
@@ -372,7 +372,7 @@ function DynastyBlueprintPanelInner({ year, tid }) {
     }
   }
   const starMeta = (p) => (p.stars ? `${p.stars}★` : '—')
-  const ovrMeta = (p) => p.overallByYear?.[String(selectedYear)] ?? p.overallByYear?.[selectedYear] ?? p.overall ?? '—'
+  const ovrMeta = (p) => getPlayerOverallForYear(p, selectedYear) ?? '—'
 
   const budget = parseDp(form.budget)
   // Staff + both NIL lanes auto-derive; only Facilities is a manual lane input.

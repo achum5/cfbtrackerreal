@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { normalizePlayerName } from '../playerMatching'
-import { findDuplicatePlayerGroups, mergeDuplicatePlayers } from '../playerMerge'
+import { findDuplicatePlayerGroups, mergeDuplicatePlayers, playedForDifferentTeams, repointMergedPlayers } from '../playerMerge'
 import { computeLiveAwardsByPid, mergeAccoladeLists, matchHonorToPlayer } from '../honorMatch'
 
 const STANFORD = 107
@@ -175,5 +175,29 @@ describe('computeLiveAwardsByPid — synced awards reach the profile', () => {
   it('honor matcher sees through invisible name differences', () => {
     const d = base()
     expect(matchHonorToPlayer(d, 'Santiago​ Sendejo', 'STAN', STANFORD)?.pid).toBe(12)
+  })
+})
+
+describe('namesakes and what a merge leaves behind', () => {
+  it('spots two people: different teams in the same season', () => {
+    expect(playedForDifferentTeams([{ teamsByYear: { 2026: 1 } }, { teamsByYear: { 2026: 120 } }])).toBe(true)
+    expect(playedForDifferentTeams([{ teamsByYear: { 2026: 1 } }, { teamsByYear: { 2026: '1', 2027: 120 } }])).toBe(false)
+    expect(playedForDifferentTeams([{ teamsByYear: { 2026: 1 } }, {}])).toBe(false)
+  })
+
+  it('moves photo tags and commit graphics to the player that was kept', () => {
+    const untouched = { id: 'g2', photoTags: { c: [5] } }
+    const updates = repointMergedPlayers({
+      games: [{ id: 'g1', photoTags: { a: [900, 5], b: [12, 900] } }, untouched],
+      commitGraphics: { 900: 'new.png', 901: 'other.png', 5: 'five.png' },
+    }, new Map([['900', 12], ['901', 12]]))
+    expect(updates.games[0].photoTags).toEqual({ a: [12, 5], b: [12] })
+    expect(updates.games[1]).toBe(untouched)
+    expect(updates.commitGraphics).toEqual({ 5: 'five.png', 12: 'new.png' })
+  })
+
+  it('changes nothing when no tag or graphic belongs to a removed player', () => {
+    expect(repointMergedPlayers({ games: [{ id: 'g1', photoTags: { a: [5] } }], commitGraphics: { 5: 'five.png' } }, new Map([['900', 12]]))).toEqual({})
+    expect(repointMergedPlayers({}, new Map([['900', 12]]))).toEqual({})
   })
 })
