@@ -18,10 +18,15 @@ vi.mock('../../services/dynastyService', async (original) => ({
   saveRecruitingClassesSubcollection: async () => {},
 }))
 vi.mock('../../services/seasonSubcollection', async (original) => ({ ...(await original()), writeSeasonalUpdate: async () => {} }))
-vi.mock('../../utils/cfb27SyncPlayers', () => ({
+vi.mock('../../utils/cfb27SyncPlayers', async (original) => ({
+  ...(await original()),
   syncPlayersToSubcollection: async (_id, creates, patches) => {
     for (const p of creates) cloud.players.set(p.pid, clone(p))
-    for (const { pid, patch } of patches) cloud.players.set(pid, mergeInto(cloud.players.get(pid) || {}, clone(patch)))
+    for (const { pid, patch, replace = [] } of clone(patches)) {
+      const doc = mergeInto(cloud.players.get(pid) || {}, patch)
+      for (const field of replace) doc[field] = patch[field]
+      cloud.players.set(pid, doc)
+    }
   },
 }))
 
@@ -36,7 +41,7 @@ function mergeInto(doc, patch) {
 }
 
 import { DynastyProvider } from '../DynastyContext'
-import { openDynasty, pcDynasty, saveAt } from './pcSyncHarness'
+import { openDynasty, pcDynasty, saveAt, oneEach, player, recruit, TID, USER } from './pcSyncHarness'
 
 const open = (over) => openDynasty(DynastyProvider, pcDynasty({
   id: 'abcdefghijklmnopqrstuvwx', storageType: 'cloud', _subcollectionsMigrated: true, userId: 'u1', editors: ['u1'], ...over,
@@ -50,5 +55,23 @@ describe('a PC sync on a cloud dynasty', () => {
     const d = await sync(saveAt([2026, 'preseason']))
     expect(d.players.length).toBeGreaterThan(0)
     expect(d.players.map(p => [p.pid, p.name, p.overall])).toEqual([...cloud.players.values()].map(p => [p.pid, p.name, p.overall]))
+  })
+
+  it('keeps the same record on the cloud as on screen when seasons are taken off it', async () => {
+    const { sync } = open()
+    const moves = player(4, 'Port', 'Al')
+    const portal = { ...moves, team_id: 255, team: 'FCS West', team_nick: null }
+    const board = (stage, to) => ({ recruitingBoard: [recruit('Flip', stage, { committed_team_id: to }), recruit('Stay', 'HardCommitted')] })
+    await sync(saveAt([2026, 'regular', 9], { players: [...oneEach(), moves], ...board('SoftCommitted', 0) }))
+    await sync(saveAt([2027, 'offseason', 3], { players: [...oneEach(), portal], leavingPlayers: [{ assetName: moves.asset_name, category: 'transfer', reason: 'Playing Time' }], ...board('HardCommitted', 3) }))
+    const d = await sync(saveAt([2027, 'offseason', 6], { players: [...oneEach(), { ...moves, team_id: 0, team: 'Ohio State', team_nick: 'Buckeyes' }] }))
+
+    const stored = (name) => [...cloud.players.values()].find(p => p.name === name)
+    expect(stored('Port Al').movementByYear[2027]).toEqual({ type: 'arrival', arrival: 'transfer_in', fromTid: TID[4] })
+    expect(stored('Port Al').teamsByYear).toEqual({ 2026: TID[4], 2027: USER })
+    expect(stored('Flip Recruit').teamsByYear).toEqual({})
+    for (const p of d.players) {
+      for (const field of ['teamsByYear', 'classByYear', 'movementByYear']) expect(cloud.players.get(p.pid)[field]).toEqual(p[field])
+    }
   })
 })

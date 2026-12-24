@@ -14,10 +14,33 @@ import { jsonRequestBody } from './jsonRequestBody'
 
 const API_BASE = import.meta.env.VITE_API_BASE || ''
 
+const YEAR_MAPS = ['movementByYear', 'teamsByYear', 'classByYear']
+const isMap = (v) => v != null && typeof v === 'object' && !Array.isArray(v)
+const losesKeys = (before, after) => isMap(before) && isMap(after)
+  && Object.keys(before).some((k) => !(k in after) || losesKeys(before[k], after[k]))
+
+/**
+ * One patch per player, for the endpoint. It merges, which can't take a season
+ * out of a map, so a patch that means to names the map in `replace`. The patch
+ * must carry that map whole, which every patch built from `playersByPid` does.
+ *
+ * @param {Map<number, object>} playersByPid - the players the patches were built from
+ * @param {Array<{pid:number, patch:object}>} patches - later ones win
+ */
+export function combinePlayerPatches(playersByPid, patches) {
+  const byPid = new Map()
+  for (const { pid, patch } of patches) byPid.set(pid, { ...byPid.get(pid), ...patch })
+  return [...byPid].map(([pid, patch]) => {
+    const replace = YEAR_MAPS.filter((field) => losesKeys(playersByPid.get(pid)?.[field], patch[field]))
+    return replace.length ? { pid, patch, replace } : { pid, patch }
+  })
+}
+
 /**
  * @param {string} dynastyId
  * @param {object[]} creates - fully-mapped new player objects (arrivals)
- * @param {Array<{pid:number, patch:object}>} patches - merge-patches for existing docs
+ * @param {Array<{pid:number, patch:object, replace?:string[]}>} patches - merge-patches for
+ *   existing docs (see combinePlayerPatches)
  * @param {object} [opts]
  * @param {(done:number,total:number)=>void} [opts.onProgress] - records sent so far
  * @returns {Promise<{ written: number, failed: number }>} totals across every batch

@@ -134,7 +134,7 @@ import { syncDerivedFieldsFromV2, legacyMovementToCanonical, reconcileDevTraitMi
 import { buildDefaultRosterPlayers, buildAllDefaultRosterPlayers, loadDefaultRosterRows, CFB27_LATEST_ROSTER_WEEK } from '../data/defaultRosterLoader'
 import { ownerNewJobData } from '../utils/newJobOwnership'
 import { bulkSeedPlayers } from '../utils/cfb27BulkSeed'
-import { syncPlayersToSubcollection } from '../utils/cfb27SyncPlayers'
+import { combinePlayerPatches, syncPlayersToSubcollection } from '../utils/cfb27SyncPlayers'
 import { chunkUpdateObject } from '../utils/updateChunker'
 import { firestoreDocSize, firestoreValueSize } from '../utils/firestoreSize'
 import { buildSyncPlan } from '../data/cfb27SaveSync'
@@ -11854,9 +11854,10 @@ export function DynastyProvider({ children }) {
         return recalc?.statsByYear ? { ...p, statsByYear: recalc.statsByYear } : p
       })
 
-      if (createsWithStats.length || plan.toUpdatePatches.length || plan.departurePatches.length || statsPatches.length) {
-        const totalPlayerWrites = createsWithStats.length + plan.toUpdatePatches.length + plan.departurePatches.length + statsPatches.length
-        await syncPlayersToSubcollection(dynastyId, createsWithStats, [...plan.toUpdatePatches, ...plan.departurePatches, ...statsPatches], {
+      const playerPatches = combinePlayerPatches(freshPlayersByPid, [...plan.toUpdatePatches, ...plan.departurePatches, ...statsPatches])
+      if (createsWithStats.length || playerPatches.length) {
+        const totalPlayerWrites = createsWithStats.length + playerPatches.length
+        await syncPlayersToSubcollection(dynastyId, createsWithStats, playerPatches, {
           onProgress: (sent, total) => { reportSubProgress('Saving roster…', sent / Math.max(total || totalPlayerWrites, 1)) },
         })
       }
