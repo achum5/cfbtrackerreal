@@ -3790,49 +3790,40 @@ export function migrateToUnifiedGames(dynasty) {
 
   const existingGames = [...(dynasty.games || [])]
   const migratedGames = []
-  const processedKeys = new Set() // Track what we've processed to avoid duplicates
+  const gamesOfType = new Map() // `${year}-${type}` -> the games already there
 
-  // Helper to generate a unique key for dedup
-  const getGameKey = (year, team1, team2, type) => {
-    const teams = [team1, team2].sort().join('-')
-    return `${year}-${teams}-${type}`
+  const addGame = (game) => {
+    const key = `${Number(game.year)}-${game.gameType}`
+    if (!gamesOfType.has(key)) gamesOfType.set(key, [])
+    gamesOfType.get(key).push(game)
+    migratedGames.push(game)
   }
 
-  // Helper to check if game already exists
-  const gameExists = (year, team1, team2, type) => {
-    const key = getGameKey(year, team1, team2, type)
-    if (processedKeys.has(key)) return true
+  const teamTids = (game) => [
+    game.team1Tid ?? getTidFromAbbr(game.team1, dynasty.teams) ?? game.team1,
+    game.team2Tid ?? getTidFromAbbr(game.team2, dynasty.teams) ?? game.team2,
+  ].map(String).sort().join('-')
 
-    // Check in existing games array
-    const found = existingGames.find(g => {
-      const gType = detectGameType(g)
-      if (gType !== type) return false
-      if (Number(g.year) !== Number(year)) return false
-
-      const gTeam1 = g.team1 || g.userTeam
-      const gTeam2 = g.team2 || g.opponent
-      const matchedTeams = [gTeam1, gTeam2].sort().join('-')
-      return matchedTeams === [team1, team2].sort().join('-')
-    })
-
-    return !!found
+  // Newer games hold team ids and older results abbreviations, so compare the
+  // teams by id. A bowl and a conference title game are also the same game when
+  // they are for the same bowl or conference: there is one of each per season.
+  const gameExists = (year, game, type) => {
+    const there = gamesOfType.get(`${Number(year)}-${type}`) || []
+    const teams = teamTids(game)
+    return there.some(g => teamTids(g) === teams
+      || (type === GAME_TYPES.BOWL && g.bowlName === game.bowlName)
+      || (type === GAME_TYPES.CONFERENCE_CHAMPIONSHIP && !!game.conference && g.conference === game.conference))
   }
 
   // Process existing games - add gameType if missing
   existingGames.forEach(game => {
-    const gameType = detectGameType(game)
-    const team1 = game.team1 || game.userTeam
-    const team2 = game.team2 || game.opponent
-    const key = getGameKey(game.year, team1, team2, gameType)
-
-    migratedGames.push({
+    addGame({
       ...game,
-      gameType,
+      gameType: detectGameType(game),
       // Normalize team fields
-      team1: team1,
-      team2: team2
+      team1: game.team1 || game.userTeam,
+      team2: game.team2 || game.opponent
     })
-    processedKeys.add(key)
   })
 
   // Migrate CFP results
@@ -3844,12 +3835,9 @@ export function migrateToUnifiedGames(dynasty) {
     const firstRound = Array.isArray(yearData.firstRound) ? yearData.firstRound : []
     firstRound.forEach(game => {
       if (!game || !game.team1 || !game.team2) return
-      if (gameExists(year, game.team1, game.team2, GAME_TYPES.CFP_FIRST_ROUND)) return
+      if (gameExists(year, game, GAME_TYPES.CFP_FIRST_ROUND)) return
 
-      const key = getGameKey(year, game.team1, game.team2, GAME_TYPES.CFP_FIRST_ROUND)
-      processedKeys.add(key)
-
-      migratedGames.push({
+      addGame({
         id: game.id || `migrate-cfp-fr-${year}-${game.team1}-${game.team2}`,
         year: Number(year),
         gameType: GAME_TYPES.CFP_FIRST_ROUND,
@@ -3868,12 +3856,9 @@ export function migrateToUnifiedGames(dynasty) {
     const quarterfinals = Array.isArray(yearData.quarterfinals) ? yearData.quarterfinals : []
     quarterfinals.forEach(game => {
       if (!game || !game.team1 || !game.team2) return
-      if (gameExists(year, game.team1, game.team2, GAME_TYPES.CFP_QUARTERFINAL)) return
+      if (gameExists(year, game, GAME_TYPES.CFP_QUARTERFINAL)) return
 
-      const key = getGameKey(year, game.team1, game.team2, GAME_TYPES.CFP_QUARTERFINAL)
-      processedKeys.add(key)
-
-      migratedGames.push({
+      addGame({
         id: game.id || `migrate-cfp-qf-${year}-${game.team1}-${game.team2}`,
         year: Number(year),
         gameType: GAME_TYPES.CFP_QUARTERFINAL,
@@ -3893,12 +3878,9 @@ export function migrateToUnifiedGames(dynasty) {
     const semifinals = Array.isArray(yearData.semifinals) ? yearData.semifinals : []
     semifinals.forEach(game => {
       if (!game || !game.team1 || !game.team2) return
-      if (gameExists(year, game.team1, game.team2, GAME_TYPES.CFP_SEMIFINAL)) return
+      if (gameExists(year, game, GAME_TYPES.CFP_SEMIFINAL)) return
 
-      const key = getGameKey(year, game.team1, game.team2, GAME_TYPES.CFP_SEMIFINAL)
-      processedKeys.add(key)
-
-      migratedGames.push({
+      addGame({
         id: game.id || `migrate-cfp-sf-${year}-${game.team1}-${game.team2}`,
         year: Number(year),
         gameType: GAME_TYPES.CFP_SEMIFINAL,
@@ -3918,12 +3900,9 @@ export function migrateToUnifiedGames(dynasty) {
     const championship = Array.isArray(yearData.championship) ? yearData.championship : []
     championship.forEach(game => {
       if (!game || !game.team1 || !game.team2) return
-      if (gameExists(year, game.team1, game.team2, GAME_TYPES.CFP_CHAMPIONSHIP)) return
+      if (gameExists(year, game, GAME_TYPES.CFP_CHAMPIONSHIP)) return
 
-      const key = getGameKey(year, game.team1, game.team2, GAME_TYPES.CFP_CHAMPIONSHIP)
-      processedKeys.add(key)
-
-      migratedGames.push({
+      addGame({
         id: game.id || `migrate-cfp-nc-${year}-${game.team1}-${game.team2}`,
         year: Number(year),
         gameType: GAME_TYPES.CFP_CHAMPIONSHIP,
@@ -3950,12 +3929,9 @@ export function migrateToUnifiedGames(dynasty) {
       weekGames.forEach(game => {
         if (!game || !game.team1 || !game.team2) return
         if (!game.bowlName) return // Skip if no bowl name
-        if (gameExists(year, game.team1, game.team2, GAME_TYPES.BOWL)) return
+        if (gameExists(year, game, GAME_TYPES.BOWL)) return
 
-        const key = getGameKey(year, game.team1, game.team2, GAME_TYPES.BOWL)
-        processedKeys.add(key)
-
-        migratedGames.push({
+        addGame({
           id: game.id || `migrate-bowl-${year}-${game.bowlName.replace(/\s+/g, '-')}`,
           year: Number(year),
           gameType: GAME_TYPES.BOWL,
@@ -3980,12 +3956,9 @@ export function migrateToUnifiedGames(dynasty) {
     const games = Array.isArray(yearData) ? yearData : []
     games.forEach(game => {
       if (!game || !game.team1 || !game.team2) return
-      if (gameExists(year, game.team1, game.team2, GAME_TYPES.CONFERENCE_CHAMPIONSHIP)) return
+      if (gameExists(year, game, GAME_TYPES.CONFERENCE_CHAMPIONSHIP)) return
 
-      const key = getGameKey(year, game.team1, game.team2, GAME_TYPES.CONFERENCE_CHAMPIONSHIP)
-      processedKeys.add(key)
-
-      migratedGames.push({
+      addGame({
         id: game.id || `migrate-cc-${year}-${game.conference || 'unknown'}`,
         year: Number(year),
         gameType: GAME_TYPES.CONFERENCE_CHAMPIONSHIP,
@@ -8946,13 +8919,12 @@ export function DynastyProvider({ children }) {
       // A stored 7 is ambiguous (old-model Training, or current-model
       // Transfers), but only the latter can be reached by anyone active since
       // this migration shipped 2026-07-17 — and they are the ones actively
-      // wedged — so 7 is now left alone. `w >= 8` stays: the current model
-      // has no week 8, so a stored 8 is unambiguously old-model. That also
-      // makes the transform a fixed point (8→7, 7→7), so re-running it on an
-      // already-migrated value is a genuine no-op and the unpersisted flag
-      // stops mattering.
+      // wedged — so 7 is now left alone.
+      //
+      // The week 8 there is now (Transfers) came with _recruitingWeekExpandV1,
+      // which IS stored. An 8 without that flag is old-model.
       if (!migrated._offseasonWeekCollapseV1) {
-        if (migrated.currentPhase === 'offseason' && typeof migrated.currentWeek === 'number') {
+        if (!migrated._recruitingWeekExpandV1 && migrated.currentPhase === 'offseason' && typeof migrated.currentWeek === 'number') {
           const w = migrated.currentWeek
           const newW = w >= 8 ? 7 : w
           if (newW !== w) migrated = { ...migrated, currentWeek: newW }
