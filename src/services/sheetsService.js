@@ -14206,7 +14206,8 @@ async function prefillUnifiedAITab(spreadsheetId, accessToken, sheetId, existing
 // "═══ TITLE ═══" banner in column A and read the data rows that follow until
 // the next banner, rather than trusting fixed row numbers. This tolerates a
 // paste with the wrong line count or no blank padding (the #1 failure mode).
-export function parseUnifiedBoxScoreRows(rows) {
+// `seen` collects the keys of the sections the text contains, even empty ones.
+export function parseUnifiedBoxScoreRows(rows, seen = new Set()) {
   const layout = computeUnifiedTabLayout()
   // Strip banner decoration before matching so a banner survives however the AI
   // dressed it up: box-drawing rules ("═══"/"───"/"━━━"), markdown bold/heading
@@ -14256,7 +14257,7 @@ export function parseUnifiedBoxScoreRows(rows) {
   for (const section of layout.sections) boxScore[section.key] = []
 
   let current = null
-  const seen = new Set() // sections already read — ignore any later duplicate banner
+  // A section already in `seen` was read: ignore any later duplicate banner.
   for (let r = 0; r < (rows || []).length; r++) {
     const row = rows[r] || []
     const a = (row[0] || '').trim()
@@ -14884,6 +14885,7 @@ export async function readScoringSummaryFromSheet(spreadsheetId, dynastyTeams = 
     .filter(row => {
       const hasTeam = row[0] && row[0].trim()
       if (!hasTeam) return false
+      if (hasTeam.toLowerCase() === 'team') return false // pasted header row
       const hasScoreType = row[4] && row[4].trim()
       const patResult = (row[5] || '').trim()
       const is2PTAttempt = patResult.includes('2PT')
@@ -15321,6 +15323,7 @@ export async function readGameTeamStatsFromSheet(spreadsheetId, dynastyTeams = n
     const homeTid = homeTeamAbbr ? getTidFromAbbr(homeTeamAbbr, dynastyTeams) : null
     if (awayTid != null) teamStatsByTid[Number(awayTid)] = awayEntry
     if (homeTid != null) teamStatsByTid[Number(homeTid)] = homeEntry
+    if (awayTid == null && homeTid == null) throw new Error(`Unknown teams in the sheet: ${awayTeamAbbr}, ${homeTeamAbbr}`)
 
     return teamStatsByTid
   } catch (error) {
@@ -15336,10 +15339,11 @@ export async function readGameTeamStatsFromSheet(spreadsheetId, dynastyTeams = n
 // (column A's stat label is pre-filled/protected, so it is never output, and
 // there is no header row). `rows` is that TSV after splitTsv(): an array of
 // [awayValue, homeValue] cells. Stat labels therefore come from the fixed
-// TEAM_STATS_ROWS order (by index), and the team abbreviations come from the
-// GAME (the paste carries neither). Value coercion mirrors the sheet reader
-// 1:1 so paste and Google round-trips produce identical stored data.
-export function parseGameTeamStatsTsv(rows, { awayAbbr, homeAbbr, dynastyTeams = null } = {}) {
+// TEAM_STATS_ROWS order (by index), and the teams come from the GAME (the paste
+// carries neither) — by tid, since a TeamBuilder team can share another team's
+// abbreviation. Value coercion mirrors the sheet reader 1:1 so paste and Google
+// round-trips produce identical stored data.
+export function parseGameTeamStatsTsv(rows, { awayAbbr, homeAbbr, awayTid: awayTidArg, homeTid: homeTidArg, dynastyTeams = null } = {}) {
   const toCamelKey = (label) => label
     .toLowerCase()
     .replace(/[^a-z0-9]+(.)/g, (_, c) => c.toUpperCase())
@@ -15358,8 +15362,8 @@ export function parseGameTeamStatsTsv(rows, { awayAbbr, homeAbbr, dynastyTeams =
   }
 
   const teamStatsByTid = {}
-  const awayTid = awayAbbr ? getTidFromAbbr(awayAbbr, dynastyTeams) : null
-  const homeTid = homeAbbr ? getTidFromAbbr(homeAbbr, dynastyTeams) : null
+  const awayTid = awayTidArg ?? getTidFromAbbr(awayAbbr, dynastyTeams)
+  const homeTid = homeTidArg ?? getTidFromAbbr(homeAbbr, dynastyTeams)
   if (awayTid != null) teamStatsByTid[Number(awayTid)] = awayEntry
   if (homeTid != null) teamStatsByTid[Number(homeTid)] = homeEntry
   return teamStatsByTid

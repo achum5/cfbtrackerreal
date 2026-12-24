@@ -4,7 +4,7 @@ import { Link, useParams, useNavigate, useSearchParams, useLocation } from 'reac
 import { getTeamLogo, getMascotName as getMascotNameFromTeams, stripMascotFromName } from '../../data/teams'
 import { teamAbbreviations } from '../../data/teamAbbreviations'
 import { TEAMS, resolveTid, getCurrentTeamAbbr, getGameTeamInfo, getAbbrFromTeamName, getTidFromAbbr, getOriginalTeamAbbr } from '../../data/teamRegistry'
-import { useDynasty, GAME_TYPES, getCurrentCustomConferences, buildRecordUpdatePayload, calculateTeamRecordFromGames, getStoredTeamRecord, getTeamRecord, getTeamRankForWeek, propagateCFPWinner, isPlayerOnRoster, getRecordAsOfGame, getTeamRatingsForYear, rankSlotForGame } from '../../context/DynastyContext'
+import { useDynasty, GAME_TYPES, getCustomConferencesForYear, buildRecordUpdatePayload, calculateTeamRecordFromGames, getStoredTeamRecord, getTeamRecord, getTeamRankForWeek, propagateCFPWinner, isPlayerOnRoster, getRecordAsOfGame, getTeamRatingsForYear, rankSlotForGame } from '../../context/DynastyContext'
 import { useAuth } from '../../context/AuthContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { getFullRecapPrompt } from '../../services/geminiService'
@@ -34,7 +34,7 @@ import ImageUpload from '../../components/ImageUpload'
 import PasteEntrySteps from '../../components/ui/PasteEntrySteps'
 import { IMAGE_AI_TOOLS } from '../../data/aiTools'
 import { buildScoreGraphicPrompt } from '../../utils/scoreGraphicPrompt'
-import { GRAPHIC_SIDES } from '../../utils/scoreGraphics'
+import { GRAPHIC_SIDES, getShownSide, getEditableGraphics, buildScoreGraphicFields } from '../../utils/scoreGraphics'
 import { matchAndRankPlayers } from '../../utils/playerTagSearch'
 
 // Map abbreviations to mascot names for logo lookup
@@ -342,7 +342,6 @@ export default function GameEdit() {
     natlDefensePOW: '',     // National Defensive Player of the Week
     photos: [],             // Array of ImgBB-hosted photo URLs for this game
     photoTags: {},          // { [photoUrl]: [pid, ...] } — players tagged in each photo
-    scoreGraphic: '',       // legacy: single score-graphic URL (mirrors the shown slot)
     scoreGraphics: {},      // { team1?, neutral?, team2? } — up to three score graphics
     scoreGraphicShown: '',  // which slot the game overview displays
   })
@@ -712,21 +711,6 @@ export default function GameEdit() {
     ...((formData.photos || []).map(u => ({ url: u, isGraphic: false }))),
   ].filter((x, i, arr) => x.url && arr.findIndex(y => y.url === x.url) === i)
 
-  // Build the persisted score-graphic fields from the three-slot editor state:
-  // the slot map (non-empty slots only), the resolved "shown in overview" side,
-  // and a legacy `scoreGraphic` mirror = the shown URL so older readers (game
-  // overview, lightbox, photo gallery) keep working without per-slot awareness.
-  const buildScoreGraphicsSave = () => {
-    const src = formData.scoreGraphics || {}
-    const graphics = {}
-    for (const s of GRAPHIC_SIDES) if (src[s]) graphics[s] = src[s]
-    const sides = GRAPHIC_SIDES.filter(s => graphics[s])
-    const shownSide = (formData.scoreGraphicShown && graphics[formData.scoreGraphicShown])
-      ? formData.scoreGraphicShown
-      : (sides[0] || '')
-    const shownUrl = shownSide ? graphics[shownSide] : (formData.scoreGraphic || '')
-    return { graphics, hasGraphics: sides.length > 0, shownSide, shownUrl }
-  }
   // gameType is editable — the user picks "Regular Season" or
   // "Conference Championship" via the classification dropdown in the
   // form. Bowl/CFP types stay in the dropdown for display but the picker
@@ -887,8 +871,8 @@ export default function GameEdit() {
   const isTeam1UserTeam = team1Tid === userTidForGame
   const isTeam2UserTeam = team2Tid === userTidForGame
 
-  // Auto-detect conference game
-  const customConferences = getCurrentCustomConferences(currentDynasty)
+  // Auto-detect conference game, by the conferences of the game's own season
+  const customConferences = getCustomConferencesForYear(currentDynasty, gameYear)
   const team1Conference = getTeamConference(team1Abbr, customConferences, currentDynasty?.teams)
   const team2Conference = getTeamConference(team2Abbr, customConferences, currentDynasty?.teams)
   const isConferenceGame = team1Conference && team2Conference &&
@@ -1020,9 +1004,10 @@ export default function GameEdit() {
     })
     let { wins = 0, losses = 0, confWins = 0, confLosses = 0 } = baseline
 
-    // For CPU teams whose regular-season games aren't in dynasty.games,
-    // fall back to standings / stored records as the pre-game baseline.
-    if (wins + losses === 0) {
+    // In the postseason, a CPU team whose games aren't in dynasty.games falls
+    // back to its stored record. Never during the season: that record is the
+    // whole season's, so an opener would show the final record plus a game.
+    if (wins + losses === 0 && computedWeekFlags.gameType !== GAME_TYPES.REGULAR) {
       const stored = getStoredTeamRecord(currentDynasty, tid, gameYear)
       if (stored && (stored.wins > 0 || stored.losses > 0)) {
         wins = stored.wins; losses = stored.losses
@@ -1033,7 +1018,7 @@ export default function GameEdit() {
     // Apply the in-progress current game from formData.
     const t1Score = parseInt(formData.team1Score, 10)
     const t2Score = parseInt(formData.team2Score, 10)
-    const confNow = !!(formData.isConferenceGame || isConferenceGame)
+    const confNow = !!formData.isConferenceGame
     if (Number.isFinite(t1Score) && Number.isFinite(t2Score) && t1Score !== t2Score) {
       const isT1 = Number(tid) === Number(team1Tid)
       const teamScore = isT1 ? t1Score : t2Score
@@ -1069,7 +1054,7 @@ export default function GameEdit() {
       existingGame?.team1Score, existingGame?.team2Score,
       existingGame?.isConferenceGame,
       formData.team1Score, formData.team2Score,
-      formData.isConferenceGame, isConferenceGame,
+      formData.isConferenceGame, computedWeekFlags.gameType,
     ]
   )
   const live2 = useMemo(
@@ -1084,7 +1069,7 @@ export default function GameEdit() {
       existingGame?.team1Score, existingGame?.team2Score,
       existingGame?.isConferenceGame,
       formData.team1Score, formData.team2Score,
-      formData.isConferenceGame, isConferenceGame,
+      formData.isConferenceGame, computedWeekFlags.gameType,
     ]
   )
 
@@ -1339,7 +1324,10 @@ export default function GameEdit() {
         team2ConfRecord: existingGame.team2ConfRecord || '',
         location: locationValue,
         aiRecap: existingGame.aiRecap || existingGame.gameNote || '',
-        isConferenceGame: existingGame.isConferenceGame || isConferenceGame,
+        // A played game keeps what was saved with it. A scheduled one may have
+        // been added before its conferences were set, so detect it again.
+        isConferenceGame: !!(existingGame.isConferenceGame
+          || ((existingGame.isConferenceGame == null || !(score1 > 0 || score2 > 0)) && isConferenceGame)),
         // Player of the Week fields
         conferencePOW: existingGame.conferencePOW || '',
         confDefensePOW: existingGame.confDefensePOW || '',
@@ -1353,14 +1341,8 @@ export default function GameEdit() {
             : [''], // Default empty input
         photos: Array.isArray(existingGame.photos) ? existingGame.photos.filter(Boolean) : [],
         photoTags: (existingGame.photoTags && typeof existingGame.photoTags === 'object') ? existingGame.photoTags : {},
-        scoreGraphic: existingGame.scoreGraphic || '',
-        // Three-slot score graphics. Migrate a legacy single graphic into the
-        // neutral slot so it stays visible in the overview after re-save.
-        scoreGraphics: (existingGame.scoreGraphics && typeof existingGame.scoreGraphics === 'object')
-          ? { ...existingGame.scoreGraphics }
-          : (existingGame.scoreGraphic ? { neutral: existingGame.scoreGraphic } : {}),
-        scoreGraphicShown: existingGame.scoreGraphicShown
-          || (existingGame.scoreGraphics ? '' : (existingGame.scoreGraphic ? 'neutral' : '')),
+        scoreGraphics: getEditableGraphics(existingGame),
+        scoreGraphicShown: getShownSide(existingGame) || '',
       })
       // Restore the saved auto-fill choice so a manually-entered record
       // (auto-fill OFF) stays OFF on reopen and isn't recomputed/overwritten.
@@ -1641,7 +1623,7 @@ export default function GameEdit() {
         // and clobbers the manual record with the games-only calculation.
         recordsAutoFilled: autoFillRecords,
         homeTeamTid,
-        isConferenceGame: formData.isConferenceGame || isConferenceGame,
+        isConferenceGame: !!formData.isConferenceGame,
         aiRecap: formData.aiRecap,
         // Player of the Week fields - always include to allow clearing
         conferencePOW: formData.conferencePOW || '',
@@ -1663,11 +1645,8 @@ export default function GameEdit() {
         // Preserve cfpSlot for CFP games (critical for winner propagation)
         ...(existingGame?.cfpSlot && { cfpSlot: existingGame.cfpSlot }),
         ...(existingGame?.cfpRound && { cfpRound: existingGame.cfpRound }),
-        // Save links as array (filter out empty entries)
-        ...(() => {
-          const validLinks = formData.links.filter(l => l.trim())
-          return validLinks.length > 0 ? { links: validLinks } : {}
-        })(),
+        // Always written, so removing the last link sticks.
+        links: formData.links.filter(l => l.trim()),
         // Photos — array of ImgBB-hosted URLs uploaded via the Photos
         // section. Always persisted (even if empty) so deletes stick.
         photos: Array.isArray(formData.photos) ? formData.photos.filter(Boolean) : [],
@@ -1676,14 +1655,7 @@ export default function GameEdit() {
         photoTags: prunePhotoTags(formData.photoTags, [...(formData.photos || []), ...GRAPHIC_SIDES.map(s => formData.scoreGraphics?.[s])].filter(Boolean)),
         // Score graphics — up to three (team1 / neutral / team2). `scoreGraphic`
         // mirrors the slot shown in the overview so legacy readers keep working.
-        ...(() => {
-          const { graphics, hasGraphics, shownSide, shownUrl } = buildScoreGraphicsSave()
-          return {
-            ...(hasGraphics ? { scoreGraphics: graphics } : {}),
-            ...(shownSide ? { scoreGraphicShown: shownSide } : {}),
-            ...(shownUrl ? { scoreGraphic: shownUrl } : {}),
-          }
-        })(),
+        ...buildScoreGraphicFields(formData.scoreGraphics, formData.scoreGraphicShown),
       }
 
       // Update or add game - build updated games array for CFP propagation and record calc
@@ -1876,7 +1848,7 @@ export default function GameEdit() {
         // and clobbers the manual record with the games-only calculation.
         recordsAutoFilled: autoFillRecords,
         homeTeamTid,
-        isConferenceGame: formData.isConferenceGame || isConferenceGame,
+        isConferenceGame: !!formData.isConferenceGame,
         aiRecap: formData.aiRecap,
         // Player of the Week fields - always include to allow clearing
         conferencePOW: formData.conferencePOW || '',
@@ -1898,11 +1870,8 @@ export default function GameEdit() {
         // Preserve cfpSlot for CFP games (critical for winner propagation)
         ...(existingGame?.cfpSlot && { cfpSlot: existingGame.cfpSlot }),
         ...(existingGame?.cfpRound && { cfpRound: existingGame.cfpRound }),
-        // Save links as array (filter out empty entries)
-        ...(() => {
-          const validLinks = formData.links.filter(l => l.trim())
-          return validLinks.length > 0 ? { links: validLinks } : {}
-        })(),
+        // Always written, so removing the last link sticks.
+        links: formData.links.filter(l => l.trim()),
         // Photos — array of ImgBB-hosted URLs uploaded via the Photos
         // section. Always persisted (even if empty) so deletes stick.
         photos: Array.isArray(formData.photos) ? formData.photos.filter(Boolean) : [],
@@ -1911,14 +1880,7 @@ export default function GameEdit() {
         photoTags: prunePhotoTags(formData.photoTags, [...(formData.photos || []), ...GRAPHIC_SIDES.map(s => formData.scoreGraphics?.[s])].filter(Boolean)),
         // Score graphics — up to three (team1 / neutral / team2). `scoreGraphic`
         // mirrors the slot shown in the overview so legacy readers keep working.
-        ...(() => {
-          const { graphics, hasGraphics, shownSide, shownUrl } = buildScoreGraphicsSave()
-          return {
-            ...(hasGraphics ? { scoreGraphics: graphics } : {}),
-            ...(shownSide ? { scoreGraphicShown: shownSide } : {}),
-            ...(shownUrl ? { scoreGraphic: shownUrl } : {}),
-          }
-        })(),
+        ...buildScoreGraphicFields(formData.scoreGraphics, formData.scoreGraphicShown),
       }
 
       // Update or add game - build updated games array for CFP propagation and record calc
@@ -1994,39 +1956,41 @@ export default function GameEdit() {
     try {
       const games = currentDynasty.games || []
       const existingGame = games.find(g => g.id === currentGameId)
+      if (!existingGame) throw new Error(`Game ${currentGameId} not found`)
 
-      if (existingGame) {
-        const teamsForResolve = currentDynasty?.teams || currentDynasty?.customTeams
-        let updatedGame = existingGame
+      const teamsForResolve = currentDynasty?.teams || currentDynasty?.customTeams
+      let updatedGame = existingGame
 
-        // Route each sheet's data to the canonical byTid store via the
-        // helpers. Player-stats data is keyed by the target team's tid;
-        // team-stats data arrives already tid-keyed from the sheet reader;
-        // scoringSummary is a flat array (unchanged).
-        if (boxScoreModalType === 'teamStats') {
-          const canon = canonicalBoxScore(updatedGame, teamsForResolve) || { byTid: {}, teamStatsByTid: {}, scoringSummary: [] }
-          updatedGame = {
-            ...updatedGame,
-            boxScore: {
-              byTid: canon.byTid,
-              teamStatsByTid: data || {},
-              scoringSummary: canon.scoringSummary || []
-            }
-          }
-        } else if (boxScoreModalType === 'scoring') {
-          updatedGame = setScoringSummary(updatedGame, data || [], teamsForResolve)
-        } else if (boxScoreModalType === 'playerStats') {
-          if (boxScoreModalTargetTid != null) {
-            updatedGame = setPlayerStatsForTid(updatedGame, boxScoreModalTargetTid, data || {}, teamsForResolve)
+      // Route each sheet's data to the canonical byTid store via the
+      // helpers. Player-stats data is keyed by the target team's tid;
+      // team-stats data arrives already tid-keyed from the sheet reader;
+      // scoringSummary is a flat array (unchanged).
+      if (boxScoreModalType === 'teamStats') {
+        const canon = canonicalBoxScore(updatedGame, teamsForResolve) || { byTid: {}, teamStatsByTid: {}, scoringSummary: [] }
+        updatedGame = {
+          ...updatedGame,
+          boxScore: {
+            byTid: canon.byTid,
+            teamStatsByTid: { ...canon.teamStatsByTid, ...data },
+            scoringSummary: canon.scoringSummary || []
           }
         }
-
-        // Use addGame to ensure delta tracking is applied for player stats
-        // This prevents double-counting when editing a game multiple times
-        await addGame(currentDynasty.id, updatedGame)
+      } else if (boxScoreModalType === 'scoring') {
+        updatedGame = setScoringSummary(updatedGame, data || [], teamsForResolve)
+      } else if (boxScoreModalType === 'playerStats') {
+        if (boxScoreModalTargetTid != null) {
+          updatedGame = setPlayerStatsForTid(updatedGame, boxScoreModalTargetTid, data || {}, teamsForResolve)
+        }
       }
+
+      // Use addGame to ensure delta tracking is applied for player stats
+      // This prevents double-counting when editing a game multiple times
+      await addGame(currentDynasty.id, updatedGame)
     } catch (error) {
       console.error('Error saving box score data:', error)
+      // Tells the entry window to stay open and say so, instead of reporting
+      // the stats as imported.
+      throw new Error('Could not save these stats. Please try again.')
     }
   }
 

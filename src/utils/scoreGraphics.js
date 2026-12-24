@@ -59,3 +59,18 @@ export function getTeamScoreGraphic(game, tid) {
   if (hasMultiGraphics(game)) return getScoreGraphicMap(game)[side] || ''
   return game?.scoreGraphic || ''
 }
+
+// The slots to show in an editor: a legacy single graphic is the neutral one.
+export function getEditableGraphics(game) {
+  if (hasMultiGraphics(game)) return { ...game.scoreGraphics }
+  return game?.scoreGraphic ? { neutral: game.scoreGraphic } : {}
+}
+
+// The stored fields for a set of slots, `scoreGraphic` mirroring the shown one
+// for legacy readers. Always all three: a save merges over the old game, so a
+// field left out when empty would keep an image the user just removed.
+export function buildScoreGraphicFields(slots, shown) {
+  const scoreGraphics = Object.fromEntries(GRAPHIC_SIDES.filter((s) => slots?.[s]).map((s) => [s, slots[s]]))
+  const scoreGraphicShown = getShownSide({ scoreGraphics, scoreGraphicShown: shown }) || ''
+  return { scoreGraphics, scoreGraphicShown, scoreGraphic: scoreGraphics[scoreGraphicShown] || '' }
+}

@@ -760,6 +760,37 @@ export function createOrUpdateBowlGameShell(existingGames, { bowlName, year, use
 }
 
 /**
+ * The bowl game the current season's saved bowl answer says should exist but
+ * doesn't (dynasties from before the answer created the game itself). Returns
+ * { shell, games } to save, or null when there is nothing to add.
+ *
+ * Only the current season: for past seasons a missing game can mean the user
+ * removed it, or that the answer was for a school they no longer coach.
+ */
+export function backfillBowlGameShell(dynasty) {
+  const year = Number(dynasty?.currentYear)
+  const data = dynasty?.bowlEligibilityDataByYear?.[year]
+  if (!data?.eligible || !data.bowlGame) return null
+  // The answer is about the dynasty's own team, not a second team being viewed.
+  const userTid = getDynastyOwnTid(dynasty, year)
+  const games = dynasty.games || []
+  const existing = games.find(g => g && Number(g.year) === year && (
+    g.bowlName === data.bowlGame ||
+    (g.isBowlGame && (Number(g.team1Tid) === userTid || Number(g.team2Tid) === userTid))
+  ))
+  if (existing) return null
+  const opponentTid = data.opponentTid ?? getTidFromTeamName(data.opponent, dynasty.teams)
+  const next = createOrUpdateBowlGameShell(games, {
+    bowlName: data.bowlGame,
+    year,
+    userTid,
+    opponentTid,
+    isWeek1: isBowlInWeek1(data.bowlGame, dynasty),
+  })
+  return next === games ? null : { shell: next[next.length - 1], games: next }
+}
+
+/**
  * `games` with each game in `changed` replacing the one with the same id, or
  * added when there is none. Every other game is kept as it is.
  */
@@ -2392,6 +2423,30 @@ export function getUserTidForYear(dynasty, year) {
     if (tid != null) return Number(tid)
   }
   return null
+}
+
+/**
+ * The team the dynasty itself played `year` with, as opposed to the owner's
+ * second team or another member's. currentTid can't tell: it follows whichever
+ * team is being viewed.
+ */
+export function getDynastyOwnTid(dynasty, year) {
+  const teamIn = (coach, y) => Number(coach.byYear?.[String(y)]?.teamTid)
+  const mine = getCoachesControlledBy(dynasty, dynasty?.userId).filter(c => teamIn(c, year))
+  if (mine.length === 0) return getUserTidForYear(dynasty, year)
+  // With several teams, coachTeamByYear says which one. It is written when a
+  // season starts; before that, last season's entry finds the same coach.
+  const recorded = (y) => mine.find(c => teamIn(c, y) && teamIn(c, y) === Number(dynasty.coachTeamByYear?.[y]?.tid))
+  return teamIn(recorded(year) || recorded(Number(year) - 1) || mine[0], year)
+}
+
+/**
+ * Answers saved per season without a team (the "...ByYear" fields) are about
+ * the dynasty's own team only. This tells whether `tid` is that team.
+ */
+export function isDynastyOwnTeam(dynasty, tid, year) {
+  const ownTid = getDynastyOwnTid(dynasty, year)
+  return ownTid == null || Number(ownTid) === Number(tid)
 }
 
 /**
@@ -7299,30 +7354,56 @@ export function getConferenceChampionshipData(dynasty, tidOrAbbr, year) {
   if (teamYear) return teamYear
 
   // Fall back to year-only structure (legacy format)
+  if (tid != null && !isDynastyOwnTeam(dynasty, tid, year)) return null
   return dynasty.conferenceChampionshipDataByYear?.[year] ||
          dynasty.conferenceChampionshipDataByYear?.[String(year)] || null
 }
 
 /**
- * Get bowl eligibility data for a given team and year
- * Checks tid-based byYear first, then team-centric, then year-only for backward compatibility
+ * updateDynasty payload that changes `patch` in a team's conference
+ * championship answers, in every place getConferenceChampionshipData reads.
  */
-export function getBowlEligibilityData(dynasty, teamAbbr, year) {
-  if (!dynasty) return null
-
-  // Try NEW tid-based byYear structure first (Phase 7 migration)
-  const tid = getTidFromAbbr(teamAbbr, dynasty)
-  if (tid && dynasty.teams?.[tid]?.byYear?.[year]?.bowlEligibilityData) {
-    return dynasty.teams[tid].byYear[year].bowlEligibilityData
+export function buildConferenceChampionshipUpdate(dynasty, tid, year, patch) {
+  const abbr = dynasty.teams?.[tid]?.abbr || getAbbrFromTid(dynasty.teams, tid)
+  const ccData = { ...getConferenceChampionshipData(dynasty, Number(tid), year), ...patch }
+  const byTeamYear = { ...dynasty.conferenceChampionshipDataByTeamYear }
+  // Dual-keyed under abbr AND tid (rename-safe).
+  for (const key of [abbr, tid].filter(Boolean)) byTeamYear[key] = { ...byTeamYear[key], [year]: ccData }
+  const byYear = dynasty.conferenceChampionshipDataByYear || {}
+  const team = dynasty.teams?.[tid]
+  return {
+    conferenceChampionshipDataByTeamYear: byTeamYear,
+    ...(isDynastyOwnTeam(dynasty, tid, year) && {
+      conferenceChampionshipDataByYear: { ...byYear, [year]: { ...byYear[year], ...ccData } },
+    }),
+    ...(team && {
+      teams: {
+        ...dynasty.teams,
+        [tid]: { ...team, byYear: { ...team.byYear, [year]: { ...team.byYear?.[year], conferenceChampionshipData: ccData } } },
+      },
+    }),
   }
+}
 
-  // Check team-centric structure (drift-aware via tid)
-  const teamYear = lookupByTeamYear(dynasty.bowlEligibilityDataByTeamYear, dynasty, tid ?? teamAbbr, year)
-  if (teamYear) return teamYear
+/**
+ * A team's "Did you make a bowl?" answers for a season. The dynasty's own team
+ * uses the season-wide field; every other controlled team has its own, so one
+ * coach's answer never replaces another's.
+ */
+export function getBowlEligibilityData(dynasty, tid, year) {
+  const answers = isDynastyOwnTeam(dynasty, tid, year)
+    ? dynasty?.bowlEligibilityDataByYear
+    : dynasty?.bowlEligibilityDataByTeamYear?.[tid]
+  return answers?.[year] || null
+}
 
-  // Fall back to year-only structure (legacy format)
-  return dynasty.bowlEligibilityDataByYear?.[year] ||
-         dynasty.bowlEligibilityDataByYear?.[String(year)] || null
+/** updateDynasty payload that saves what getBowlEligibilityData reads. */
+export function buildBowlEligibilityUpdate(dynasty, tid, year, data) {
+  if (isDynastyOwnTeam(dynasty, tid, year)) {
+    return { bowlEligibilityDataByYear: { ...dynasty.bowlEligibilityDataByYear, [year]: data } }
+  }
+  const byTeam = dynasty.bowlEligibilityDataByTeamYear
+  return { bowlEligibilityDataByTeamYear: { ...byTeam, [tid]: { ...byTeam?.[tid], [year]: data } } }
 }
 
 /**
@@ -16117,8 +16198,10 @@ export function DynastyProvider({ children }) {
       nextWeek = 1
 
       // Execute pending coordinator firing if any
-      // Read from conferenceChampionshipDataByYear (where Dashboard saves it)
-      const ccDataForYear = dynasty.conferenceChampionshipDataByYear?.[dynasty.currentYear] || {}
+      // dynasty.coachingStaff is the dynasty's own team's staff, so only that
+      // team's answer counts (another team's coach may have answered last).
+      const ownTid = getDynastyOwnTid(dynasty, dynasty.currentYear)
+      const ccDataForYear = getConferenceChampionshipData(dynasty, ownTid, dynasty.currentYear) || {}
       const pendingFiring = ccDataForYear.pendingFiring
       if (pendingFiring && pendingFiring !== 'none') {
         const firedOCName = (pendingFiring === 'oc' || pendingFiring === 'both') ? dynasty.coachingStaff?.ocName : null

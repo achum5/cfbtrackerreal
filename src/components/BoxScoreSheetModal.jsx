@@ -18,6 +18,7 @@ import {
   sheetExists
 } from '../services/sheetsService'
 import { splitTsv } from '../utils/tsvParse'
+import { parseTeamStatsPaste, teamStatKey } from '../utils/teamStatsPaste'
 import { getTeamLogoRobust } from '../utils/teamLogo'
 import PlayerStatsPasteGrid from './PlayerStatsPasteGrid'
 import LocalDataEntry from './ui/LocalDataEntry'
@@ -37,26 +38,6 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import { getPlayerStatsForTid, getTeamStatsForTid, getPlayerStatsSheetIdForTid, canonicalBoxScore, setScoringSummary } from '../utils/boxScoreHelpers'
 import { AI_UNIFIED_TAB, computeUnifiedTabLayout, SCORING_SUMMARY } from '../data/boxScoreConstants'
 import SheetLoadingHint from './SheetLoadingHint'
-
-// A pasted team-stats line is "<away>\t<home>", both numeric or blank. AIs
-// sometimes wrap the data in prose ("Here you go!", a trailing note); those
-// survive splitTsv as single non-numeric cells. Keep only real data rows so
-// the fixed-order index mapping (line N -> TEAM_STATS_ROWS[N]) can't be thrown
-// off by a stray sentence. A lone numeric/blank cell is a real "value\t" row
-// whose blank home value collapsed away on trim, so it stays.
-const isTeamStatsDataRow = (cells) => {
-  if (cells.length >= 2) return true
-  const v = (cells[0] ?? '').trim()
-  return v === '' || !Number.isNaN(Number(v))
-}
-
-// "First Downs" -> "firstDowns" — the camelCase key team-stats values are
-// stored under in teamStatsByTid. Matches the sheet reader + paste parser
-// exactly, so existing data round-trips back into the grid by the same key.
-const teamStatKey = (label) => label
-  .toLowerCase()
-  .replace(/[^a-z0-9]+(.)/g, (_, c) => c.toUpperCase())
-  .replace(/^./, (c) => c.toLowerCase())
 
 // Strict roster-name entry (prompt + sheet dropdown) only kicks in for teams
 // that actually have a tracked roster with plenty of players. This is the gate
@@ -1304,6 +1285,7 @@ FINAL CHECK before you send
   const handleScoringImport = async (text) => {
     const teams = currentDynasty?.teams || currentDynasty?.customTeams
     const data = await readScoringSummaryFromSheet(null, teams, { rows: splitTsv(text) })
+    if (data.length === 0) throw new Error('No plays found in what you pasted. Nothing was saved.')
     await onSave(data)
     handleClose()
   }
@@ -1511,41 +1493,14 @@ FINAL CHECK before you send
   }, [isOpen, pasteMode, sheetType, game, awayTeamTid, homeTeamTid])
 
   // ── Team-stats paste grid (pilot) ─────────────────────────────────────
-  // Raw TSV text <-> the editable grid, kept in sync both ways. tsvToStatRows
-  // parses pasted text (prose/fences stripped) onto the fixed 30-row order;
-  // statRowsToTsv renders the grid back to "<away>\t<home>" lines for the
-  // optional textarea.
-  const tsvToStatRows = (text) => {
-    const parsed = splitTsv(text).filter(isTeamStatsDataRow)
-    // If the AI echoed the stat-label column (rows like "First Downs\t18\t21"),
-    // key each row to its stat BY LABEL instead of by position — otherwise a
-    // label echo, a dropped line, or a reordered line silently shifts every
-    // stat onto the wrong row (the same class as the schedule paste bug).
-    const labelToIndex = new Map()
-    TEAM_STATS_ROWS.forEach((label, i) => labelToIndex.set(teamStatKey(label), i))
-    const labeledCount = parsed.filter(
-      (c) => c.length >= 3 && labelToIndex.has(teamStatKey(String(c[0] || '')))
-    ).length
-    if (labeledCount > 0 && labeledCount >= Math.min(5, parsed.length)) {
-      const out = TEAM_STATS_ROWS.map(() => ({ away: '', home: '' }))
-      for (const c of parsed) {
-        const idx = labelToIndex.get(teamStatKey(String(c[0] || '')))
-        if (idx == null) continue
-        out[idx] = { away: String(c[1] ?? '').trim(), home: String(c[2] ?? '').trim() }
-      }
-      return out
-    }
-    return TEAM_STATS_ROWS.map((_, i) => ({
-      away: (parsed[i]?.[0] ?? '').toString().trim(),
-      home: (parsed[i]?.[1] ?? '').toString().trim(),
-    }))
-  }
+  // Raw TSV text <-> the editable grid, kept in sync both ways. statRowsToTsv
+  // renders the grid back to "<away>\t<home>" lines for the optional textarea.
   const statRowsToTsv = (grid) => grid.map((r) => `${r.away}\t${r.home}`).join('\n')
 
   // Pasted/typed raw text -> fill the grid (textarea keeps the verbatim text).
   const applyRawText = (text) => {
     setRawText(text)
-    setStatRows(tsvToStatRows(text))
+    setStatRows(parseTeamStatsPaste(text))
   }
 
 
@@ -1624,6 +1579,8 @@ FINAL CHECK before you send
       const teamStatsByTid = parseGameTeamStatsTsv(statRows.map((r) => [r.away, r.home]), {
         awayAbbr: awayTeamAbbr,
         homeAbbr: homeTeamAbbr,
+        awayTid: awayTeamTid,
+        homeTid: homeTeamTid,
         dynastyTeams: currentDynasty?.teams || currentDynasty?.customTeams,
       })
       if (Object.keys(teamStatsByTid).length === 0) {

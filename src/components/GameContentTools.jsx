@@ -9,7 +9,7 @@ import { extractSocialBlock, parseSocialLines, resolveSocialPosts, buildHandleIn
 import { uploadImages } from '../utils/imageUpload'
 import { readClipboardImageAsFile } from '../utils/clipboardImage'
 import { buildScoreGraphicPrompt } from '../utils/scoreGraphicPrompt'
-import { GRAPHIC_SIDES } from '../utils/scoreGraphics'
+import { GRAPHIC_SIDES, getEditableGraphics, buildScoreGraphicFields } from '../utils/scoreGraphics'
 import { Card, Button, Textarea, Modal, Select } from './ui'
 import { useToast } from './ui/Toast'
 import RecapSettingsModal from './RecapSettingsModal'
@@ -599,7 +599,7 @@ function ScoreGraphicCard({ game, team1Tid, team2Tid, team1Name, team2Name, team
   const activeSide = graphicFeaturedSide ?? autoSide
   const featuredTeamNum = activeSide === 'neutral' ? 0 : activeSide === 'team2' ? 2 : 1
 
-  const sgMap = game.scoreGraphics || {}
+  const sgMap = getEditableGraphics(game)
   const uploadedSides = GRAPHIC_SIDES.filter(s => sgMap[s])
   const shownSide = (game.scoreGraphicShown && sgMap[game.scoreGraphicShown]) ? game.scoreGraphicShown : (uploadedSides[0] || '')
   const sideLabel = { team1: team1Name || 'Team 1', neutral: 'Neutral', team2: team2Name || 'Team 2' }
@@ -688,7 +688,7 @@ function ScoreGraphicCard({ game, team1Tid, team2Tid, team1Name, team2Name, team
           <Select
             size="sm"
             value={shownSide}
-            onChange={(e) => patchGame({ scoreGraphicShown: e.target.value })}
+            onChange={(e) => patchGame(buildScoreGraphicFields(sgMap, e.target.value))}
             className="flex-1 min-w-0"
           >
             {uploadedSides.length === 0 && <option value="">None uploaded</option>}
@@ -764,13 +764,7 @@ function ScoreGraphicCard({ game, team1Tid, team2Tid, team1Name, team2Name, team
               value={sgMap[activeSide] || ''}
               disabled={isViewOnly}
               onChange={(url) => {
-                const next = { ...sgMap }
-                if (url) next[activeSide] = url
-                else delete next[activeSide]
-                let shown = game.scoreGraphicShown
-                if (url && (!shown || !next[shown])) shown = activeSide
-                if (!shown || !next[shown]) shown = GRAPHIC_SIDES.find(s => next[s]) || ''
-                patchGame({ scoreGraphics: next, scoreGraphicShown: shown })
+                patchGame(buildScoreGraphicFields({ ...sgMap, [activeSide]: url }, shownSide || activeSide))
               }}
               teamColors={{ primary: 'var(--text-primary)', secondary: 'var(--surface-1)' }}
               placeholder="Paste image or URL…"
