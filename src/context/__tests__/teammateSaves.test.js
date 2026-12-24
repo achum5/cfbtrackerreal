@@ -41,6 +41,32 @@ for (const [who, user, premium] of [['the owner', USER, true], ['an invited memb
   })
 }
 
+it('rankings, signing classes and season data stay on screen for a member when someone else saves', async () => {
+  seed()
+  putInCloud(CLOUD_ID, inCloud(CLOUD_ID), {
+    seasons: { 2027: { year: 2027, rankByWeekByTeam: { 2: { 3: 7 } }, awards: { heisman: { player: 'X' } } } },
+    recruitingClasses: { '2_2027': { roster: [{ name: 'Signee' }] } },
+  })
+  signIn({ user: MATE })
+  cloud.premium.add(USER.uid)
+  const app = await openApp(CLOUD_ID)
+  const shown = () => {
+    const { rankByWeek, recruitingClassRoster } = app.v.currentDynasty.teams[2].byYear[2027]
+    return [rankByWeek, recruitingClassRoster, app.v.currentDynasty.awardsByYear?.[2027]]
+  }
+  const before = structuredClone(shown())
+  expect(before).toEqual([{ 3: 7 }, [{ name: 'Signee' }], { heisman: { player: 'X' } }])
+
+  saveFromElsewhere(CLOUD_ID, { currentWeek: 4 })
+  await settle(60)
+  expect(app.v.currentDynasty.currentWeek).toBe(4)
+  expect(shown()).toEqual(before)
+
+  await app.v.selectDynasty(CLOUD_ID) // from the list, as when coming back from Home
+  await settle(30)
+  expect(shown()).toEqual(before)
+})
+
 it('a save of your own is not read back from the server', async () => {
   seed()
   signIn({ premium: true })

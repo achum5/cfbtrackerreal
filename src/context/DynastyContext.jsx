@@ -22292,6 +22292,20 @@ export function DynastyProvider({ children }) {
     sharedDynastiesRef.current = sharedDynasties
   }, [sharedDynasties])
 
+  // The main doc carries nothing that lives in a collection of its own, and
+  // lacks the rankings, schedules and signing classes under `teams` too. Put
+  // back what is loaded, so a new version of the main doc doesn't blank it.
+  const keepLoadedData = (fresh, loaded) => {
+    const kept = {}
+    for (const field of ['players', 'games', 'weekRecapsByYear', 'recruitingDatabasePlayers', 'teamFuture', ...ALL_SEASONAL_FIELD_NAMES]) {
+      if (loaded[field] !== undefined) kept[field] = loaded[field]
+    }
+    // `teams` has this page's own latest edits of those fields.
+    Object.assign(kept, stripTeamsByYearFlatFields(loaded.teams).extracted)
+    const { extracted: classes } = stripRecruitingClassRosterFromTeams(loaded.teams)
+    return foldTeamsByYearFieldsFromFlat({ ...fresh, ...kept, teams: foldRecruitingClassesIntoTeams(fresh.teams, classes) })
+  }
+
   // Re-pull a shared dynasty's subcollections and push fresh data into both
   // the shared-list entry and currentDynasty. This is the live-sync path for
   // editors: the shared-dynasty listener only carries main-doc metadata, so
@@ -22304,8 +22318,10 @@ export function DynastyProvider({ children }) {
     const guard = () => skipListenerUpdatesCountRef.current === 0 && !phaseTransitionInProgressRef.current
     const apply = (patch) => {
       if (!Object.keys(patch).length) return
-      setSharedDynasties(prev => prev.map(d => String(d.id) === String(dynId) ? { ...d, ...patch } : d))
-      setCurrentDynasty(prev => (prev && String(prev.id) === String(dynId)) ? { ...prev, ...patch } : prev)
+      const hasSeasonData = Object.keys(patch).some(isSeasonalField)
+      const patched = (d) => (hasSeasonData ? foldTeamsByYearFieldsFromFlat({ ...d, ...patch }) : { ...d, ...patch })
+      setSharedDynasties(prev => prev.map(d => String(d.id) === String(dynId) ? patched(d) : d))
+      setCurrentDynasty(prev => (prev && String(prev.id) === String(dynId)) ? patched(prev) : prev)
     }
     const applyCached = (patch) => {
       // Recent-write protection (same rule as the owner path's
@@ -22388,10 +22404,7 @@ export function DynastyProvider({ children }) {
       const recruitingWeekShiftsHere = []
       const migratedShared = applyMigrations(tagged.map(d => {
         const old = prevById.get(String(d.id))
-        if (old && (old.players || old.games)) {
-          return { ...d, players: old.players, games: old.games, weekRecapsByYear: old.weekRecapsByYear }
-        }
-        return d
+        return old && (old.players || old.games) ? keepLoadedData(d, old) : d
       }), recruitingWeekShiftsHere)
       setSharedDynasties(migratedShared)
       persistRecruitingWeekShifts(recruitingWeekShiftsHere)
@@ -22408,12 +22421,7 @@ export function DynastyProvider({ children }) {
         // the metadata-only snapshot doesn't blank them.
         setCurrentDynasty(prev => {
           if (!prev || String(prev.id) !== String(openId)) return prev
-          const merged = { ...prev }
-          for (const [k, v] of Object.entries(openFresh)) {
-            if (k === 'players' || k === 'games' || k === 'weekRecapsByYear') continue
-            if (ALL_SEASONAL_FIELD_NAMES.includes(k)) continue
-            merged[k] = v
-          }
+          const merged = { ...prev, ...keepLoadedData(openFresh, prev) }
           // Same stale-echo protection the owner path gets: a snapshot
           // arriving within the recent-write window must not revert fields
           // this editor just saved (skip-counter drain alone is shorter than
