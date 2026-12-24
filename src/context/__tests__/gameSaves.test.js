@@ -87,4 +87,51 @@ describe.each([['device', deviceDynasty], ['cloud', cloudDynasty]])('%s dynasty'
     expect(rank(app, 1, 1)).toBe(12)
     expect(app.dynasty.games).toHaveLength(1)
   })
+
+  describe('saving a week of scores', () => {
+    const row = (homeTid, awayTid, homeScore, awayScore, over = {}) => ({ homeTid, awayTid, homeScore, awayScore, homeRank: null, awayRank: null, neutral: false, ...over })
+    const stored = (app) => (kind === 'cloud' ? [...cloud.games.values()] : app.dynasty.games)
+
+    it('keeps the regular-season game of two teams that met again for the title', async () => {
+      const app = openDynasty(DynastyProvider, make({ teams: teams(), games: [
+        game('weekly-2030-w3-10-11', 3, 10, 11, 20, 17, { source: 'weekly-scores' }),
+        game('ccg', 'CCG', 10, 11, 30, 3, { gameType: 'conference_championship', isConferenceChampionship: true }),
+      ] }))
+      await app.call('saveWeeklyScores', [row(10, 11, 21, 17)], YEAR, 3)
+      expect(stored(app).map((g) => [g.id, g.team1Score]).sort()).toEqual([['ccg', 30], ['weekly-2030-w3-10-11', 21]])
+      // The title result pasted into a numbered week is not a second game.
+      await app.call('saveWeeklyScores', [row(11, 10, 3, 30), row(12, 13, 7, 0)], YEAR, 14)
+      expect(app.dynasty.games).toHaveLength(3)
+    })
+
+    it('keeps what the paste does not have, on the side it belongs to', async () => {
+      const details = { quarters: { team1: { Q1: 10 }, team2: { Q1: 3 } }, statsContributed: { a: 1 }, scoutingNotes: 'x' }
+      const app = openDynasty(DynastyProvider, make({ teams: teams({ 11: { rankByWeek: { 3: 7 } } }), games: [
+        game('g1', 3, 10, 11, 20, 17, { ...details, winner: 'OLD', homeTeamTid: 11, team1Rank: 4 }),
+      ] }))
+      await app.call('saveWeeklyScores', [row(11, 10, 24, 20)], YEAR, 3)
+      const [saved] = stored(app)
+      expect(saved).toMatchObject({ id: 'g1', team1Tid: 10, team2Tid: 11, team1Score: 20, team2Score: 24, winnerTid: 11, homeTeamTid: 11, team1Rank: 4, team2Rank: 7, ...details })
+      expect(saved.winner).toBeUndefined()
+      expect(app.dynasty.games).toHaveLength(1)
+    })
+
+    it('keeps a finished game whose scores are blank in the paste', async () => {
+      const app = openDynasty(DynastyProvider, make({ teams: teams(), games: [game('w', 3, 10, 11, 20, 17, { source: 'weekly-scores' })] }))
+      await app.call('saveWeeklyScores', [row(10, 11, null, null), row(12, 13, 7, 0)], YEAR, 3)
+      expect(stored(app).map((g) => g.team1Score).sort()).toEqual([20, 7])
+    })
+
+    it('fills in your own scheduled game once, and leaves a finished one alone', async () => {
+      const app = openDynasty(DynastyProvider, make({ teams: teams(), games: [
+        game('g3', 3, 1, 2, 0, 0, { isPlayed: false, homeTeamTid: null }),
+      ] }))
+      await app.call('saveWeeklyScores', [row(2, 1, 10, 31)], YEAR, 3)
+      expect(app.dynasty.games).toHaveLength(1)
+      expect(app.dynasty.games[0]).toMatchObject({ id: 'g3', team1Score: 31, team2Score: 10, homeTeamTid: null, isPlayed: true })
+      expect(record(app, 1)).toEqual([1, 0])
+      await app.call('saveWeeklyScores', [row(2, 1, 0, 3), row(12, 13, 7, 0)], YEAR, 3)
+      expect(app.dynasty.games.map((g) => g.team1Score)).toEqual([31, 7])
+    })
+  })
 })
