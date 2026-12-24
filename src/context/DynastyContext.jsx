@@ -11535,13 +11535,14 @@ export function DynastyProvider({ children }) {
     // draftYear/draftRound/movementByYear fields are already applied via
     // the normal departurePatches path above (reconcilePlayers' patch).
     let draftResultsUpdate = {}
+    const draftSeason = plan.postseasonYear
     if (plan.draftResultsUpdate && Object.keys(plan.draftResultsUpdate).length) {
       const existingByTeamYear = dynasty.draftResultsByTeamYear || {}
       const nextByTeamYear = { ...existingByTeamYear }
       for (const [tid, results] of Object.entries(plan.draftResultsUpdate)) {
         const teamAbbr = getAbbrFromTid(plan.mergedTeams || dynasty.teams, Number(tid))
-        nextByTeamYear[tid] = { ...(nextByTeamYear[tid] || {}), [syncYear]: results }
-        if (teamAbbr) nextByTeamYear[teamAbbr] = { ...(nextByTeamYear[teamAbbr] || {}), [syncYear]: results }
+        nextByTeamYear[tid] = { ...(nextByTeamYear[tid] || {}), [draftSeason]: results }
+        if (teamAbbr) nextByTeamYear[teamAbbr] = { ...(nextByTeamYear[teamAbbr] || {}), [draftSeason]: results }
       }
       draftResultsUpdate = { draftResultsByTeamYear: nextByTeamYear }
 
@@ -11553,10 +11554,10 @@ export function DynastyProvider({ children }) {
         const tidKey = String(tid)
         const team = teamsWithDraftResults[tidKey]
         if (!team) continue
-        const yearData = team.byYear?.[syncYear] || {}
+        const yearData = team.byYear?.[draftSeason] || {}
         teamsWithDraftResults[tidKey] = {
           ...team,
-          byYear: { ...team.byYear, [syncYear]: { ...yearData, draftResults: results } },
+          byYear: { ...team.byYear, [draftSeason]: { ...yearData, draftResults: results } },
         }
       }
       plan.mergedTeams = teamsWithDraftResults

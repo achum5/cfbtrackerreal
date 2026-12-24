@@ -2086,8 +2086,10 @@ export default function TeamYear() {
         label = 'Transfer Portal'
         destinationTid = nextYearTidNum
       } else {
-        // Should be unreachable given the gating above.
-        continue
+        // Left, with no reason on file.
+        category = 'unknown'
+        label = 'Left Team'
+        reason = mv?.reason || null
       }
 
       out.push({ player: p, category, label, destinationTid, reason })

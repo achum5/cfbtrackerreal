@@ -170,26 +170,35 @@ function getLastKnownStint(player, beforeYear) {
   return { year, tid: player.teamsByYear[year], klass: player.classByYear?.[year] || null }
 }
 
-function alreadyHasMoreSpecificDeparture(player, year) {
+function withoutYear(byYear, year) {
+  const { [year]: _dropped, ...rest } = byYear || {}
+  return rest
+}
+
+function hasDeparture(player, year) {
   const entry = player.movementByYear?.[year]
   return Boolean(entry && entry.type === 'departure')
 }
 
-// Graduating and getting drafted are real-world irreversible — unlike a
-// transfer (which genuinely can be a bad read that a later sync corrects,
-// see the "clear a stale departure stamp" case below), there is no such
-// thing as un-graduating or un-getting-drafted. Confirmed against a real
-// duplicate-player case: a Junior correctly recorded as departed (pro_draft)
-// after 2026 kept getting matched and UPDATED by later syncs anyway — some
-// leftover/colliding save row for the same assetName still reported him on
-// a roster — advancing his class to "Sr" for 2027 as if he'd never left,
-// with no way for that to self-correct. A player with a graduated/pro_draft
-// stamp for ANY year is now permanently frozen: no later sync, whatever a
-// matched row seems to show, can ever update their class/team/overall again.
-function hasTerminalDeparture(player) {
-  return Object.values(player.movementByYear || {}).some(
-    (m) => m?.type === 'departure' && (m.departure === 'graduated' || m.departure === 'pro_draft')
-  )
+function isSenior(klass) {
+  return /\bsr$/i.test(String(klass || '').trim())
+}
+
+// Whether a matched save row must not bring this player back. Getting drafted
+// is irreversible, and confirmed against a real duplicate-player case: a Junior
+// correctly recorded as departed (pro_draft) after 2026 kept getting matched
+// and UPDATED by later syncs anyway — some leftover/colliding save row for the
+// same assetName still reported him on a roster — advancing his class to "Sr"
+// for 2027 as if he'd never left.
+// "Graduated" is also what earlier syncs stored whenever the save gave no
+// reason, so it only holds for a senior, and not once a later season has him
+// on a team.
+function hasTerminalDeparture(player, year) {
+  return Object.entries(player.movementByYear || {}).some(([y, m]) => {
+    if (m?.type !== 'departure') return false
+    if (m.departure === 'pro_draft') return true
+    return m.departure === 'graduated' && Number(y) >= year && isSenior(player.classByYear?.[y] || player.year)
+  })
 }
 
 // A repeat sync against an unchanged save would otherwise re-patch every
@@ -234,10 +243,10 @@ function isNoOpPlayerPatch(existing, patch, year) {
  * dangling-recruit matching, etc.) isn't needed to exercise this one
  * decision. Precedence: a real draft round from the save (definitive) beats
  * the save's own LeavingPlayer projection (real transfer reason / real
- * graduation flag) beats the graduated fallback (last resort, only reached
- * when LeavingPlayer has no resolvable entry for this player — e.g. its
- * LeaveType was an enum value this schema has no name for; see
- * extractPlayers.cjs's LEAVE_TYPE_MAP comment).
+ * graduation flag). When LeavingPlayer has no resolvable entry — e.g. its
+ * LeaveType was an enum value this schema has no name for (see
+ * extractPlayers.cjs's LEAVE_TYPE_MAP comment) — a senior graduated, and anyone
+ * else left for a reason we don't know: no `departure`, shown as just departed.
  *
  * 'pro_draft' is ONLY ever assigned from a real, confirmed draftRound — never
  * guessed. This used to fall back to 'pro_draft' whenever lastClass didn't
@@ -246,22 +255,20 @@ function isNoOpPlayerPatch(existing, patch, year) {
  * real players: a Junior who actually just entered the transfer portal (no
  * LeavingPlayer entry resolved for him) got tagged "2026 NFL Draft" and kept
  * that badge on his profile forever, even after he showed up on a new roster
- * the very next year via a correctly-tracked portal transfer. NFL Draft is a
- * real, verifiable outcome (rounds 1-7); anyone who leaves without one —
- * whether the save explicitly says graduate, or the category just can't be
- * resolved — reads as graduated instead, never as a guessed draft pick.
+ * the very next year via a correctly-tracked portal transfer.
  *
  * @param {object} params
  * @param {number|null} params.draftRound
  * @param {{category:'transfer'|'draft'|'graduate', reason:string|null}|null|undefined} params.leaving
  * @param {string} params.lastClass
- * @returns {{departure: 'pro_draft'|'transfer_out'|'graduated', departureReason: string|null}}
+ * @returns {{departure: 'pro_draft'|'transfer_out'|'graduated'|null, departureReason: string|null}}
  */
 export function resolveDepartureReason({ draftRound, leaving, lastClass }) {
   const departure = draftRound
     ? 'pro_draft'
     : leaving?.category === 'transfer' ? 'transfer_out'
-    : 'graduated'
+    : leaving?.category === 'graduate' || isSenior(lastClass) ? 'graduated'
+    : null
   const departureReason = !draftRound && leaving?.category === 'transfer' ? leaving.reason : null
   return { departure, departureReason }
 }
@@ -325,6 +332,10 @@ export function buildLeagueDraftResults(leavingPlayers, players, rawTeamIdMap) {
  * @param {object[]} existingPlayers - dynasty.players (or the loaded subcollection)
  * @param {object} opts
  * @param {number} opts.year - the dynasty's current year (sync always targets "now")
+ * @param {number} [opts.finishedYear] - the last season that's been played: the
+ *   year before `year` once the save has moved on to the next season
+ * @param {object[]} [opts.recruitingBoard] - the save's board. A recruit on it who
+ *   hasn't joined a roster yet isn't someone who left one
  * @param {object} opts.dynastyTeams - dynasty.teams (tid -> team), for name resolution
  * @returns {{
  *   toUpdate: Array<{pid:number, patch:object, name:string}>,
@@ -334,7 +345,7 @@ export function buildLeagueDraftResults(leavingPlayers, players, rawTeamIdMap) {
  *   stats: {updated:number, arrivals:number, departures:number, transfers:number}
  * }}
  */
-export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, leavingPlayers, departuresPossible = true, rosterArrivalsPossible = true }) {
+export function reconcilePlayers(rows, existingPlayers, { year, finishedYear = year, dynastyTeams, leavingPlayers, recruitingBoard = [], departuresPossible = true, rosterArrivalsPossible = true }) {
   // Keyed by cfb27AssetName — the save's own real "why is this player
   // projected to leave" data (extractPlayers.cjs's buildLeavingPlayers,
   // reading the LeavingPlayer table), used below to replace the departures
@@ -484,7 +495,7 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
         // "matched" above (the departures pass below must never mistake an
         // already-departed player for newly missing), but nothing about
         // their tracked data moves again.
-        if (hasTerminalDeparture(existing)) continue
+        if (hasTerminalDeparture(existing, year)) continue
         mapped.pid = existing.pid
         mapped.id = `player-${existing.pid}`
         const lastStint = getLastKnownStint(existing, year)
@@ -538,28 +549,27 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
           transferCount += 1
           const movementByYear = { ...(existing.movementByYear || {}) }
           // Backdate a departure onto their last tracked year at the old
-          // team, unless that year already has something more specific
-          // (e.g. a manually-recorded draft/graduation) — never downgrade.
-          if (!alreadyHasMoreSpecificDeparture(existing, lastStint.year)) {
-            movementByYear[lastStint.year] = { type: 'departure', departure: 'transfer_out', toTid: tid }
-          }
+          // team. A transfer already on file keeps its reason and gains the
+          // destination; any other departure is disproved by this row.
+          const left = movementByYear[lastStint.year]
+          movementByYear[lastStint.year] = left?.type === 'departure' && left.departure === 'transfer_out'
+            ? { ...left, toTid: left.toTid ?? tid }
+            : { type: 'departure', departure: 'transfer_out', toTid: tid }
           movementByYear[year] = { type: 'arrival', arrival: 'transfer_in', fromTid: lastStint.tid }
           patch.movementByYear = movementByYear
-        } else if (alreadyHasMoreSpecificDeparture(existing, year)) {
+        } else {
           // This row is definitive, contradicting proof the player is on a
           // real roster THIS year — clear a stale departure stamp for this
-          // exact year rather than leaving it (rosterProjection.js's
-          // departedBy() excludes anyone with a departure stamp for the
-          // year, which is exactly how a player can keep vanishing from
-          // roster/depth-chart views even after correctly re-matching: the
-          // match itself was never the problem on a later sync, an old
-          // wrong stamp from an earlier one was). Save always wins — an
-          // in-season stamp this contradicted is never "more specific" than
-          // the save's own current, direct proof of presence.
-          const movementByYear = { ...(existing.movementByYear || {}) }
-          delete movementByYear[year]
-          delete movementByYear[String(year)]
-          patch.movementByYear = movementByYear
+          // year, or for his last one at this same team, rather than leaving
+          // it (rosterProjection.js's departedBy() excludes anyone with a
+          // departure stamp, which is exactly how a player can keep vanishing
+          // from roster/depth-chart views even after correctly re-matching:
+          // the match itself was never the problem on a later sync, an old
+          // wrong stamp from an earlier one was). Save always wins — a stamp
+          // this contradicted is never "more specific" than the save's own
+          // current, direct proof of presence.
+          const stale = [year, lastStint?.year].filter((y) => y != null && hasDeparture(existing, y))
+          if (stale.length) patch.movementByYear = stale.reduce(withoutYear, existing.movementByYear)
         }
 
         if (!isNoOpPlayerPatch(existing, patch, year)) {
@@ -586,20 +596,34 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
   // cfb27AssetName was never something this sync could see in the first
   // place, so its absence proves nothing.
   //
-  // Gated on departuresPossible (offseason only — see buildSyncPlan's own
+  // Gated on departuresPossible (between seasons — see buildSyncPlan's own
   // comment on the caller side). Nobody leaves a roster mid-season by the
   // game's own rules: the draft, National Signing Day, and roster cuts are
   // all offseason moments. Running this "who's missing" comparison during
   // the season can't find a real departure, only manufacture a false one —
   // an injury-driven name change, a bye week, an asset-name glitch — so it
   // doesn't run at all outside the one window where it could ever be right.
+  const onBoard = new Set(recruitingBoard.map((r) => r.asset_name).filter(Boolean))
   const departures = []
   const draftedPlayers = []
   for (const p of (departuresPossible ? existingPlayers : [])) {
     if (!p.cfb27AssetName || matchedPids.has(p.pid)) continue
-    if (alreadyHasMoreSpecificDeparture(p, year)) continue
     const lastStint = getLastKnownStint(p, year + 1) // include the sync year itself
-    const lastClass = lastStint?.klass || p.classByYear?.[year] || ''
+    if (!lastStint) continue // never on a roster
+    const lastPlayed = getLastKnownStint(p, finishedYear + 1)
+    if (!lastPlayed && onBoard.has(p.cfb27AssetName)) continue
+    // While he was still in the save, earlier syncs put him on the coming
+    // season's roster too.
+    const offComingSeason = finishedYear < year && p.teamsByYear?.[year] != null
+      ? { teamsByYear: withoutYear(p.teamsByYear, year), classByYear: withoutYear(p.classByYear, year) }
+      : null
+    // Filed under the last season he was on a roster for.
+    const leftAfter = lastPlayed?.year ?? year
+    if (Object.keys(p.movementByYear || {}).some((y) => Number(y) >= leftAfter && hasDeparture(p, y))) {
+      if (offComingSeason) departures.push({ pid: p.pid, name: p.name, patch: offComingSeason })
+      continue
+    }
+    const lastClass = lastPlayed?.klass || lastStint.klass || ''
     // A real draft round beats the Sr-vs-not heuristic below — e.g. an
     // underclassman who declared early would otherwise be misclassified
     // 'graduated'. PLYR_DRAFTROUND on the player record itself (rawRow)
@@ -619,11 +643,12 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
       pid: p.pid,
       name: p.name,
       patch: {
-        ...(draftRound ? { draftYear: year, draftRound } : {}),
+        ...offComingSeason,
+        ...(draftRound ? { draftYear: leftAfter, draftRound } : {}),
         movementByYear: {
           ...(p.movementByYear || {}),
-          [year]: {
-            type: 'departure', departure, toTid: null,
+          [leftAfter]: {
+            type: 'departure', ...(departure ? { departure } : {}), toTid: null,
             ...(draftRound ? { draftRound } : {}),
             ...(departureReason ? { departureReason } : {}),
           },
@@ -632,7 +657,7 @@ export function reconcilePlayers(rows, existingPlayers, { year, dynastyTeams, le
     })
     if (draftRound) {
       draftedPlayers.push({
-        tid: lastStint?.tid ?? null,
+        tid: lastPlayed?.tid ?? lastStint.tid,
         pid: p.pid,
         playerName: p.name,
         position: p.position,
@@ -2122,9 +2147,10 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // user's own team (see that function's header comment).
   const rawTeamIdMap = buildRawTeamIdMap(parsed.players || [], dynastyTeams)
 
-  // Real roster departures — drafted, graduated, cut — only ever happen in
-  // the offseason (National Signing Day, the draft, and roster cuts are all
-  // offseason moments). Computed here, before reconcilePlayers, so it can
+  // Real roster departures — drafted, graduated, cut — only ever happen
+  // between seasons (National Signing Day, the draft, and roster cuts are all
+  // offseason moments; preseason is where a dynasty that skipped a sync there
+  // catches up). Computed here, before reconcilePlayers, so it can
   // gate the departure-detection pass itself rather than just labeling its
   // output: during the season there is nothing to detect, by the game's own
   // rules, so there's no reason to run a "who's missing" comparison at all —
@@ -2132,7 +2158,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // week, an asset-name glitch) and wrongly flag someone as gone who never
   // left. See the PC sync durability redesign (2026-08-28).
   const phase = mapSeasonInfo(parsed.season)?.phase
-  const departuresPossible = phase === 'offseason'
+  const departuresPossible = phase === 'offseason' || phase === 'preseason'
 
   // The season just played isn't always `year`, the save's own — parsed.games
   // still carries its bowl/CFP games after the save has moved on to the next
@@ -2144,7 +2170,10 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
 
   const rosterArrivalsPossible = computeRosterArrivalsPossible(existingPlayers, options)
 
-  const playerDiff = reconcilePlayers(parsed.players || [], existingPlayers, { year, dynastyTeams, leavingPlayers: parsed.leavingPlayers, departuresPossible, rosterArrivalsPossible })
+  const playerDiff = reconcilePlayers(parsed.players || [], existingPlayers, {
+    year, finishedYear: postseasonYear, dynastyTeams, leavingPlayers: parsed.leavingPlayers,
+    recruitingBoard: parsed.recruitingBoard || [], departuresPossible, rosterArrivalsPossible,
+  })
   // A class belongs to the season it's recruited during. Through Signing Day an
   // offseason save is still on the class of the season just played, whichever
   // year the save says; past that, signed recruits are what's left of it.
@@ -2594,7 +2623,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   const draftResultsUpdate = Object.fromEntries(
     [...draftResultsByTid.entries()].map(([tid, results]) => {
       const pids = new Set(results.map((r) => r.pid))
-      const onFile = dynasty.draftResultsByTeamYear?.[tid]?.[year] || []
+      const onFile = dynasty.draftResultsByTeamYear?.[tid]?.[postseasonYear] || []
       return [tid, [...onFile.filter((r) => !pids.has(r.pid)), ...results]]
     })
   )

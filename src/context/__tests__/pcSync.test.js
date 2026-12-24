@@ -239,4 +239,78 @@ describe.each(OFFSEASON_YEAR)('the season just played, with the offseason save o
     expect(currentRecruitingYear(d)).toBe(2027)
     expect(d.players.find(p => p.name === 'Next Recruit').teamsByYear).toEqual({ 2028: USER })
   })
+
+  it("takes players who left off the coming season's roster", async () => {
+    const [senior, pick, cut] = [player(0, 'Old', 'Senior', { year: 'Senior' }), player(0, 'Top', 'Pick'), player(0, 'Late', 'Cut')]
+    const leavingPlayers = [{ assetName: pick.asset_name, category: 'draft', reason: null, projectRound: 1 }]
+    const { sync } = open()
+    await sync(saveAt([2026, 'bowl', 4], { players: [...oneEach(), senior, pick, cut], games: [bowl(17, 0, 5)] }))
+    await sync(saveAt([year, 'offseason', 1], { players: [...oneEach(), senior, pick, cut], leavingPlayers }))
+    await sync(saveAt([year, 'offseason', 3], { players: [...oneEach(), cut], leavingPlayers }))
+    await sync(saveAt([2027, 'offseason', 7], { players: [...oneEach(), cut] }))
+    const d = await sync(saveAt([2027, 'preseason']))
+
+    const find = (name) => d.players.find(p => p.name === name)
+    for (const name of ['Old Senior', 'Top Pick', 'Late Cut']) expect(find(name).teamsByYear).toEqual({ 2026: USER })
+    expect(find('Old Senior').movementByYear).toEqual({ 2026: { type: 'departure', departure: 'graduated', toTid: null } })
+    expect(find('Top Pick')).toMatchObject({ draftYear: 2026, movementByYear: { 2026: { departure: 'pro_draft' } } })
+    expect(d.teams[USER].byYear[2026].draftResults.map(r => r.playerName)).toEqual(['Top Pick'])
+    expect(find('AlA Starter')).toMatchObject({ teamsByYear: { 2026: USER, 2027: USER }, movementByYear: { 2026: { type: 'arrival' } } })
+  })
+
+  it('leaves players who left in earlier seasons, and recruits yet to join, as they were', async () => {
+    const gone = { pid: 900, name: 'Long Gone', cfb27AssetName: 'GoneLong_1', team: USER, teamsByYear: { 2024: USER }, classByYear: { 2024: 'Jr' }, movementByYear: { 2024: { type: 'departure', departure: 'transfer_out', toTid: 5 } } }
+    const signee = { pid: 901, name: 'New Signee', cfb27AssetName: 'SigneeNew_1', team: USER, isRecruit: true, targetYear: 2026, teamsByYear: { 2027: USER }, classByYear: { 2027: 'Fr' }, movementByYear: {} }
+    const missed = { pid: 902, name: 'Signed Elsewhere', cfb27AssetName: 'ElseSigned_1', team: -1, isRecruit: true, targetYear: 2026, teamsByYear: {}, movementByYear: {} }
+    const { sync } = open({ currentPhase: 'postseason', currentWeek: 4, players: [gone, signee, missed] })
+    const d = await sync(saveAt([year, 'offseason', 2], { recruitingBoard: [recruit('New', 'HardCommitted', { last_name: 'Signee', asset_name: 'SigneeNew_1' })] }))
+    const find = (pid) => d.players.find(p => p.pid === pid)
+    expect(find(900).movementByYear).toEqual(gone.movementByYear)
+    expect(find(901).teamsByYear).toEqual({ 2027: USER })
+    expect(find(901).movementByYear[2026]).toBeUndefined()
+    expect(find(902).movementByYear).toEqual({})
+  })
+
+  it('leaves the reason open when the save gives none, and picks the player up again at a new school', async () => {
+    const junior = player(0, 'Mystery', 'Man')
+    const { sync } = open()
+    await sync(saveAt([2026, 'bowl', 4], { players: [...oneEach(), junior], games: [bowl(17, 0, 5)] }))
+    let d = await sync(saveAt([year, 'offseason', 3]))
+    const find = () => d.players.filter(p => p.name === 'Mystery Man')
+    expect(find()[0].movementByYear[2026]).toEqual({ type: 'departure', toTid: null })
+
+    d = await sync(saveAt([2027, 'preseason'], { players: [...oneEach(), { ...junior, team_id: 4, team: 'Georgia', team_nick: 'Bulldogs', year: 'Senior' }] }))
+    expect(find()).toHaveLength(1)
+    expect(find()[0]).toMatchObject({
+      teamsByYear: { 2026: USER, 2027: TID[4] },
+      movementByYear: { 2026: { type: 'departure', departure: 'transfer_out', toTid: TID[4] }, 2027: { type: 'arrival', arrival: 'transfer_in', fromTid: USER } },
+    })
+  })
+})
+
+describe('players an earlier sync marked graduated', () => {
+  const stored = (klass) => ({
+    pid: 900, name: 'Still Here', cfb27AssetName: player(0, 'Still', 'Here').asset_name, team: USER, year: klass, overall: 70,
+    teamsByYear: { 2026: USER }, classByYear: { 2026: klass }, movementByYear: { 2026: { type: 'departure', departure: 'graduated', toTid: null } },
+  })
+  const syncWith = async (klass, when) => {
+    const { sync } = open({ currentPhase: 'offseason', currentWeek: 5, players: [stored(klass)] })
+    const d = await sync(saveAt(when, { players: [...oneEach(), player(0, 'Still', 'Here', { ovr: 85, year: 'Senior' })] }))
+    return d.players.find(p => p.pid === 900)
+  }
+
+  it('come back when a later save still has them on a team', async () => {
+    expect(await syncWith('Jr', [2027, 'regular', 2])).toMatchObject({ overall: 85, teamsByYear: { 2026: USER, 2027: USER }, movementByYear: {} })
+  })
+
+  it('stay graduated in the season a senior left', async () => {
+    expect(await syncWith('Sr', [2026, 'offseason', 5])).toMatchObject({ overall: 70, movementByYear: { 2026: { departure: 'graduated' } } })
+  })
+
+  it('stay drafted whatever a leftover row says', async () => {
+    const drafted = { ...stored('Jr'), movementByYear: { 2026: { type: 'departure', departure: 'pro_draft', draftRound: '1st Round' } } }
+    const { sync } = open({ currentPhase: 'offseason', currentWeek: 5, players: [drafted] })
+    const d = await sync(saveAt([2027, 'regular', 2], { players: [...oneEach(), player(0, 'Still', 'Here')] }))
+    expect(d.players.find(p => p.pid === 900).teamsByYear).toEqual({ 2026: USER })
+  })
 })
