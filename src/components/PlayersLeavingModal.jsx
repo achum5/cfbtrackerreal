@@ -23,6 +23,7 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { removedByHand, requireImportRows, splitByTeam } from '../utils/importRows'
 import { pickAutoGraduatingSeniors } from '../utils/graduatingSeniors'
 import { normalizePlayerName } from '../utils/playerMatching'
 import { LEAVING_REASONS } from '../utils/leavingReason'
@@ -164,7 +165,9 @@ FINAL CHECK before you send
   // editable before saving, so a genuine exception (medical year, etc.) can
   // still be removed.
   const initialText = useMemo(() => {
-    const saved = getPlayersLeaving(currentDynasty, getCurrentTeamTid(currentDynasty), currentYear)
+    const saved = splitByTeam(getPlayersLeaving(currentDynasty, getCurrentTeamTid(currentDynasty), currentYear), currentDynasty?.players, {
+      onTeam: (p) => rosterPlayers.includes(p), year: currentYear,
+    }).own
       .filter(p => p.playerName && p.reason)
     const listed = new Set(saved.map(p => normalizePlayerName(p.playerName)))
     const autoGrads = pickAutoGraduatingSeniors(rosterPlayers, currentYear)
@@ -278,9 +281,14 @@ FINAL CHECK before you send
   // Local paste import: the AI emits Player<TAB>Reason rows, exactly the two
   // columns the parser reads as row[0]/row[1] — no pre-filled columns, so the
   // pasted rows map straight through with no normalization.
-  const handleLocalImport = async (text) => {
-    const playersLeaving = await readPlayersLeavingFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows: splitTsv(text) })
-    await onSave(playersLeaving)
+  const handleLocalImport = async (text, meta) => {
+    const rows = splitTsv(text)
+    const noReason = rows.filter((row) => row[0]?.trim() && !row[1]?.trim()).map((row) => row[0].trim())
+    if (noReason.length) throw new Error(`Pick a reason for ${noReason.join(', ')}, or remove the row, then import again.`)
+    const playersLeaving = await readPlayersLeavingFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows })
+    const removedNames = removedByHand(meta).map((r) => r.seed[0])
+    if (!removedNames.length) requireImportRows(playersLeaving)
+    await onSave(playersLeaving, { removedNames })
     onClose()
   }
 

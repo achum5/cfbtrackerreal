@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { useDynasty, getTrainingResults } from '../context/DynastyContext'
+import { useDynasty, getTrainingResults, isPlayerOnRoster } from '../context/DynastyContext'
+import { getCurrentTeamTid } from '../data/teamRegistry'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from './ui/Toast'
 import { useConfirm } from './ui/ConfirmDialog'
@@ -30,6 +31,7 @@ import { normalizePlayerName } from '../utils/playerMatching'
 import { ALL_ARCHETYPES, archetypePromptBlock } from '../data/rosterOptions'
 import { getPlayerNil } from '../data/playerNilModel'
 import { splitTsv } from '../utils/tsvParse'
+import { removedByHand, requireImportRows, splitByTeam } from '../utils/importRows'
 import SheetLoadingHint from './SheetLoadingHint'
 
 // Grid columns, in the exact order parseTrainingResultsLocal reads them and
@@ -239,8 +241,10 @@ FINAL CHECK before you send
   // two paths open on the same contents.
   // Round-trip safe: re-importing unchanged re-stores the same results.
   const initialText = useMemo(() => {
-    const results = getTrainingResults(currentDynasty, currentDynasty?.currentTid, currentYear)
-    const saved = Array.isArray(results) ? results : []
+    const teamTid = getCurrentTeamTid(currentDynasty)
+    const saved = splitByTeam(getTrainingResults(currentDynasty, teamTid, currentYear), currentDynasty?.players, {
+      onTeam: (p) => isPlayerOnRoster(p, teamTid, currentYear, currentDynasty), year: currentYear,
+    }).own
     const byName = new Map(
       (players || []).filter(p => p?.name).map(p => [normalizePlayerName(p.name), p]),
     )
@@ -375,9 +379,9 @@ FINAL CHECK before you send
   // Local paste import: the Training Results AI prompt already emits the full
   // self-describing 8-column rows, matched by name — so parseTrainingResultsLocal
   // returns the SAME shape the Google reader does and onSave applies unchanged.
-  const handleLocalImport = async (text) => {
-    const results = parseTrainingResultsLocal(splitTsv(text))
-    await onSave(results)
+  const handleLocalImport = async (text, meta) => {
+    const results = requireImportRows(parseTrainingResultsLocal(splitTsv(text)))
+    await onSave(results, { removedNames: removedByHand(meta).map((r) => r.seed[0]) })
     onClose()
   }
 

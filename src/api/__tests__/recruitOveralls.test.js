@@ -124,3 +124,14 @@ describe('id-anchored rows', () => {
   })
 })
 
+
+describe('recruits signed elsewhere', () => {
+  it('skips a national commit with the same name as our signee', () => {
+    const ours = { pid: 11, name: 'Same Name', isRecruit: true, recruitYear: 2027, team: 109, overallByYear: {} }
+    const theirs = { ...ours, pid: 10, team: 79 }
+    const d = { ...dynasty, currentTid: 109, players: [theirs, ours] }
+    const { updates } = buildRecruitOverallsSave(d, [{ name: 'Same Name', overall: 72 }])
+    expect(updates.players[0]).toBe(theirs)
+    expect(updates.players[1].overall).toBe(72)
+  })
+})

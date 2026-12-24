@@ -24,6 +24,7 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsvTolerant } from '../utils/tsvParse'
+import { pastedOver } from '../utils/importRows'
 import { normalizeAllConferenceRows, normalizeHonorDesignation } from '../utils/allConferenceRealign'
 
 // The honor column, spelled the way the All-Conference page labels its tabs.
@@ -356,11 +357,12 @@ FINAL CHECK before you send
   // per-row conference and returns the SAME { allConference,
   // allConferenceByConference } shape the Google reader returns, so the existing
   // onSave path applies unchanged (keyed by conference + honor identity).
-  const handleLocalImport = async (text) => {
+  const handleLocalImport = async (text, meta) => {
     const dynastyTeams = currentDynasty?.teams || currentDynasty?.customTeams || null
     const data = parseAllConferenceLocal(splitTsvTolerant(text), dynastyTeams)
     if (!(await confirmEmptyImport(data.allConference))) return
-    await onSave(data)
+    // The page decides what the paste is merged into (final or preseason picks).
+    await onSave(data, { pasted: data.allConference.length > 0 && pastedOver(meta), removedNames: meta.removed.map(({ seed }) => seed[3]) })
     onClose()
   }
 

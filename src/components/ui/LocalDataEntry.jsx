@@ -1,7 +1,7 @@
 import { useState, useMemo, useEffect, useRef } from 'react'
 import Button from './Button'
 import { useToast } from './Toast'
-import { splitTsv } from '../../utils/tsvParse'
+import { parsePastedGrid, pasteWholeReply, serializeGrid, isBlankRow } from '../../utils/pasteGrid'
 import { uploadImage } from '../../utils/imageUpload'
 import ComboboxCell from './ComboboxCell'
 import PasteEntrySteps from './PasteEntrySteps'
@@ -23,15 +23,23 @@ import PasteEntrySteps from './PasteEntrySteps'
  *                              a caller passes onUseGoogle; the Recruiting
  *                              Database dropped this path entirely)
  *
- * The AI prompts already emit tab-separated values, and `splitTsv` turns a
- * pasted reply into the SAME rows[][] a Google Sheets reader would consume.
+ * The AI prompts already emit tab-separated values, and `parsePastedGrid` turns
+ * a pasted reply into the SAME rows[][] a Google Sheets reader would consume.
  * The grid is just an editable view of those rows; on import we re-serialize
  * it to TSV so each modal's `onImport(text)` reuses its existing parser. No
  * sheet, no OAuth.
  *
  * Props:
  *   aiPrompt      — string copied by the Copy AI Prompt button.
- *   onImport(text)— async; parse + save the pasted text. Throws on failure.
+ *   onImport(text, meta) — async; parse + save the pasted text. Throws on
+ *                   failure. A paste replaces the grid, so `text` alone can't
+ *                   say whether a pre-filled row was deleted or just not in the
+ *                   reply. meta tells them apart:
+ *                     rows    — [{ cells, seed, key }] for the rows in `text`;
+ *                               seed = the pre-filled cells the row started as
+ *                               (null for pasted or added rows)
+ *                     removed — [{ seed, key }] pre-filled rows the user
+ *                               deleted with the row's own × button
  *   onUseGoogle   — optional; switch to a Google Sheets flow. Omit to hide
  *                   that escape hatch entirely (e.g. the Recruiting Database,
  *                   which has no Sheets flow to switch to).
@@ -44,6 +52,8 @@ import PasteEntrySteps from './PasteEntrySteps'
  *                   column count is inferred from the pasted data.
  *   initialText   — optional TSV to pre-fill the grid with (e.g. the current
  *                   roster), so the modal opens on existing data for mass edits.
+ *   initialKeys   — optional ids parallel to initialText's rows (e.g. player
+ *                   pids), handed back as `key` in onImport's meta.
  *   imageColumn   — optional header label of a column that accepts a pasted
  *                   image: pasting an image into that cell auto-uploads it and
  *                   drops the resulting URL in the cell (a pasted URL still works).
@@ -69,12 +79,14 @@ export default function LocalDataEntry({
   instructions = DEFAULT_INSTRUCTIONS,
   columns = null,
   initialText = '',
+  initialKeys = null,
   imageColumn = null,
   columnOptions = null,
   comboboxColumns = null,
   comboboxAliases = null,
   rowLabels = null,
   rowLabelHeader = '',
+  firstRowNumber = 0,
   normalizeRows = null,
   children = null,
   // Optional "Upload file" alternative to pasting — reads a local .tsv file's
@@ -89,47 +101,23 @@ export default function LocalDataEntry({
   // below the slots are never read.
   allowAppend = true,
 }) {
-  // Fixed-row mode (e.g. the schedule's weeks 0–15): the grid is exactly
-  // rowLabels.length rows, each with a read-only leading label. The label's
-  // index leads the TSV so a blank row never collapses (splitTsv drops blank
-  // lines, which would otherwise shift every later row).
+  // Fixed-row mode (e.g. the schedule's weeks): the grid is exactly
+  // rowLabels.length rows, each with a read-only leading label. The row's
+  // number leads the TSV so a blank row never collapses.
   const isLabeled = Array.isArray(rowLabels) && rowLabels.length > 0
-  const parseIncoming = (t) => {
-    let parsed = splitTsv(t)
-    // Optional per-modal row fixup applied on the way IN, so the GRID shows the
-    // corrected shape (e.g. weekly scores recovering a column-shifted AI paste)
-    // and the serialized import text is already canonical.
-    if (typeof normalizeRows === 'function') parsed = normalizeRows(parsed) || parsed
-    if (!isLabeled) return parsed
-    // Fixed-row grid (e.g. the schedule's weeks 0–15). Accept BOTH shapes:
-    //   • index-led   <idx>\t<col1>\t<col2>  — how serialize() round-trips and
-    //     what our AI prompt emits; robust to blank rows (splitTsv drops blanks,
-    //     which would otherwise shift every later row).
-    //   • positional  <col1>\t<col2>         — a natural paste with no leading
-    //     index (one row per label, in order — e.g. copying opponent+site
-    //     straight from the game). Mapped by row position.
-    // Only treat it as index-led when EVERY row starts with a valid label
-    // index; otherwise fall back to position so a plain paste is never dropped.
-    const indexLed = parsed.length > 0 && parsed.every((cells) => {
-      const idx = Number(cells[0])
-      return Number.isInteger(idx) && idx >= 0 && idx < rowLabels.length
-    })
-    const rows = Array.from({ length: rowLabels.length }, () => [])
-    if (indexLed) {
-      for (const cells of parsed) rows[Number(cells[0])] = cells.slice(1)
-    } else {
-      parsed.forEach((cells, i) => { if (i < rowLabels.length) rows[i] = cells })
-    }
-    return rows
-  }
-  const serialize = (g) => {
-    if (!isLabeled) return g.map((r) => r.join('\t')).join('\n')
-    return g.map((row, i) => [String(i), ...row.map((c) => c ?? '')].join('\t')).join('\n')
-  }
+  // normalizeRows is an optional per-modal row fixup applied on the way IN, so
+  // the GRID shows the corrected shape and the import text is already canonical.
+  const parseIncoming = (t) => parsePastedGrid(t, { columns, rowLabels, rowLabelHeader, firstRowNumber, normalizeRows })
+  const serialize = (g) => serializeGrid(g, { labeled: isLabeled, firstRowNumber })
+  const seedOrigins = (g) => g.map((cells, i) => ({ seed: cells, key: initialKeys?.length === g.length ? initialKeys[i] : null }))
   const { toast } = useToast()
   const [showText, setShowText] = useState(false)
   const [text, setText] = useState(() => initialText || '')
   const [grid, setGrid] = useState(() => parseIncoming(initialText || '')) // rows[][]
+  // Which pre-filled row each grid row started as (null once pasted or added),
+  // and the pre-filled rows deleted by hand. See onImport's meta.
+  const [origins, setOrigins] = useState(() => seedOrigins(grid))
+  const [removed, setRemoved] = useState([])
   const [importing, setImporting] = useState(false)
   const [uploadingCells, setUploadingCells] = useState(() => new Set())
   // The last initialText we seeded from. Lets us re-seed when the source data
@@ -184,7 +172,10 @@ export default function LocalDataEntry({
     if (incoming !== seededRef.current && text === seededRef.current) {
       seededRef.current = incoming
       setText(incoming)
-      setGrid(parseIncoming(incoming))
+      const g = parseIncoming(incoming)
+      setGrid(g)
+      setOrigins(seedOrigins(g))
+      setRemoved([])
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialText])
@@ -248,6 +239,7 @@ export default function LocalDataEntry({
   const applyText = (t) => {
     const g = normalizeGrid(parseIncoming(t))
     setGrid(g)
+    setOrigins([])
     setText(serialize(g))
   }
   const applyGrid = (g) => {
@@ -265,7 +257,11 @@ export default function LocalDataEntry({
   }
 
   const addRow = () => applyGrid([...grid, Array(colCount).fill('')])
-  const removeRow = (ri) => applyGrid(grid.filter((_, i) => i !== ri))
+  const removeRow = (ri) => {
+    if (origins[ri]) setRemoved((prev) => [...prev, origins[ri]])
+    setOrigins(grid.map((_, i) => origins[i] || null).filter((_, i) => i !== ri))
+    applyGrid(grid.filter((_, i) => i !== ri))
+  }
 
   // Paste into an image column: if the clipboard holds an image, upload it and
   // drop the URL in the cell. If it's plain text (a URL), fall through to the
@@ -431,9 +427,9 @@ export default function LocalDataEntry({
         toast.error('No rows found in the clipboard.')
         return
       }
-      const isBlankRow = (r) => !r.some((c) => (c ?? '').toString().trim() !== '')
-      const base = grid.filter((r) => !isBlankRow(r))
-      applyGrid([...base, ...incoming])
+      const kept = grid.map((cells, i) => ({ cells, origin: origins[i] || null })).filter((r) => !isBlankRow(r.cells))
+      setOrigins(kept.map((r) => r.origin))
+      applyGrid([...kept.map((r) => r.cells), ...incoming])
       toast.success(`Added ${incoming.length} row${incoming.length === 1 ? '' : 's'} below.`)
     } catch {
       setShowText(true)
@@ -449,7 +445,10 @@ export default function LocalDataEntry({
     }
     setImporting(true)
     try {
-      await onImport(text)
+      const rows = grid
+        .map((cells, i) => ({ cells, seed: origins[i]?.seed ?? null, key: origins[i]?.key ?? null }))
+        .filter((r) => isLabeled || !isBlankRow(r.cells))
+      await onImport(text, { rows, removed })
       // The parent closes/advances on success; toast there if it wants to.
     } catch (error) {
       console.error('Local import failed:', error)
@@ -504,18 +503,11 @@ export default function LocalDataEntry({
           <textarea
             value={text}
             onChange={(e) => applyText(e.target.value)}
-            // A multi-line paste is a whole AI reply: it replaces the box, the
-            // same as the Paste button, instead of landing at the cursor. The
-            // app sends people here when it can't read the clipboard (common
-            // on phones), and a box pre-filled with the current data (or the
-            // All-Americans' 25 position rows) kept that ABOVE the reply, so
-            // the import read the old rows and saved nothing new.
-            onPaste={(e) => {
-              const clip = e.clipboardData?.getData('text') || ''
-              if (clip.split(/\r?\n/).filter((l) => l.trim()).length < 2) return
-              e.preventDefault()
-              applyText(clip)
-            }}
+            // The app sends people here when it can't read the clipboard
+            // (common on phones), and a box pre-filled with the current data
+            // (or the All-Americans' 25 position rows) kept that ABOVE the
+            // reply, so the import read the old rows and saved nothing new.
+            onPaste={(e) => pasteWholeReply(e, applyText)}
             placeholder="Paste the AI's TSV reply here."
             autoCorrect="off"
             autoCapitalize="off"

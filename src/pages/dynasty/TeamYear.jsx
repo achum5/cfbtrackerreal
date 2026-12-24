@@ -39,6 +39,8 @@ import { isSameYear, weekSortKey } from '../../utils/compareUtils'
 import { sortGamesNewestFirst } from '../../utils/gameOrder'
 import { calculateRecruitingClassScore, formatRecruitingClassScore, flattenClassCommitments } from '../../utils/recruitingScore'
 import { useToast } from '../../components/ui/Toast'
+import { buildDetailedStatsSave, buildGpSnapsSave } from '../../api/seasonStats'
+import { requireMatches, unmatchedNamesMessage } from '../../utils/importRows'
 import FittedPlayerName from '../../components/ui/FittedPlayerName'
 import GameResultRow from '../../components/ui/GameResultRow'
 import Card from '../../components/ui/Card'
@@ -2632,10 +2634,15 @@ export default function TeamYear() {
     }, { replace: true })
   }
 
-  const handleRosterSave = async (players) => {
-    // fullRoster — see Roster.jsx's matching comment.
-    await saveRoster(currentDynasty.id, players, { teamAbbr, year: selectedYear, fullRoster: true })
+  const handleRosterSave = async (players, { removePids = [] } = {}) => {
+    await saveRoster(currentDynasty.id, players, { teamAbbr, year: selectedYear, removePids })
     setShowRosterModal(false)
+  }
+
+  const saveSeasonStats = async (rows, unmatchedNames, players) => {
+    requireMatches(rows, unmatchedNames)
+    await updateDynasty(currentDynasty.id, { players })
+    if (unmatchedNames.length) toast.error(unmatchedNamesMessage(unmatchedNames))
   }
 
   // Every branch returns `result` as ASCENDING on the natural scale of
@@ -7421,30 +7428,8 @@ export default function TeamYear() {
         isOpen={showStatsEntryModal}
         onClose={() => setShowStatsEntryModal(false)}
         onSave={async (stats) => {
-          const year = String(selectedYear)
-
-          // Update each player's statsByYear with gamesPlayed/snapsPlayed
-          const updatedPlayers = (currentDynasty.players || []).map(player => {
-            // Find this player's stats in the returned array
-            const playerStats = stats.find(s =>
-              (s.pid && player.pid && Number(s.pid) === Number(player.pid)) ||
-              (s.name && player.name && s.name.toLowerCase().trim() === player.name.toLowerCase().trim())
-            )
-
-            if (!playerStats) return player
-
-            const existingStatsByYear = { ...(player.statsByYear || {}) }
-            const existingYearStats = existingStatsByYear[year] || existingStatsByYear[Number(year)] || {}
-            existingStatsByYear[year] = {
-              ...existingYearStats,
-              gamesPlayed: playerStats.gamesPlayed,
-              snapsPlayed: playerStats.snapsPlayed
-            }
-
-            return { ...player, statsByYear: existingStatsByYear }
-          })
-
-          await updateDynasty(currentDynasty.id, { players: updatedPlayers })
+          const { players, unmatchedNames } = buildGpSnapsSave(currentDynasty, stats, { tid, year: selectedYear })
+          await saveSeasonStats(stats, unmatchedNames, players)
         }}
         currentYear={selectedYear}
         teamColors={viewedTeamColors}
@@ -7457,125 +7442,8 @@ export default function TeamYear() {
         isOpen={showDetailedStatsModal}
         onClose={() => setShowDetailedStatsModal(false)}
         onSave={async (detailedStats) => {
-          const year = String(selectedYear)
-
-          // Category mapping from sheet names to internal names
-          const categoryMapping = {
-            'Passing': 'passing', 'Rushing': 'rushing', 'Receiving': 'receiving',
-            'Blocking': 'blocking', 'Defensive': 'defense', 'Kicking': 'kicking',
-            'Punting': 'punting', 'Kick Return': 'kickReturn', 'Punt Return': 'puntReturn'
-          }
-
-          // Mapping from sheet column names to internal stat keys
-          const SHEET_TO_INTERNAL = {
-            passing: {
-              Completions: 'cmp', Attempts: 'att', Yards: 'yds', Touchdowns: 'td',
-              Interceptions: 'int', 'Passing Long': 'lng', 'Sacks Taken': 'sacks'
-            },
-            rushing: {
-              Carries: 'car', Yards: 'yds', Touchdowns: 'td', 'Rushing Long': 'lng',
-              Fumbles: 'fum', 'Broken Tackles': 'bt', 'Yards After Contact': 'yac'
-            },
-            receiving: {
-              Receptions: 'rec', Yards: 'yds', Touchdowns: 'td', 'Receiving Long': 'lng',
-              Drops: 'drops', 'Yards After Catch': 'rac'
-            },
-            blocking: {
-              'Sacks Allowed': 'sacksAllowed', Pancakes: 'pancakes'
-            },
-            defense: {
-              'Solo Tackles': 'soloTkl', 'Assisted Tackles': 'astTkl', 'Tackles for Loss': 'tfl',
-              Sacks: 'sacks', Interceptions: 'int', 'INT Return Yards': 'intYds',
-              Deflections: 'pd', 'Forced Fumbles': 'ff', 'Fumble Recoveries': 'fr', 'Defensive TDs': 'td'
-            },
-            kicking: {
-              'FG Made': 'fgm', 'FG Attempted': 'fga', 'FG Long': 'lng',
-              'XP Made': 'xpm', 'XP Attempted': 'xpa', Kickoffs: 'kickoffs', Touchbacks: 'touchbacks',
-              'FG Blocked': 'fgb', 'XP Blocked': 'xpb',
-              'FG Made (0-29)': 'fgm29', 'FG Att (0-29)': 'fga29',
-              'FG Made (30-39)': 'fgm39', 'FG Att (30-39)': 'fga39',
-              'FG Made (40-49)': 'fgm49', 'FG Att (40-49)': 'fga49',
-              'FG Made (50+)': 'fgm50', 'FG Att (50+)': 'fga50'
-            },
-            punting: {
-              Punts: 'punts', 'Punting Yards': 'yds', 'Net Punting Yards': 'netYds',
-              'Punts Inside 20': 'in20', 'Punt Long': 'lng', Touchbacks: 'tb',
-              'Punts Blocked': 'block'
-            },
-            kickReturn: {
-              'Kickoff Returns': 'ret', 'KR Yardage': 'yds', 'KR Touchdowns': 'td', 'KR Long': 'lng'
-            },
-            puntReturn: {
-              'Punt Returns': 'ret', 'PR Yardage': 'yds', 'PR Touchdowns': 'td', 'PR Long': 'lng'
-            }
-          }
-
-          // Convert sheet format to internal format, skipping null values
-          const convertToInternal = (statsOnly, categoryName) => {
-            const mapping = SHEET_TO_INTERNAL[categoryName] || {}
-            const converted = {}
-            Object.entries(statsOnly).forEach(([key, value]) => {
-              if (value === null || value === undefined) return
-              const internalKey = mapping[key] || key
-              const numValue = typeof value === 'string' ? parseFloat(value) : value
-              if (!isNaN(numValue)) {
-                converted[internalKey] = numValue
-              }
-            })
-            return converted
-          }
-
-          // Build a map of player stats by name
-          const playerStatsMap = new Map()
-          Object.entries(detailedStats).forEach(([categoryName, players]) => {
-            const internalCat = categoryMapping[categoryName] || categoryName.toLowerCase()
-            if (Array.isArray(players)) {
-              players.forEach(playerData => {
-                if (!playerData.name) return
-                const key = playerData.name.toLowerCase().trim()
-                if (!playerStatsMap.has(key)) {
-                  playerStatsMap.set(key, {})
-                }
-                const statsOnly = { ...playerData }
-                delete statsOnly.name
-                delete statsOnly.pid
-                const convertedStats = convertToInternal(statsOnly, internalCat)
-                if (Object.keys(convertedStats).length > 0) {
-                  playerStatsMap.get(key)[internalCat] = convertedStats
-                }
-              })
-            }
-          })
-
-          // Update players with merged stats
-          const updatedPlayers = (currentDynasty.players || []).map(player => {
-            const key = player.name?.toLowerCase().trim()
-            const newStats = playerStatsMap.get(key)
-            if (!newStats) return player
-
-            const existingStatsByYear = { ...(player.statsByYear || {}) }
-            const existingYearStats = existingStatsByYear[year] || existingStatsByYear[Number(year)] || {}
-
-            const mergedYearStats = { ...existingYearStats }
-            Object.entries(newStats).forEach(([category, categoryStats]) => {
-              mergedYearStats[category] = {
-                ...(existingYearStats[category] || {}),
-                ...categoryStats
-              }
-            })
-            // Strip any duplicate numeric/string keyed entry for this season before writing
-            if (Number(year) !== year && existingStatsByYear[Number(year)] !== undefined) {
-              delete existingStatsByYear[Number(year)]
-            }
-            if (String(year) !== year && existingStatsByYear[String(year)] !== undefined) {
-              delete existingStatsByYear[String(year)]
-            }
-            existingStatsByYear[year] = mergedYearStats
-
-            return { ...player, statsByYear: existingStatsByYear }
-          })
-
-          await updateDynasty(currentDynasty.id, { players: updatedPlayers })
+          const { players, rows, unmatchedNames } = buildDetailedStatsSave(currentDynasty, detailedStats, { tid, year: selectedYear })
+          await saveSeasonStats(rows, unmatchedNames, players)
         }}
         currentYear={selectedYear}
         teamColors={viewedTeamColors}

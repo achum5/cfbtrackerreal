@@ -15,6 +15,7 @@
 
 import { ATTRIBUTE_COLUMNS, ATTRIBUTE_ABBR } from './recruitAttributes'
 import { normalizeStateCode } from '../data/usStates'
+import { parseNumberCell } from './playerFieldNormalize'
 
 export const COMMITMENT_COL = 15
 // Attributes are now a SINGLE labeled cell at ATTR_COL_START (the AI fills it
@@ -71,7 +72,7 @@ const starsSymbolToNumber = (s) => {
   return Number.isFinite(n) ? Math.max(0, Math.min(n, 5)) : 0
 }
 const trim = (v) => (v != null ? String(v).trim() : '')
-const intOrNull = (v) => (v ? parseInt(v, 10) : null)
+const intOrNull = parseNumberCell
 
 // Map a normalized label (the short code OR the full attribute name) to its
 // canonical attribute name. Built once from ATTRIBUTE_COLUMNS + ATTRIBUTE_ABBR.

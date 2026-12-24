@@ -2,25 +2,59 @@
 // overall-only sheet and the full-attribute (CFB 27) import. Extracted
 // verbatim from Dashboard.jsx; pinned by __tests__/trainingResults.test.js.
 
-import { getUserTeamTid } from '../data/teamRegistry'
+import { getCurrentTeamTid, getUserTeamTid } from '../data/teamRegistry'
 import { setPlayerNil } from '../data/playerNilModel'
-import { normalizePlayerName, findRowPlayerIndex, withRowPid } from '../utils/playerMatching'
+import { splitByTeam, splitUnlisted } from '../utils/importRows'
+import { teamPlayerFinder, withRowPid } from '../utils/playerMatching'
+import { getTrainingResults, isPlayerOnRoster } from '../context/DynastyContext'
 
-const nameEq = (a, b) => normalizePlayerName(a) === normalizePlayerName(b)
+const thisSeasonsRoster = (dynasty) => {
+  const tid = getCurrentTeamTid(dynasty)
+  const year = dynasty.currentYear
+  return { onTeam: (p) => isPlayerOnRoster(p, tid, year, dynasty), year }
+}
 
-export function buildTrainingResultsSave(dynasty, results) {
+// The season's ledger: by year for every team, and this team's own rows.
+function trainingLedger(dynasty, importedRows, removedNames) {
+  const year = dynasty.currentYear
+  const byYear = dynasty.trainingResultsByYear || {}
+  const roster = thisSeasonsRoster(dynasty)
+  const { others } = splitByTeam(byYear[year], dynasty.players, roster)
+  const { own } = splitByTeam(getTrainingResults(dynasty, getCurrentTeamTid(dynasty), year), dynasty.players, roster)
+  const teamRows = [...splitUnlisted(own, importedRows, removedNames).kept, ...importedRows]
+  const updates = { trainingResultsByYear: { ...byYear, [year]: [...others, ...teamRows] } }
+  const userTid = getUserTeamTid(dynasty)
+  const team = dynasty.teams?.[userTid] || {}
+  if (userTid && dynasty.teams) {
+    updates.teams = {
+      ...dynasty.teams,
+      [userTid]: {
+        ...team,
+        byYear: { ...(team.byYear || {}), [year]: { ...(team.byYear?.[year] || {}), trainingResults: teamRows } },
+      },
+    }
+  }
+  return updates
+}
+
+/**
+ * `removedNames`: see splitUnlisted. Null when `results` is the whole list.
+ */
+export function buildTrainingResultsSave(dynasty, results, { removedNames = null } = {}) {
   const year = dynasty.currentYear
   const prevYear = year - 1
   const updatedPlayers = [...(dynasty.players || [])]
   let updatedCount = 0
   const rows = results || []
-  const storedRows = [...rows]
+  const importedRows = [...rows]
+  const findPlayer = teamPlayerFinder(dynasty.players, thisSeasonsRoster(dynasty))
+  const unmatchedRows = []
 
   for (let i = 0; i < rows.length; i++) {
     const result = rows[i]
-    const playerIndex = findRowPlayerIndex(updatedPlayers, result, { nameEq })
-    if (playerIndex === -1) continue
-    storedRows[i] = withRowPid(result, updatedPlayers[playerIndex])
+    const playerIndex = findPlayer(result)
+    if (playerIndex === -1) { unmatchedRows.push(result.playerName ?? result.name); continue }
+    importedRows[i] = withRowPid(result, updatedPlayers[playerIndex])
     const card = cardFields(result)
     if (!result.newOverall && result.pastOverall == null && !card.any) continue
 
@@ -48,26 +82,8 @@ export function buildTrainingResultsSave(dynasty, results) {
     updatedCount++
   }
 
-  const existingResults = dynasty.trainingResultsByYear || {}
-  const userTid = getUserTeamTid(dynasty)
-  const updates = {
-    players: updatedPlayers,
-    trainingResultsByYear: { ...existingResults, [year]: storedRows },
-  }
-  if (userTid && dynasty.teams) {
-    const existingTeams = dynasty.teams
-    const existingTeamData = existingTeams[userTid] || {}
-    const existingByYear = existingTeamData.byYear || {}
-    const existingYearData = existingByYear[year] || {}
-    updates.teams = {
-      ...existingTeams,
-      [userTid]: {
-        ...existingTeamData,
-        byYear: { ...existingByYear, [year]: { ...existingYearData, trainingResults: storedRows } },
-      },
-    }
-  }
-  return { updates, updatedCount, year }
+  const updates = { players: updatedPlayers, ...trainingLedger(dynasty, importedRows, removedNames) }
+  return { updates, updatedCount, unmatchedRows, year }
 }
 
 /**
@@ -103,10 +119,12 @@ export function buildTrainingResultsAttributesSave(dynasty, entries) {
   // Same ledger the overall-only path writes, and the same reason: the week-7
   // to-do reads trainingResultsByYear to decide whether Training Results is
   // done, so without it a Full Attributes import left the task red.
-  const storedRows = []
+  const importedRows = []
+  const findPlayer = teamPlayerFinder(dynasty.players, thisSeasonsRoster(dynasty))
+  const unmatchedRows = []
   for (const entry of entries || []) {
-    const playerIndex = findRowPlayerIndex(updatedPlayers, entry, { nameEq })
-    if (playerIndex === -1) continue
+    const playerIndex = findPlayer(entry)
+    if (playerIndex === -1) { unmatchedRows.push(entry.playerName ?? entry.name); continue }
     const player = updatedPlayers[playerIndex]
     const hasAttrs = entry.attributes && Object.keys(entry.attributes).length > 0
     const card = cardFields(entry)
@@ -135,34 +153,17 @@ export function buildTrainingResultsAttributesSave(dynasty, entries) {
     updatedPlayers[playerIndex] = card.nil != null ? setPlayerNil(next, year, card.nil) : next
     // Ratings stay on the player; the ledger row keeps only identity + the new
     // overall, under the same key name the sheet path stores.
-    storedRows.push(withRowPid({
+    importedRows.push(withRowPid({
       playerName: entry.playerName ?? entry.name ?? player.name,
       position: entry.position ?? player.position ?? '',
       newOverall: entry.overall ?? null,
       ...(Number.isFinite(past) && entry.pastOverall != null && entry.pastOverall !== '' ? { pastOverall: past } : {}),
     }, player))
   }
-  const updates = { players: updatedPlayers }
   // An import that matched nobody leaves the ledger alone: writing [] would
   // un-complete a task the user had already finished the other way. Both
   // copies move together — getTrainingResults reads the team-year mirror
   // FIRST, so writing one without the other would serve a stale list.
-  if (storedRows.length > 0) {
-    updates.trainingResultsByYear = { ...(dynasty.trainingResultsByYear || {}), [year]: storedRows }
-    const userTid = getUserTeamTid(dynasty)
-    if (userTid && dynasty.teams) {
-      const existingTeams = dynasty.teams
-      const existingTeamData = existingTeams[userTid] || {}
-      const existingByYear = existingTeamData.byYear || {}
-      const existingYearData = existingByYear[year] || {}
-      updates.teams = {
-        ...existingTeams,
-        [userTid]: {
-          ...existingTeamData,
-          byYear: { ...existingByYear, [year]: { ...existingYearData, trainingResults: storedRows } },
-        },
-      }
-    }
-  }
-  return { updates, year }
+  const updates = { players: updatedPlayers, ...(importedRows.length > 0 ? trainingLedger(dynasty, importedRows, []) : {}) }
+  return { updates, unmatchedRows, year }
 }

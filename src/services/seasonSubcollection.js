@@ -626,6 +626,23 @@ export function diffSeasonalDeletions(field, prevValue, nextValue) {
 }
 
 /**
+ * One season's value as a merge write that also removes what it no longer has:
+ * every key of `prev` missing from `next`, at any depth, becomes deleteField().
+ * @returns {Object} a season-doc patch for that field
+ */
+export function diffWithinSeason(field, prev, next) {
+  const isMap = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
+  const withRemovals = (before, after) => {
+    if (!isMap(before) || !isMap(after)) return after
+    const out = {}
+    for (const key of Object.keys(before)) if (after[key] === undefined) out[key] = deleteField()
+    for (const [key, value] of Object.entries(after)) out[key] = withRemovals(before[key], value)
+    return out
+  }
+  return { [PER_YEAR_TO_SEASON_FIELD[field]]: withRemovals(prev, next) }
+}
+
+/**
  * Write the year-keyed season patch produced by splitSeasonalUpdateByYear.
  * Each season doc is `setDoc(..., { merge: true })` so concurrent writes
  * to different fields on the same season don't clobber each other.

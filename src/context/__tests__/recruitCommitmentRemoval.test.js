@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { buildRecruitingCommitmentRemoval, getRecruitingCommitments } from '../DynastyContext'
+import { buildRecruitingCommitmentRemoval, buildRecruitingCommitmentUpdate, getRecruitingCommitments } from '../DynastyContext'
 
 // A user marked a recruit as committed by mistake and had no way to undo it:
 // handleRemoveCommit and its confirm dialog existed, but nothing ever set the
@@ -62,5 +62,17 @@ describe('buildRecruitingCommitmentRemoval', () => {
     const d = dynastyWith({ edit: [{ name: '' }, { pid: 8, name: 'Other Guy' }] })
     const out = read(buildRecruitingCommitmentRemoval(d, { tid: TID, year: 2030, pid: null, name: '' }), d)
     expect(out.edit.length).toBe(2)
+  })
+})
+
+describe('buildRecruitingCommitmentUpdate with an import', () => {
+  it("adds a paste of this week's commits to the class and takes out only removed recruits", () => {
+    const d = dynastyWith({ regular_1: [{ pid: 7, name: 'Ben Roberts' }, { pid: 8, name: 'Other Guy' }] })
+    const update = (removed) => read(buildRecruitingCommitmentUpdate(d, {
+      tid: TID, year: 2030, bucket: 'regular_4', records: [{ pid: 9, name: 'New Guy' }], removed,
+    }), d)
+    expect(update([]).regular_1.map(r => r.pid)).toEqual([7, 8])
+    expect(update([]).regular_4.map(r => r.pid)).toEqual([9])
+    expect(update([{ pid: 8, name: 'Other Guy' }]).regular_1.map(r => r.pid)).toEqual([7])
   })
 })

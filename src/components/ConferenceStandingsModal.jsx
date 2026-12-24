@@ -22,6 +22,8 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { removedByHand, requireImportRows } from '../utils/importRows'
+import { mergeStandings } from '../utils/standingsImport'
 import { getTeamNameOptions, getTeamNameLabel, getTidFromAbbr, getTeamNameAliases } from '../data/teamRegistry'
 
 const isMobileDevice = () => {
@@ -294,10 +296,14 @@ FINAL CHECK before you send
   // reads as row[0..6]. The reader groups by the per-row conference (row[0]) and
   // sorts each conference by rank, so the split rows flow straight through the
   // same path the Google sync uses. onSave keys by conference + team.
-  const handleLocalImport = async (text) => {
+  const handleLocalImport = async (text, meta) => {
     const dynastyTeams = currentDynasty?.teams || currentDynasty?.customTeams || null
-    const standings = await readConferenceStandingsFromSheet(null, dynastyTeams, { rows: splitTsv(text) })
-    await onSave(standings)
+    const read = (rows) => readConferenceStandingsFromSheet(null, dynastyTeams, { rows })
+    const standings = await read(splitTsv(text))
+    const removed = Object.values(await read(removedByHand(meta, [0, 2]).map((r) => r.seed))).flat()
+    if (!removed.length) requireImportRows(Object.keys(standings))
+    const byYear = currentDynasty?.conferenceStandingsByYear
+    await onSave(mergeStandings(byYear?.[currentYear] || byYear?.[String(currentYear)], standings, removed))
     onClose()
   }
 

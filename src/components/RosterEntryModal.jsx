@@ -10,6 +10,7 @@ import SheetModalFooter from './ui/SheetModalFooter'
 import {
   createRosterSheet,
   readRosterFromRosterSheet,
+  parseRosterRow,
   serializeRosterToTsv,
   deleteGoogleSheet,
   getSingleSheetEmbedUrl,
@@ -27,7 +28,8 @@ import { ATTRIBUTE_PROMPT_LEGEND } from '../utils/attributeEntry'
 import { POSITIONS, CLASSES, DEV_TRAITS, ALL_ARCHETYPES, HEIGHTS } from '../data/rosterOptions'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
-import { splitTsv } from '../utils/tsvParse'
+import { requireImportRows } from '../utils/importRows'
+import { rosterRowsFromGrid, saveRosterImport } from '../utils/rosterImport'
 import { normalizeRosterRows } from '../utils/rosterRealign'
 
 // Dropdown values for the roster grid's constrained columns.
@@ -72,24 +74,29 @@ export default function RosterEntryModal({ isOpen, onClose, onSave, currentYear,
   // off (arePlayerAttributesEnabled). When it's off, the roster sheet drops to
   // a clean A–N (14 cols) so it matches Edit Roster and the other entry flows.
   const attributesEnabled = arePlayerAttributesEnabled(currentDynasty)
+  // The team whose roster this is, as saveRoster resolves it.
+  const rosterTeam = useMemo(() => {
+    const teamAbbr = getCurrentTeamAbbr(currentDynasty)
+    const teamTid = getCurrentTeamTid(currentDynasty)
+    return { teamAbbr, teamTid, year: currentYear, onRoster: (p) => isPlayerOnRoster(p, teamTid ?? teamAbbr, currentYear, currentDynasty) }
+  }, [currentDynasty, currentYear])
   // Pre-fill the local grid with the current roster (when one exists) so the
   // grid opens on the team for easy mass-editing instead of a blank table.
   const rosterPlayers = useMemo(() => {
-    const teamAbbr = getCurrentTeamAbbr(currentDynasty)
-    const teamTid = getCurrentTeamTid(currentDynasty)
     // Overall for THIS year (per-year map wins, else the flat field).
     const ovrFor = (p) =>
       Number(p?.overallByYear?.[currentYear] ?? p?.overallByYear?.[String(currentYear)] ?? p?.overall ?? 0)
     return (currentDynasty?.players || [])
-      .filter(p => isPlayerOnRoster(p, teamTid ?? teamAbbr, currentYear, currentDynasty))
+      .filter(rosterTeam.onRoster)
       // Highest overall first so the grid opens sorted like the in-game roster —
       // edits don't mean hunting for a player.
       .sort((a, b) => ovrFor(b) - ovrFor(a))
-  }, [currentDynasty, currentYear])
+  }, [currentDynasty, currentYear, rosterTeam])
   const initialRosterText = useMemo(
     () => serializeRosterToTsv(rosterPlayers, { year: currentYear, includeAttributes: attributesEnabled }),
     [rosterPlayers, currentYear, attributesEnabled],
   )
+  const rosterPids = useMemo(() => rosterPlayers.map((p) => p.pid), [rosterPlayers])
   const attrColRange = attributesEnabled ? 'A–O' : 'A–N'
   const attrColCount = attributesEnabled ? 15 : 14
   const attrTabChars = attributesEnabled ? 14 : 13
@@ -417,18 +424,20 @@ FINAL CHECK before you send
     }
   }
 
-  // Local paste import: the AI emits the full 14-column roster, one player per
-  // line — exactly the columns the parser reads as row[0..13]. Each line is
-  // self-identified by player name, so no pre-filled columns and no
-  // normalization. Mirrors handleSyncFromSheet's empty-sheet guard + save.
-  const handleLocalImport = async (text) => {
-    const players = await readRosterFromRosterSheet(null, { rows: splitTsv(text) })
-    if (!players || players.length === 0) {
-      toast.warning('No players found in the pasted data. Each player needs at least a first name and overall rating.')
-      return
-    }
-    await onSave(players)
-    onClose()
+  // Players the import leaves out stay unless the user says to remove them; a
+  // row deleted from the pre-filled grid already said so.
+  const saveImport = (rows, removedPids = []) => saveRosterImport({
+    rows,
+    removedPids,
+    players: currentDynasty?.players || [],
+    team: rosterTeam,
+    confirm,
+    onSave,
+  })
+
+  const handleLocalImport = async (text, meta) => {
+    const rows = requireImportRows(rosterRowsFromGrid(meta.rows, parseRosterRow))
+    if (await saveImport(rows, meta.removed.map((r) => r.key))) onClose()
   }
 
   const handleSyncFromSheet = async () => {
@@ -444,8 +453,7 @@ FINAL CHECK before you send
         toast.warning('No players found in the sheet. Fill in player data (first name + overall rating required) before saving.')
         return
       }
-      await onSave(players)
-      onClose()
+      if (await saveImport(players)) onClose()
     } catch (error) {
       console.error(error)
       if (!auth.handleError(error)) {
@@ -466,7 +474,7 @@ FINAL CHECK before you send
         toast.warning('No players found in the sheet. Fill in player data (first name + overall rating required) before saving.')
         return
       }
-      await onSave(players)
+      if (!(await saveImport(players))) return
 
       await deleteGoogleSheet(sheetId)
       await updateDynasty(currentDynasty.id, { rosterSheetId: null })
@@ -585,6 +593,7 @@ FINAL CHECK before you send
             onCancel={handleClose}
             importLabel="Import Roster"
             initialText={initialRosterText}
+            initialKeys={rosterPids}
             imageColumn="Image"
             normalizeRows={normalizeRosterRows}
             columnOptions={ROSTER_COLUMN_OPTIONS}

@@ -23,7 +23,9 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import ScheduleSaveConfirmModal from './ScheduleSaveConfirmModal'
 import LocalDataEntry from './ui/LocalDataEntry'
-import { splitTsv } from '../utils/tsvParse'
+import { parsePastedGrid } from '../utils/pasteGrid'
+import { requireImportRows } from '../utils/importRows'
+import { knownSchedule } from '../utils/knownSchedule'
 import { REGULAR_SEASON_WEEKS, LAST_REGULAR_SEASON_WEEK } from '../utils/seasonCalendar'
 
 // The schedule is a fixed 15-week grid (Week 0 through Week 14 — Army-Navy
@@ -95,7 +97,7 @@ CRITICAL RULES — read before anything else
 11. Output ONLY the fenced tsv block, nothing before or after it.
 
 ═══════════════════════════════════════════════════════════
-SECTION: "Schedule" — 16 rows, one per week
+SECTION: "Schedule" — 15 rows, one per week
 ═══════════════════════════════════════════════════════════
 
 Row | Col A (Week)      | Col B (PROTECTED)    | Col C (CPU Team)                             | Col D (Site)
@@ -115,7 +117,6 @@ Row | Col A (Week)      | Col B (PROTECTED)    | Col C (CPU Team)               
  13 | 12                | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
  14 | 13                | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
  15 | 14                | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
- 16 | 15                | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
 
 Col A is the week number — it is already filled in on the sheet, but each row
 of your OUTPUT must still lead with it (see rule 1). Col B is never output.
@@ -164,18 +165,28 @@ FINAL CHECK before you send the answer
     dynastyTeams: currentDynasty?.teams,
   }), [currentYear, displayTeamName, targetTeamName, targetTeamAbbr, currentDynasty?.teams])
 
+  // Resolve the tid/year used for the diff. Mirrors the logic inside
+  // saveSchedule so the user sees exactly what saveSchedule will write.
+  const resolveTargetTid = () => {
+    if (teamTid) return teamTid
+    if (currentDynasty?.currentTid) return currentDynasty.currentTid
+    const userAbbr = currentDynasty?.teamName
+    return userAbbr ? getTidFromAbbr(userAbbr, currentDynasty) : null
+  }
+
+  // What the entry grid and the sheet open with.
+  const existingSchedule = () => knownSchedule(
+    teamTid ? getScheduleForTeam(currentDynasty, teamTid, currentYear) : getCurrentSchedule(currentDynasty),
+    currentDynasty, resolveTargetTid(), currentYear,
+  )
+
   // Pre-fill the local grid with the team's existing schedule so Edit
-  // Schedule opens ready to edit instead of blank. The local parser
-  // (readScheduleFromScheduleSheet) reads opponent at row[2] and site at
-  // row[3]; handleLocalImport prepends [week, userTeamAbbr] by row index,
-  // so the seeded grid columns are [Opponent, Site], ONE row per week
-  // 0-15 in fixed order. location home/away/neutral maps back to the
+  // Schedule opens ready to edit instead of blank. One [Opponent, Site] row per
+  // week in fixed order. location home/away/neutral maps back to the
   // dropdown labels Home/Road/Neutral; a bye seeds "BYE" with a blank
   // site — the same shapes the parser round-trips.
   const initialScheduleText = useMemo(() => {
-    const existing = teamTid
-      ? getScheduleForTeam(currentDynasty, teamTid, currentYear) || []
-      : getCurrentSchedule(currentDynasty) || []
+    const existing = existingSchedule()
     const byWeek = new Map()
     for (const e of existing) {
       const wk = Number(e?.week)
@@ -204,6 +215,7 @@ FINAL CHECK before you send the answer
       rows.push(`${wk}\t${opp}\t${siteLabel(e.location)}`)
     }
     return rows.join('\n')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentDynasty, teamTid, currentYear])
 
   // Ref to prevent concurrent sheet creation (state updates are async, refs are immediate)
@@ -257,59 +269,12 @@ FINAL CHECK before you send the answer
         creatingSheetRef.current = true
         setCreatingSheet(true)
         try {
-          // Get existing schedule to pre-fill the sheet.
-          // Use team-specific schedule if teamTid is provided, otherwise
-          // use current team's schedule.
-          let existingSchedule = teamTid
-            ? getScheduleForTeam(currentDynasty, teamTid, currentYear) || []
-            : getCurrentSchedule(currentDynasty) || []
-
-          // For non-user teams (e.g. opening Auburn's "Edit Schedule"
-          // when the user coaches Kentucky), no schedule was ever saved
-          // — but the dynasty likely already has Auburn's games via
-          // weekly-scores entries. Synthesize a schedule from the
-          // games array so the sheet opens with what we already know,
-          // not blanks.
-          if ((!existingSchedule || existingSchedule.length === 0) && teamTid) {
-            const games = currentDynasty?.games || []
-            const teams = currentDynasty?.teams || {}
-            const myTid = Number(teamTid)
-            const myAbbr = getTeamNameLabel(teams, myTid) || teams[myTid]?.abbr || targetTeamName
-            const yr = Number(currentYear)
-            const synthesized = []
-            for (const g of games) {
-              if (!g || Number(g.year) !== yr) continue
-              if (g.gameType && g.gameType !== 'regular') continue
-              const t1 = Number(g.team1Tid)
-              const t2 = Number(g.team2Tid)
-              if (t1 !== myTid && t2 !== myTid) continue
-              const oppTid = t1 === myTid ? t2 : t1
-              const oppAbbr = getTeamNameLabel(teams, oppTid) || teams[oppTid]?.abbr || ''
-              if (!oppAbbr) continue
-              const homeT = g.homeTeamTid == null ? null : Number(g.homeTeamTid)
-              let location = 'neutral'
-              if (homeT === myTid) location = 'home'
-              else if (homeT === oppTid) location = 'away'
-              synthesized.push({
-                week: Number(g.week),
-                userTeam: myAbbr,
-                opponent: oppAbbr,
-                location,
-              })
-            }
-            // Dedup by week — prefer the entry with a defined opponent
-            // and most recent (last write wins is fine here).
-            const byWeek = new Map()
-            synthesized.forEach(e => byWeek.set(Number(e.week), e))
-            existingSchedule = Array.from(byWeek.values()).sort((a, b) => a.week - b.week)
-          }
-
           // Always create a fresh sheet, but pre-fill with existing data if available
           const sheetInfo = await createScheduleSheet(
             displayTeamName,
             currentYear,
             targetTeamAbbr,
-            existingSchedule,
+            existingSchedule(),
             currentDynasty?.teams || currentDynasty?.customTeams
           )
           setSheetId(sheetInfo.spreadsheetId)
@@ -354,15 +319,6 @@ FINAL CHECK before you send the answer
       toast.error('Failed to save schedule.')
       console.error(error)
     }
-  }
-
-  // Resolve the tid/year used for the diff. Mirrors the logic inside
-  // saveSchedule so the user sees exactly what saveSchedule will write.
-  const resolveTargetTid = () => {
-    if (teamTid) return teamTid
-    if (currentDynasty?.currentTid) return currentDynasty.currentTid
-    const userAbbr = currentDynasty?.teamName
-    return userAbbr ? getTidFromAbbr(userAbbr, currentDynasty) : null
   }
 
   // Common save path: read schedule → compute diff → maybe show confirm
@@ -440,32 +396,21 @@ FINAL CHECK before you send the answer
     if (finallyFn) finallyFn()
   }
 
-  // Local paste import: the AI emits 2 columns per week (CPU Team, Site) in the
-  // FIXED order Week 0 → Week 14. Columns A (Week) and B (User Team) are
-  // pre-filled on the sheet and never output. The parser reads week at row[0]
-  // and the user team at row[1], so we prepend [weekNum, userTeamAbbr] by row
-  // position. Rows are week-index-led (<week>\t<opponent>\t<site>) from the
-  // fixed 15-row grid, so the WEEK comes from the row itself — never from the
-  // surviving line index (a blank week no longer shifts every later week).
-  const handleLocalImport = async (text) => {
-    const raw = splitTsv(text)
-    // Accept BOTH shapes so a paste "just works":
-    //   • week-led  <week>\t<opponent>\t<site>   (what our AI prompt emits)
-    //   • positional <opponent>\t<site>          (natural copy from the game —
-    //     one row per week in order 0→14, BYE lines included, no week column)
-    // Detect by the first column: if EVERY row leads with a 0–14 integer it's
-    // week-led; otherwise treat each row's position as its week. Without this,
-    // a positional paste slides the opponent into the site column and the week
-    // falls back to the row index, so nothing but "0–14" lands.
-    const weekLed = raw.length > 0 && raw.every((c) => {
-      const first = String(c[0] ?? '').trim()
-      return /^\d{1,2}$/.test(first) && Number(first) <= LAST_REGULAR_SEASON_WEEK
+  // The grid has one [Opponent, Site] row per week. A week the reply leaves
+  // blank keeps what the grid opened with; one the user emptied is cleared.
+  const handleLocalImport = async (_text, meta) => {
+    const saved = parsePastedGrid(initialScheduleText, { rowLabels: WEEK_LABELS })
+    const filled = (cells) => !!String(cells?.[0] ?? '').trim()
+    if (!meta.rows.some(({ cells, seed }) => filled(cells) || filled(seed))) requireImportRows([])
+    const rows = REGULAR_SEASON_WEEKS.map((week) => {
+      const { cells, seed } = meta.rows[week] || {}
+      const [opponent, site] = filled(cells) || seed ? cells : saved[week]
+      return [String(week), targetTeamAbbr, opponent ?? '', site ?? '']
     })
-    const rows = weekLed
-      ? raw.map((c) => [String(c[0] ?? ''), targetTeamAbbr, (c[1] ?? ''), (c[2] ?? '')])
-      : raw.map((c, i) => [String(i), targetTeamAbbr, (c[0] ?? ''), (c[1] ?? '')])
     const schedule = await readScheduleFromScheduleSheet(null, currentDynasty?.teams || currentDynasty?.customTeams, { rows })
-    await submitSchedule({ schedule })
+    // An older dynasty can hold a Week 15 game, which the grid has no row for.
+    const pastGrid = existingSchedule().filter((e) => Number(e.week) > LAST_REGULAR_SEASON_WEEK)
+    await submitSchedule({ schedule: [...schedule, ...pastGrid] })
   }
 
   const handleSyncFromSheet = async () => {

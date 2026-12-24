@@ -73,6 +73,7 @@ import {
   writeSeasonalUpdate,
   replaceSeasonConferenceDivisions,
   diffSeasonalDeletions,
+  diffWithinSeason,
   migrateSeasonalFieldsToSubcollection,
   migrateTeamsByYearDuplicatesToSubcollection,
   migrateSeasonTeamDataToShards,
@@ -135,6 +136,10 @@ import {
 } from '../data/teamRegistry'
 import { importUniverse, mergePosts, ensureUniverseLoaded, DEFAULT_SOCIAL_SETTINGS, DEFAULT_SOCIAL_PLATFORM, SOCIAL_UNIVERSE_VERSION } from '../data/socialModel'
 import { findMatchingPlayer, getPlayerLastHonorDescription, normalizePlayerName } from '../utils/playerMatching'
+import { mergeCommitments } from '../utils/importRows'
+import { withoutDroppedHonors } from '../utils/honorUndo'
+import { buildRosterSave } from '../api/rosterSave'
+import { applyTitleGames } from '../api/confChamps'
 import { syncDerivedFieldsFromV2, legacyMovementToCanonical, reconcileDevTraitMirror } from '../data/rosterModel'
 import { buildDefaultRosterPlayers, buildAllDefaultRosterPlayers, loadDefaultRosterRows, CFB27_LATEST_ROSTER_WEEK } from '../data/defaultRosterLoader'
 import { ownerNewJobData } from '../utils/newJobOwnership'
@@ -5065,13 +5070,16 @@ export function computeScheduleDiff(dynasty, newSchedule, userTid, year, options
   // on a re-save. Every other tid comparison in this file is Number()-normalized
   // for exactly this reason.
   const userTidN = Number(userTid)
+  // A week can hold a second, leftover record of some other matchup. The one
+  // the saved schedule links to is that week's game.
+  const linkedIds = new Set(getScheduleForTeam(dynasty, userTidN, year).map(e => e?.gameId).filter(Boolean))
   const existingByWeek = new Map()
   existingGames.forEach(g => {
     const gType = g.gameType || 'regular'
     if (gType !== 'regular') return
     if (Number(g.year) !== Number(year)) return
     const matchesUser = Number(g.team1Tid) === userTidN || Number(g.team2Tid) === userTidN || Number(g.userTid) === userTidN
-    if (!matchesUser) return
+    if (!matchesUser || linkedIds.has(existingByWeek.get(Number(g.week))?.id)) return
     existingByWeek.set(Number(g.week), g)
   })
 
@@ -7697,7 +7705,9 @@ export function getRecruitingCommitments(dynasty, tidOrAbbr, year) {
  *   • It sets exactly ONE bucket (`bucket` → `records`) and leaves every other
  *     bucket intact. Pass `replaceAllBuckets: true` for the deliberate
  *     Google-Sheet consolidation, where the sheet is the authoritative full
- *     class and every recruit lands back in `edit`.
+ *     class and every recruit lands back in `edit`. Pass `removed` (recruits
+ *     whose row the user deleted, [] for none) to merge an import instead:
+ *     nobody else leaves the class. See mergeCommitments.
  *   • It writes BOTH stores with the SAME object — the tid-based teams store
  *     AND recruitingCommitmentsByTeamYear, dual-keyed under abbr + tid — so the
  *     two are re-synced on every write and any prior drift self-heals.
@@ -7738,14 +7748,16 @@ function buildCommitmentsFragment(dynasty, resolvedTid, resolvedAbbr, year, next
   return fragment
 }
 
-export function buildRecruitingCommitmentUpdate(dynasty, { tid, teamAbbr, year, bucket, records, replaceAllBuckets = false }) {
+export function buildRecruitingCommitmentUpdate(dynasty, { tid, teamAbbr, year, bucket, records, replaceAllBuckets = false, removed = null }) {
   const resolvedTid = tid != null ? tid : getTidFromAbbr(teamAbbr, dynasty)
   const resolvedAbbr = teamAbbr || (resolvedTid != null ? getAbbrFromTid(dynasty?.teams, resolvedTid) : null)
 
   const current = getRecruitingCommitments(dynasty, resolvedTid ?? resolvedAbbr, year) || {}
   const nextCommitments = replaceAllBuckets
     ? { [bucket]: records }
-    : { ...current, [bucket]: records }
+    : removed
+      ? mergeCommitments(current, records, { bucket, removed })
+      : { ...current, [bucket]: records }
 
   return buildCommitmentsFragment(dynasty, resolvedTid, resolvedAbbr, year, nextCommitments)
 }
@@ -12073,8 +12085,11 @@ export function DynastyProvider({ children }) {
   const ownSavesRef = useRef(new Set())
   const otherTabSaveRef = useRef({})
 
+  // wholeSeason: { [byYear field]: year } — the value given for that season is
+  // all of it, so what it no longer has (an award, a conference) is removed.
+  // Other seasons are left alone. A cloud save otherwise only adds and changes.
   const updateDynasty = async (dynastyId, updates, options = {}) => {
-    const { skipLastModified = false, forceOverwrite = false, skipGamesSubcollection = false, skipPlayersSubcollection = false, changedPlayerPids = null, changedGameIds = null, replaceTeams = false, replaceSeasonal = [], confirmedRemovals = null, jobChange = false } = options
+    const { skipLastModified = false, forceOverwrite = false, skipGamesSubcollection = false, skipPlayersSubcollection = false, changedPlayerPids = null, changedGameIds = null, replaceTeams = false, replaceSeasonal = [], wholeSeason = {}, confirmedRemovals = null, jobChange = false } = options
 
     // Read-only chokepoint: most mutations route through updateDynasty,
     // so guarding here catches every modal whose parent forgot to gate
@@ -12897,6 +12912,10 @@ export function DynastyProvider({ children }) {
             }
           }
         }
+        for (const [field, season] of Object.entries(wholeSeason)) {
+          const patch = seasonalCollect[field]?.[season]
+          if (patch !== undefined) Object.assign(byYear[season], diffWithinSeason(field, dynasty?.[field]?.[season], patch))
+        }
         if (Object.keys(byYear).length > 0) {
           subcollectionPromises.push(writeSeasonalUpdate(dynastyId, byYear))
         }
@@ -13061,6 +13080,10 @@ export function DynastyProvider({ children }) {
         // the UI until reload. Replace the whole field with the new value.
         for (const field of replaceSeasonal) {
           if (field in expandedUpdates) merged[field] = expandedUpdates[field]
+        }
+        for (const [field, season] of Object.entries(wholeSeason)) {
+          const value = expandedUpdates[field]?.[season]
+          if (value !== undefined) merged[field] = { ...merged[field], [season]: value }
         }
         // schemeBuilder (Scheme Builder's per-tid/year scheme+playbook+
         // package state) has the identical problem: every write already
@@ -15725,207 +15748,17 @@ export function DynastyProvider({ children }) {
     return gamesData
   }
 
-  // Add or update CPU conference championship games as proper game entries in the games[] array
-  // This ensures ALL games (user and CPU) are stored uniformly
-  const saveCPUConferenceChampionships = async (dynastyId, championships, year) => {
+  // Save one season's conference title games. `removed` = rows the user deleted
+  // (see api/confChamps.js); a conference the import leaves out is unchanged.
+  const saveCPUConferenceChampionships = async (dynastyId, championships, year, { removed = [] } = {}) => {
     if (blockIfReadOnly(dynastyId, 'save conference championships')) return
-    console.log('[saveCPUCC] Called with:', { dynastyId, championships, year })
-    // Use helper functions for consistent storage routing based on dynasty.storageType
     const dynasty = await findDynastyById(dynastyId)
-
     if (!dynasty) {
       console.error('[saveCPUCC] Dynasty not found:', dynastyId)
       return
     }
-
-    console.log('[saveCPUCC] Found dynasty:', dynasty.teamName)
-    // Get games using proper storage routing
-    const existingGames = await getDynastyGames(dynasty)
-    console.log('[saveCPUCC] Existing games count:', existingGames.length)
-    console.log('[saveCPUCC] Existing CC games:', existingGames.filter(g => g.isConferenceChampionship))
-
-    // Get user's team tid for this year. Member (non-owner) uses their own
-    // team; owner keeps year-accurate coachTeamByYear (job-change history).
-    const userTidForYear = (user?.uid && dynasty.userId !== user.uid ? activeUserTid : null) || dynasty.coachTeamByYear?.[year]?.tid || getCurrentTeamTid(dynasty)
-
-    // Find the user's CC game for this year (if any)
-    // Check both unified format (team1Tid/team2Tid) and legacy format (userTeam)
-    const userCCGame = existingGames.find(g => {
-      if (!g.isConferenceChampionship || Number(g.year) !== Number(year)) return false
-      // Unified format: check if user's tid matches
-      if (g.team1Tid === userTidForYear || g.team2Tid === userTidForYear) return true
-      // Legacy format: check userTeam field
-      if (g.userTeam && getTidFromAbbr(g.userTeam, dynasty) === userTidForYear) return true
-      return false
-    })
-    console.log('[saveCPUCC] User CC game found:', userCCGame)
-
-    // Check if the incoming championships data includes the user's conference
-    // If not, we need to preserve the user's manually entered CC game
-    const userConference = dynasty.conference
-    const championshipsIncludesUserConf = championships.some(cc =>
-      cc.conference?.toLowerCase() === userConference?.toLowerCase()
-    )
-    console.log('[saveCPUCC] User conference:', userConference)
-    console.log('[saveCPUCC] Championships includes user conf:', championshipsIncludesUserConf)
-    // Always preserve the user's existing CC game regardless of whether the sheet includes
-    // their conference. When the sheet DOES include the user's conf we patch the scores/ranks
-    // into the preserved game rather than replacing it with a sparse new entry — this keeps
-    // gameNote, links, id, createdAt, and any other rich data the user entered.
-    const shouldPreserveUserCCGame = !!userCCGame
-
-    // Filter out existing conference championship games for this year to avoid duplicates
-    // EXCEPT preserve user's CC game unconditionally
-    const filteredGames = existingGames.filter(g => {
-      // Keep games from different years
-      if (Number(g.year) !== Number(year)) return true
-      // Keep non-CC games
-      if (!g.isConferenceChampionship) return true
-      // Always preserve user's CC game — we'll patch scores into it below if the sheet
-      // includes their conference
-      if (shouldPreserveUserCCGame) {
-        const isUserGame = (g.team1Tid === userTidForYear || g.team2Tid === userTidForYear) ||
-                          (g.userTeam && getTidFromAbbr(g.userTeam, dynasty) === userTidForYear)
-        if (isUserGame) {
-          console.log('[saveCPUCC] Preserving user CC game')
-          return true
-        }
-      }
-      // Remove other CC games from same year (will be replaced with fresh data)
-      return false
-    })
-    console.log('[saveCPUCC] After filtering out CC games for year:', filteredGames.length)
-
-    // If the sheet includes the user's conference, patch the preserved game in-place with
-    // the sheet's scores/ranks instead of letting newGames create a competing sparse entry.
-    const userConfCCFromSheet = (userCCGame && championshipsIncludesUserConf)
-      ? championships.find(cc => cc.conference?.toLowerCase() === userCCGame.conference?.toLowerCase())
-      : null
-    if (userConfCCFromSheet) {
-      const pT1Tid = userConfCCFromSheet.team1Tid || getTidFromAbbr(userConfCCFromSheet.team1, dynasty)
-      const pT2Tid = userConfCCFromSheet.team2Tid || getTidFromAbbr(userConfCCFromSheet.team2, dynasty)
-      const pT1Score = parseInt(userConfCCFromSheet.team1Score)
-      const pT2Score = parseInt(userConfCCFromSheet.team2Score)
-      const pR1 = userConfCCFromSheet.team1Rank != null ? parseInt(userConfCCFromSheet.team1Rank, 10) : null
-      const pR2 = userConfCCFromSheet.team2Rank != null ? parseInt(userConfCCFromSheet.team2Rank, 10) : null
-      const pWinnerTid = pT1Score > pT2Score ? pT1Tid : pT2Tid
-      const patchIdx = filteredGames.findIndex(g =>
-        g.id === userCCGame.id ||
-        (g.isConferenceChampionship && Number(g.year) === Number(year) &&
-         g.conference?.toLowerCase() === userCCGame.conference?.toLowerCase()))
-      if (patchIdx >= 0) {
-        filteredGames[patchIdx] = {
-          ...filteredGames[patchIdx],
-          team1Tid: pT1Tid,
-          team2Tid: pT2Tid,
-          team1Score: pT1Score,
-          team2Score: pT2Score,
-          winnerTid: pWinnerTid,
-          ...(pR1 >= 1 && pR1 <= 25 ? { team1Rank: pR1 } : {}),
-          ...(pR2 >= 1 && pR2 <= 25 ? { team2Rank: pR2 } : {}),
-        }
-        console.log('[saveCPUCC] Patched scores into preserved user CC game for:', userCCGame.conference)
-      }
-    }
-
-    // Create game entries for each conference championship game
-    // UNIFIED FORMAT: Use tid-based fields, no legacy userTeam/opponent/teamScore/opponentScore/result
-    const newGames = championships
-      .filter(cc => {
-        // Only process games with valid data
-        if (!cc.team1 || !cc.team2) return false
-        if (cc.team1Score === null || cc.team1Score === undefined) return false
-        if (cc.team2Score === null || cc.team2Score === undefined) return false
-        // Skip user's conference — already handled by patching the preserved game above
-        if (userCCGame && cc.conference?.toLowerCase() === userCCGame.conference?.toLowerCase()) return false
-        return true
-      })
-      .map(cc => {
-        // Resolve team tids (accept both tid and abbr inputs).
-        const team1Tid = cc.team1Tid || getTidFromAbbr(cc.team1, dynasty)
-        const team2Tid = cc.team2Tid || getTidFromAbbr(cc.team2, dynasty)
-
-        // Determine winner (tid-based)
-        const team1Score = parseInt(cc.team1Score)
-        const team2Score = parseInt(cc.team2Score)
-        const winnerTid = team1Score > team2Score ? team1Tid : team2Tid
-
-        const r1 = cc.team1Rank != null ? parseInt(cc.team1Rank, 10) : null
-        const r2 = cc.team2Rank != null ? parseInt(cc.team2Rank, 10) : null
-        return {
-          id: `cc-${year}-${cc.conference?.replace(/\s+/g, '-').toLowerCase() || Date.now()}`,
-          isConferenceChampionship: true,
-          conference: cc.conference,
-          year: Number(year),
-          week: 'CCG',
-          gameType: GAME_TYPES.CONFERENCE_CHAMPIONSHIP,
-          // Team identification (tid only) - UNIFIED FORMAT
-          team1Tid,
-          team2Tid,
-          // Scores
-          team1Score,
-          team2Score,
-          // Rankings at time of game
-          ...(r1 >= 1 && r1 <= 25 ? { team1Rank: r1 } : {}),
-          ...(r2 >= 1 && r2 <= 25 ? { team2Rank: r2 } : {}),
-          // Home/away (CC games are neutral site)
-          homeTeamTid: null,
-          // Winner (tid-based)
-          winnerTid,
-          // Preserve any notes/links if they exist
-          gameNote: cc.gameNote || '',
-          links: cc.links || '',
-          createdAt: new Date().toISOString()
-        }
-      })
-
-    const updatedGames = [...filteredGames, ...newGames]
-    console.log('[saveCPUCC] newGames created:', newGames.length, newGames)
-    console.log('[saveCPUCC] updatedGames total:', updatedGames.length)
-
-    // Deduplicate CC games by year + conference
-    // Prefer the one that involves user's team (check using tid-based or legacy userTeam)
-    const deduplicatedGames = []
-    const ccGameKeys = new Set()
-    for (const game of updatedGames) {
-      if (game.isConferenceChampionship) {
-        const key = `cc-${game.year}-${game.conference?.toLowerCase()}`
-        if (ccGameKeys.has(key)) {
-          // Skip duplicate - but if this one is user's game and previous wasn't, swap
-          const existingIdx = deduplicatedGames.findIndex(g =>
-            g.isConferenceChampionship &&
-            g.year === game.year &&
-            g.conference?.toLowerCase() === game.conference?.toLowerCase()
-          )
-          if (existingIdx >= 0) {
-            // Check if this game involves user's team (unified or legacy format)
-            const thisIsUserGame = (game.team1Tid === userTidForYear || game.team2Tid === userTidForYear) ||
-                                  (game.userTeam && getTidFromAbbr(game.userTeam, dynasty) === userTidForYear)
-            const existingIsUserGame = (deduplicatedGames[existingIdx].team1Tid === userTidForYear ||
-                                       deduplicatedGames[existingIdx].team2Tid === userTidForYear) ||
-                                      (deduplicatedGames[existingIdx].userTeam &&
-                                       getTidFromAbbr(deduplicatedGames[existingIdx].userTeam, dynasty) === userTidForYear)
-
-            if (thisIsUserGame && !existingIsUserGame) {
-              console.log('[saveCPUCC] Replacing CPU CC game with user CC game for:', key)
-              deduplicatedGames[existingIdx] = game
-            } else {
-              console.log('[saveCPUCC] Skipping duplicate CC game:', key)
-            }
-          }
-          continue
-        }
-        ccGameKeys.add(key)
-      }
-      deduplicatedGames.push(game)
-    }
-    console.log('[saveCPUCC] After deduplication:', deduplicatedGames.length)
-    console.log('[saveCPUCC] Calling updateDynasty...')
-
-    await updateDynasty(dynastyId, { games: deduplicatedGames })
-    console.log('[saveCPUCC] updateDynasty complete')
-
-    return newGames
+    const { games } = applyTitleGames(dynasty, await getDynastyGames(dynasty), year, championships, removed)
+    await updateDynasty(dynastyId, { games })
   }
 
   // Multi-year save flow for the Conference Championships History sheet.
@@ -15933,21 +15766,16 @@ export function DynastyProvider({ children }) {
   // readConferenceChampionshipsHistoryFromSheet) and writes ALL years in
   // a single updateDynasty call.
   //
-  // This is an "edit history" flow — the sheet is the source of truth.
-  // Each year's pass FULLY WIPES that year's existing CC games and replaces
-  // them with whatever the sheet dictates. No user-game preservation, no
-  // partial overlays — the sheet wins. (Earlier iterations preserved the
-  // user's CC game when its conference row read blank, which broke
-  // re-submissions where the user was fixing a wrong conference mapping:
-  // the stale user game survived the wipe and shadowed the corrected entry
-  // through dedup. Re-saving the sheet now overwrites cleanly every time.)
+  // Each year goes through the same update as the single-season window: a row
+  // updates its game in place, and only a row the user deleted (`removedByYear`)
+  // takes a game away.
   //
   // Running every year in a single updateDynasty call (instead of one call
   // per year) avoids the React-state staleness window where a second
   // call's findDynastyById would still see the pre-write currentDynasty.
   //
   // Returns: { yearsApplied: number[], gameCountsByYear: { [year]: number } }
-  const saveConferenceChampionshipsHistoryFromSheet = async (dynastyId, byYear) => {
+  const saveConferenceChampionshipsHistoryFromSheet = async (dynastyId, byYear, removedByYear = {}) => {
     if (blockIfReadOnly(dynastyId, 'save conference championships history')) return
 
     const dynasty = await findDynastyById(dynastyId)
@@ -15956,91 +15784,16 @@ export function DynastyProvider({ children }) {
       return
     }
 
-    const existingGames = await getDynastyGames(dynasty)
+    let runningGames = await getDynastyGames(dynasty)
     const yearsApplied = []
     const gameCountsByYear = {}
-
-    // CCG detection that survives partial data — some legacy/imported games
-    // only set one of the two flags, so checking either keeps the wipe
-    // exhaustive.
-    const isCCGEntry = (g) =>
-      g?.isConferenceChampionship === true ||
-      g?.gameType === GAME_TYPES.CONFERENCE_CHAMPIONSHIP
-
-    // Start from the full existing games array and apply each year's
-    // edits in turn. Each year's pass: remove ALL of that year's CC games,
-    // then append the filtered/converted new games.
-    let runningGames = [...existingGames]
-
-    for (const yearKey of Object.keys(byYear || {})) {
+    for (const yearKey of new Set([...Object.keys(byYear || {}), ...Object.keys(removedByYear)])) {
       const year = Number(yearKey)
       if (!Number.isFinite(year)) continue
-      const championships = Array.isArray(byYear[yearKey]) ? byYear[yearKey] : []
-
-      // Member (non-owner) uses their own team; owner keeps year-accurate history.
-      const userTidForYear = (user?.uid && dynasty.userId !== user.uid ? activeUserTid : null) || dynasty.coachTeamByYear?.[year]?.tid || getCurrentTeamTid(dynasty)
-
-      const filtered = runningGames.filter(g => {
-        if (Number(g.year) !== Number(year)) return true
-        if (!isCCGEntry(g)) return true
-        return false // drop every CC game for this year — sheet is authoritative
-      })
-
-      const newGamesForYear = championships
-        .filter(cc => {
-          if (!cc?.team1 || !cc?.team2) return false
-          if (cc.team1Score === null || cc.team1Score === undefined) return false
-          if (cc.team2Score === null || cc.team2Score === undefined) return false
-          return true
-        })
-        .map(cc => {
-          const team1Tid = cc.team1Tid || getTidFromAbbr(cc.team1, dynasty)
-          const team2Tid = cc.team2Tid || getTidFromAbbr(cc.team2, dynasty)
-          const team1Score = parseInt(cc.team1Score)
-          const team2Score = parseInt(cc.team2Score)
-          const winnerTid = team1Score > team2Score ? team1Tid : team2Tid
-          return {
-            id: `cc-${year}-${cc.conference?.replace(/\s+/g, '-').toLowerCase() || Date.now()}`,
-            isConferenceChampionship: true,
-            conference: cc.conference,
-            year: Number(year),
-            week: 'CCG',
-            gameType: GAME_TYPES.CONFERENCE_CHAMPIONSHIP,
-            team1Tid,
-            team2Tid,
-            team1Score,
-            team2Score,
-            homeTeamTid: null,
-            winnerTid,
-            gameNote: cc.gameNote || '',
-            links: cc.links || '',
-            createdAt: new Date().toISOString(),
-          }
-        })
-
-      // Deduplicate this year's new entries by conference (prefer the
-      // entry involving the user's team if there's a collision).
-      const seenConfKeys = new Map()
-      const dedupedNew = []
-      for (const game of newGamesForYear) {
-        const key = `cc-${game.year}-${game.conference?.toLowerCase()}`
-        if (seenConfKeys.has(key)) {
-          const existingIdx = seenConfKeys.get(key)
-          const thisIsUserGame = (game.team1Tid === userTidForYear || game.team2Tid === userTidForYear)
-          const existingIsUserGame = (dedupedNew[existingIdx].team1Tid === userTidForYear ||
-                                      dedupedNew[existingIdx].team2Tid === userTidForYear)
-          if (thisIsUserGame && !existingIsUserGame) {
-            dedupedNew[existingIdx] = game
-          }
-          continue
-        }
-        seenConfKeys.set(key, dedupedNew.length)
-        dedupedNew.push(game)
-      }
-
-      runningGames = [...filtered, ...dedupedNew]
+      const { games, saved } = applyTitleGames(dynasty, runningGames, year, byYear?.[yearKey], removedByYear[yearKey])
+      runningGames = games
       yearsApplied.push(year)
-      gameCountsByYear[year] = dedupedNew.length
+      gameCountsByYear[year] = saved
     }
 
     await updateDynasty(dynastyId, { games: runningGames })
@@ -18586,400 +18339,9 @@ export function DynastyProvider({ children }) {
     // field comparisons match the right team. Was previously the user's
     // current team's abbr, which is wrong when editing OTHER teams.
     const teamAbbr = teamTid ? getAbbrFromTid(dynasty.teams, teamTid) : (getCurrentTeamAbbr(dynasty) || dynasty.teamName)
-    // teamsByYear MUST store tid (number), never abbreviation
-    const teamsByYearValue = teamTid
 
-    // DEBUG: Log what values are being used
-    console.log(`[saveRoster] teamAbbr: ${teamAbbr}, teamTid: ${teamTid}, teamsByYearValue: ${teamsByYearValue} (type: ${typeof teamsByYearValue}), year: ${year}`)
-
-    // ALWAYS use merge mode - never delete existing players that aren't in the sheet
-    // This prevents accidental data loss if the sheet has fewer players than expected
-    const existingPlayers = dynasty.players || []
-
-    // Keep all players that are NOT on the team being edited
-    // Players on the team being edited will be handled via name matching below
-    const playersToKeep = existingPlayers.filter(p => {
-      // Always keep honor-only players
-      if (p.isHonorOnly) return true
-      // Keep players from OTHER teams (handle both tid and abbr for backwards compat)
-      if (p.team && p.team !== teamTid && p.team !== teamAbbr) return true
-      // Keep players with no team field (legacy data)
-      if (!p.team) return true
-      // For this team's players: they'll be updated via name matching if in sheet,
-      // or preserved below if not in sheet
-      return false
-    })
-
-    // Also preserve existing team players who are NOT in the incoming sheet data
-    // This prevents accidental deletion of players who were filtered out of the sheet
-    const incomingNames = new Set(players.map(p => (p.name || '').toLowerCase().trim()).filter(n => n))
-    const teamPlayersNotInSheet = existingPlayers.filter(p => {
-      if (p.isHonorOnly) return false // Already in playersToKeep
-      // Check if player is on this team (handle both tid and abbr)
-      const isThisTeam = p.team === teamTid || p.team === teamAbbr
-      if (!isThisTeam) return false // Not this team
-      const nameLower = (p.name || '').toLowerCase().trim()
-      // Keep if this player is NOT in the incoming sheet data
-      return nameLower && !incomingNames.has(nameLower)
-    })
-
-    let finalPlayers
-    let newNextPID
-
-    // Find the highest existing PID to continue from
-    // Single id formula — src/api/pids.js (same math this used to inline).
-    const startPID = nextFreePid(dynasty, existingPlayers)
-
-    // Create a map of existing players by name for matching
-    const existingPlayersByName = {}
-    existingPlayers.forEach(p => {
-      // Check if player is on this team (handle both tid and abbr)
-      const isThisTeam = p.team === teamTid || p.team === teamAbbr
-      if (p.name && isThisTeam) {
-        existingPlayersByName[p.name.toLowerCase().trim()] = p
-      }
-    })
-
-    // Fallback match indexes for THIS team's existing players. EA's roster screen
-    // abbreviates first names ("B. Hubbard"), so an AI paste re-typing the roster
-    // won't full-name-match "Bray Hubbard" — without this it lands as a NEW
-    // player, duplicating the roster and forcing the user to re-enter everything.
-    // Keyed by lastName+jersey (most specific) then lastName+position; only used
-    // when the exact-name match misses AND the key is unambiguous (exactly one
-    // candidate), so two different players are never merged.
-    const nrm = (s) => (s || '').toString().toLowerCase().trim()
-    const lastNameOf = (p) => nrm(p.lastName) || nrm(p.name).split(/\s+/).slice(1).join(' ')
-    const firstNameOf = (p) => nrm(p.firstName) || nrm(p.name).split(/\s+/)[0] || ''
-    // The fallback exists ONLY for EA's abbreviated first names ("B. Hubbard" ⇄
-    // "Bray Hubbard"). It must NOT merge two DIFFERENT players who merely share a
-    // last name + position (e.g. incoming "R.J. Rogers" vs existing "Noah Rogers",
-    // both WR) — that silently drops the new player and corrupts the existing one.
-    // So require the first names to be compatible: equal, or one is an
-    // initial-style abbreviation of the other. Missing first name on either side
-    // can't disprove a match, so it's allowed through.
-    const firstNamesCompatible = (a, b) => {
-      const fa = firstNameOf(a).replace(/\./g, '')
-      const fb = firstNameOf(b).replace(/\./g, '')
-      if (!fa || !fb) return true
-      if (fa === fb) return true
-      if (fa.length <= 2 && fb.startsWith(fa[0])) return true
-      if (fb.length <= 2 && fa.startsWith(fb[0])) return true
-      return false
-    }
-    const byLastJersey = {}
-    const byLastPos = {}
-    const pushIdx = (map, key, p) => { if (key) (map[key] = map[key] || []).push(p) }
-    existingPlayers.forEach(p => {
-      const isThisTeam = p.team === teamTid || p.team === teamAbbr
-      if (!p.name || !isThisTeam) return
-      const ln = lastNameOf(p)
-      if (!ln) return
-      if (p.jerseyNumber != null && String(p.jerseyNumber).trim() !== '') pushIdx(byLastJersey, `${ln}#${String(p.jerseyNumber).trim()}`, p)
-      if (p.position) pushIdx(byLastPos, `${ln}|${nrm(p.position)}`, p)
-    })
-    const uniqMatch = (map, key) => { const a = key && map[key]; return a && a.length === 1 ? a[0] : null }
-    const fallbackMatch = (player) => {
-      const ln = lastNameOf(player)
-      if (!ln) return null
-      const jersey = player.jerseyNumber != null && String(player.jerseyNumber).trim() !== '' ? `${ln}#${String(player.jerseyNumber).trim()}` : ''
-      const cand = uniqMatch(byLastJersey, jersey) || uniqMatch(byLastPos, player.position ? `${ln}|${nrm(player.position)}` : '')
-      // Same last name + jersey/position is not enough when the first names
-      // clearly disagree — that's a different person, not an abbreviated re-type.
-      if (cand && !firstNamesCompatible(player, cand)) return null
-      return cand
-    }
-
-    // Track which players actually changed so the cloud save can write ONLY
-    // those docs instead of rewriting the entire roster (a 1-player edit was
-    // rewriting all ~1300 players). New players always count. For existing
-    // players we compare every field the roster editor can touch — top-level
-    // editable fields plus this year's entry in each immutable byYear map — so
-    // no real edit is ever missed (a missed change would be lost on reload).
-    const changedPids = new Set()
-    const yearVal = (obj, mapKey) => obj?.[mapKey]?.[year] ?? obj?.[mapKey]?.[String(year)]
-    const rosterPlayerChanged = (built, e) => {
-      if (!e) return true
-      const fields = ['firstName', 'lastName', 'name', 'position', 'year', 'devTrait', 'archetype', 'overall', 'height', 'weight', 'hometown', 'state', 'pictureUrl']
-      for (const k of fields) if ((built[k] ?? null) !== (e[k] ?? null)) return true
-      if (String(built.jerseyNumber ?? '') !== String(e.jerseyNumber ?? '')) return true
-      if (String(built.team ?? '') !== String(e.team ?? '')) return true
-      for (const m of ['teamsByYear', 'classByYear', 'overallByYear', 'devTraitByYear', 'nilByYear']) {
-        if ((yearVal(built, m) ?? null) !== (yearVal(e, m) ?? null)) return true
-      }
-      if (JSON.stringify(yearVal(built, 'attributesByYear') ?? null) !== JSON.stringify(yearVal(e, 'attributesByYear') ?? null)) return true
-      return false
-    }
-
-    // Add team field and yearStarted to each player
-    // For existing players (matched by name), preserve their original data
-    // For new players, set yearStarted to the current editing year
-    let nextPIDCounter = startPID
-    const playersWithPIDs = players.map((player) => {
-      const nameLower = (player.name || '').toLowerCase().trim()
-      // Exact full-name match first; fall back to lastName+jersey/position so an
-      // abbreviated incoming name updates the existing player instead of duping.
-      let existingPlayer = existingPlayersByName[nameLower]
-      let matchedViaFallback = false
-      if (!existingPlayer) {
-        const cand = fallbackMatch(player)
-        if (cand) { existingPlayer = cand; matchedViaFallback = true }
-      }
-
-      // For new players, assign a new PID
-      let pid, id
-      if (existingPlayer) {
-        pid = existingPlayer.pid
-        id = existingPlayer.id
-      } else {
-        pid = nextPIDCounter++
-        id = `player-${pid}`
-      }
-
-      // For existing players, START with existing data and only update SPECIFIC editable fields from sheet
-      // This prevents accidentally overwriting critical metadata with undefined values
-      if (existingPlayer) {
-        // Set teamsByYear[year] = tid to record this player was on this team
-        // this year — the IMMUTABLE record that drives roster membership.
-        //
-        // The user is entering THIS roster for `year`, so a player listed here
-        // is one they're asserting is on the team this season. We therefore
-        // ALWAYS write teamsByYear[year], even if the player carries a stale
-        // prior-year departure marker. (Previously any departure in a year <
-        // `year` made this skip the write, so a player who was marked as
-        // leaving last season — correctly or by a carryover glitch — could
-        // never be re-added to a later season's roster. That's the exact
-        // "second season… won't let me add a player that's missing from my
-        // roster" bug. All three saveRoster callers are manual roster entry,
-        // so honoring the explicit entry is always correct here.)
-        const updatedTeamsByYear = {
-          ...(existingPlayer.teamsByYear || {}),
-          [year]: teamsByYearValue
-        }
-
-        // Drop now-contradicted departure markers from BEFORE this season so
-        // the Career Timeline is consistent, the season-advance carryover
-        // (hasUnresolvedDeparture) doesn't re-strip them next year, and a
-        // future roster re-save doesn't hide them again. Only departure-type
-        // entries for years < `year` are cleared; arrivals and this/later-year
-        // events are untouched. (Legacy movements[] gets stripped on save by
-        // syncDerivedFieldsFromV2, so movementByYear is the source of truth.)
-        const departureTypesToClear = new Set(['departure', 'transfer', 'entered_portal', 'transferred_out', 'graduated', 'declared_for_draft', 'encouraged_to_transfer'])
-        const departureShapesToClear = new Set(['transfer_out', 'graduated', 'pro_draft'])
-        const cleanedMovementByYear = { ...(existingPlayer.movementByYear || {}) }
-        for (const [yStr, m] of Object.entries(cleanedMovementByYear)) {
-          const yNum = Number(yStr)
-          if (!Number.isFinite(yNum) || yNum >= Number(year)) continue
-          if (m && (departureTypesToClear.has(m.type) || departureShapesToClear.has(m.departure))) {
-            delete cleanedMovementByYear[yStr]
-          }
-        }
-
-        // Track player class for this season
-        const playerClass = player.year || existingPlayer.year
-        const updatedClassByYear = {
-          ...(existingPlayer.classByYear || {}),
-          [year]: playerClass
-        }
-
-        // Track player overall for this season (if provided in sheet)
-        const playerOverall = player.overall ?? existingPlayer.overall
-        const updatedOverallByYear = playerOverall
-          ? {
-              ...(existingPlayer.overallByYear || {}),
-              [year]: playerOverall
-            }
-          : existingPlayer.overallByYear || {}
-
-        // Track dev trait for this season
-        const playerDevTrait = player.devTrait || existingPlayer.devTrait
-        const updatedDevTraitByYear = playerDevTrait
-          ? {
-              ...(existingPlayer.devTraitByYear || {}),
-              [year]: playerDevTrait
-            }
-          : existingPlayer.devTraitByYear || {}
-
-        const built = {
-          // Start with ALL existing player data (preserves everything by default)
-          ...existingPlayer,
-          // Update ONLY the fields that are editable via Google Sheet
-          // These are the columns: First Name, Last Name, Position, Class, Dev Trait, Jersey #, Archetype, Overall, Height, Weight, Hometown, State, Image URL
-          // When matched via the abbreviated-name fallback, KEEP the existing
-          // full name — the incoming name is the abbreviated "B. Hubbard" form,
-          // so overwriting would replace "Bray Hubbard" with the initial.
-          firstName: matchedViaFallback ? existingPlayer.firstName : (player.firstName ?? existingPlayer.firstName),
-          lastName: matchedViaFallback ? existingPlayer.lastName : (player.lastName ?? existingPlayer.lastName),
-          name: matchedViaFallback ? existingPlayer.name : (player.name || existingPlayer.name),
-          position: player.position || existingPlayer.position,
-          year: player.year || existingPlayer.year, // class (Fr, So, Jr, Sr, etc.)
-          devTrait: player.devTrait || existingPlayer.devTrait,
-          jerseyNumber: player.jerseyNumber ?? existingPlayer.jerseyNumber,
-          archetype: player.archetype ?? existingPlayer.archetype,
-          overall: player.overall ?? existingPlayer.overall,
-          height: player.height ?? existingPlayer.height,
-          weight: player.weight ?? existingPlayer.weight,
-          hometown: player.hometown ?? existingPlayer.hometown,
-          state: player.state ?? existingPlayer.state,
-          pictureUrl: player.pictureUrl ?? existingPlayer.pictureUrl,
-          // Ensure pid/id/team are correct - team stores tid (number)
-          pid,
-          id,
-          team: teamTid,
-          // IMMUTABLE roster history - records which team player was on each year
-          teamsByYear: updatedTeamsByYear,
-          // Prior-season departure markers cleared (see above) so re-adding a
-          // player to a later roster fully restores them.
-          movementByYear: cleanedMovementByYear,
-          // IMMUTABLE class history - records what class player was each year
-          classByYear: updatedClassByYear,
-          // IMMUTABLE overall history - records what overall player had each year
-          overallByYear: updatedOverallByYear,
-          // IMMUTABLE dev trait history - records what dev trait player had each year
-          devTraitByYear: updatedDevTraitByYear,
-          // IMMUTABLE NIL history (CFB 27+) — only written when the sheet provides
-          // a value, so CFB 26 players never gain an empty nilByYear map.
-          ...(player.nil != null && player.nil !== '' && !isNaN(parseInt(player.nil))
-            ? { nilByYear: { ...(existingPlayer.nilByYear || {}), [year]: parseInt(player.nil) } }
-            : {}),
-          // IMMUTABLE per-season attribute history (CFB 27) — only when the sheet's
-          // Attributes cell parsed to something, so other seasons/players are untouched.
-          ...(player.attributes && Object.keys(player.attributes).length
-            ? { attributesByYear: { ...(existingPlayer.attributesByYear || {}), [year]: player.attributes } }
-            : {})
-          // ALL other fields (recruitYear, yearStarted, isRecruit, isPortal, stars, etc.)
-          // are automatically preserved from ...existingPlayer and NOT overwritten
-        }
-        if (rosterPlayerChanged(built, existingPlayer)) changedPids.add(pid)
-        return built
-      }
-
-      // For NEW players (no name match), use sheet data with required fields.
-      // Write a canonical v2 arrival/transfer_in entry to movementByYear
-      // (mirrors what legacyMovementToCanonical produces for the legacy
-      // 'added' type — keeping the semantic identical while skipping the
-      // legacy movements[] write the heal would just strip on next load).
-      changedPids.add(pid)
-      return {
-        ...player,
-        pid,
-        id,
-        team: teamTid,
-        yearStarted: player.yearStarted || year,
-        entryReason: 'created',
-        // IMMUTABLE roster history - this player is on this team this year (tid)
-        teamsByYear: { [year]: teamsByYearValue },
-        // IMMUTABLE class history - record this player's class for this year
-        classByYear: { [year]: player.year },
-        // IMMUTABLE overall history - record this player's overall for this year
-        overallByYear: player.overall ? { [year]: player.overall } : {},
-        // IMMUTABLE dev trait history - record this player's dev trait for this year
-        devTraitByYear: player.devTrait ? { [year]: player.devTrait } : {},
-        // IMMUTABLE NIL history (CFB 27+) — only when the sheet provides a value.
-        ...(player.nil != null && player.nil !== '' && !isNaN(parseInt(player.nil))
-          ? { nilByYear: { [year]: parseInt(player.nil) } }
-          : {}),
-        // IMMUTABLE per-season attribute history (CFB 27) — only when the sheet's
-        // Attributes cell parsed to a non-empty map.
-        ...(player.attributes && Object.keys(player.attributes).length
-          ? { attributesByYear: { [year]: player.attributes } }
-          : {}),
-        // Canonical v2 movement record — was a legacy movements[] entry.
-        // A team's STARTING roster (options.startingRoster: the bundled roster
-        // loaded for a coach's team) gets none, like the roster seeded at
-        // creation: a transfer_in arrival would badge every player "Portal
-        // Transfer".
-        ...(options.startingRoster ? {} : {
-          movementByYear: {
-            [year]: { type: 'arrival', arrival: 'transfer_in', fromTid: null },
-          },
-        }),
-      }
-    })
-
-    // Get the PIDs of players being updated from the sheet
-    const updatedPIDs = new Set(playersWithPIDs.map(p => p.pid))
-
-    // Filter out players from playersToKeep that are being replaced by sheet data
-    // This prevents duplicates when the same player appears in both playersToKeep and playersWithPIDs
-    const filteredPlayersToKeep = playersToKeep.filter(p => !updatedPIDs.has(p.pid))
-
-    // Filter out teamPlayersNotInSheet that somehow got a matching PID (edge case)
-    //
-    // Graduation-aware preservation: the "never delete players missing from
-    // the sheet" merge exists to survive PARTIAL sheets — but it also made
-    // graduated seniors literally unremovable ("I remove them in edit roster
-    // and they just reappear"). A player whose eligibility was already
-    // exhausted entering `year` (class was Sr / RS Sr the season before) and
-    // whom the user REMOVED from the sheet is a graduate, not an accidental
-    // omission: keep the player record (career history intact) but drop this
-    // year's roster membership and record the graduation. The recorded
-    // departure also stops the teamHistory backfill from re-adding the year.
-    // fullRoster (opt-in from callers whose UI promises the COMPLETE roster —
-    // the roster entry/edit modals' sheet + paste flows all emit every player):
-    // absence from a full roster is removal intent, not a truncated sheet. The
-    // graduation carve-out below already made exhausted seniors removable; a
-    // departed underclassman (portal, cut) still reappeared on every import —
-    // "it keeps adding old players back after it saves" — because their
-    // preserved record kept its teamsByYear[year] membership. With fullRoster,
-    // EVERY unmatched team player loses this year's membership (record and
-    // career history stay intact); seniors additionally keep the graduation
-    // stamping. The size floor guards a malformed paste: a full CFB roster is
-    // 60-85 players, so a sheet that parsed to a handful must not be allowed
-    // to empty the roster no matter what the caller claims.
-    const fullRosterReplace = options.fullRoster === true && players.length >= 30
-    const filteredTeamPlayersNotInSheet = teamPlayersNotInSheet
-      .filter(p => !updatedPIDs.has(p.pid))
-      .map(p => {
-        const yearN = Number(year)
-        const prevY = yearN - 1
-        const clsPrev = p.classByYear?.[prevY] ?? p.classByYear?.[String(prevY)]
-        const exhausted = clsPrev === 'Sr' || clsPrev === 'RS Sr'
-        if (!exhausted && fullRosterReplace) {
-          const hasThisYear = p.teamsByYear?.[yearN] != null || p.teamsByYear?.[String(yearN)] != null
-          if (!hasThisYear) return p
-          const nextTeamsByYear = { ...(p.teamsByYear || {}) }
-          delete nextTeamsByYear[yearN]
-          delete nextTeamsByYear[String(yearN)]
-          const nextClassByYear = { ...(p.classByYear || {}) }
-          delete nextClassByYear[yearN]
-          delete nextClassByYear[String(yearN)]
-          // No movement record is fabricated — we know they're off the roster,
-          // not WHY (portal, cut, user correction). Membership for this year
-          // is simply gone, so nothing re-adds them: the year-flip carryover
-          // keys on teamsByYear[previousSeasonYear], which no longer names
-          // this team.
-          return { ...p, teamsByYear: nextTeamsByYear, classByYear: nextClassByYear }
-        }
-        if (!exhausted) return p
-        const hasThisYear = p.teamsByYear?.[yearN] != null || p.teamsByYear?.[String(yearN)] != null
-        if (!hasThisYear) return p
-        const nextTeamsByYear = { ...(p.teamsByYear || {}) }
-        delete nextTeamsByYear[yearN]
-        delete nextTeamsByYear[String(yearN)]
-        const nextClassByYear = { ...(p.classByYear || {}) }
-        delete nextClassByYear[yearN]
-        delete nextClassByYear[String(yearN)]
-        const existingMove = p.movementByYear?.[prevY] || p.movementByYear?.[String(prevY)]
-        return {
-          ...p,
-          teamsByYear: nextTeamsByYear,
-          classByYear: nextClassByYear,
-          movementByYear: existingMove ? p.movementByYear : {
-            ...(p.movementByYear || {}),
-            [prevY]: { type: 'departure', departure: 'graduated' },
-          },
-        }
-      })
-
-    // Combine: other teams + honor-only + team players not in sheet + sheet players
-    // This ensures we never lose players just because they weren't in the sheet
-    finalPlayers = [...filteredPlayersToKeep, ...filteredTeamPlayersNotInSheet, ...playersWithPIDs]
-    newNextPID = nextPIDCounter  // Use the counter which only incremented for new players
-
-    // DEBUG: Log first 3 players from final array with their teamsByYear
-    console.log(`[saveRoster] Final players count: ${finalPlayers.length}`)
-    finalPlayers.slice(0, 3).forEach((p, i) => {
-      console.log(`[saveRoster] Player ${i}: ${p.name}, team: ${p.team}, teamsByYear:`, p.teamsByYear)
+    const { players: finalPlayers, changedPids: changedPidList, nextPID: newNextPID } = buildRosterSave(dynasty, players, {
+      teamTid, teamAbbr, year, removePids: options.removePids, startingRoster: options.startingRoster,
     })
 
     // Build team-centric preseason setup storage (old structure)
@@ -19056,7 +18418,6 @@ export function DynastyProvider({ children }) {
     // to the subcollection (no full-roster rewrite, no orphan-cleanup read).
     // If nothing changed, skip the player write entirely. Local (IndexedDB)
     // dynasties still write the whole doc in one shot, which is already fast.
-    const changedPidList = [...changedPids]
     const rosterSaveOpts = changedPidList.length
       ? { changedPlayerPids: changedPidList }
       : { skipPlayersSubcollection: true }
@@ -21440,9 +20801,12 @@ export function DynastyProvider({ children }) {
    * @param {Array} entries - Array of honor entries
    * @param {number} year - Year of the honors
    * @param {Array} transferDecisions - Array of { entryIndex, isSamePlayer } for resolved transfer confirmations
+   * @param {Object} [options]
+   * @param {Array|Object} [options.replaces] - the season's saved list these entries replace;
+   *   players it named and `entries` doesn't lose that honor
    * @returns {Object} { success, needsConfirmation, confirmations, message }
    */
-  const processHonorPlayers = async (dynastyId, honorType, entries, year, transferDecisions = []) => {
+  const processHonorPlayers = async (dynastyId, honorType, entries, year, transferDecisions = [], { replaces = null } = {}) => {
     console.log(`[processHonorPlayers] Starting - honorType: ${honorType}, entries: ${entries.length}, year: ${year}`)
 
     // Use helper functions for consistent storage routing based on dynasty.storageType
@@ -21453,7 +20817,9 @@ export function DynastyProvider({ children }) {
       return { success: false, message: 'Dynasty not found' }
     }
 
-    const existingPlayers = [...(dynasty.players || [])]
+    const existingPlayers = withoutDroppedHonors([...(dynasty.players || [])], {
+      honorType, previous: replaces, entries, year, dynastyTeams: dynasty.teams,
+    })
     // Single id formula — src/api/pids.js. This site used to do
     // `nextPID || players.length + 1`, which re-issues an existing pid the
     // moment a deletion or merge leaves a gap in the sequence; the shared

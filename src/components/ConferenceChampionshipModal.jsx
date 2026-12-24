@@ -24,6 +24,7 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { changedRows, removedByHand, requireImportRows, requireKnownTeams } from '../utils/importRows'
 import { getTeamNameOptions, getTeamNameAliases } from '../data/teamRegistry'
 
 const isMobileDevice = () => {
@@ -521,9 +522,13 @@ FINAL CHECK before you send
   // rows — exactly the [conference, ...results] layout the parser reads as
   // row[0..6], so the split rows map straight through. Downstream save keys by
   // conference, so omitting unknown conferences leaves them unchanged.
-  const handleLocalImport = async (text) => {
-    const championships = await readConferenceChampionshipsFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows: splitTsv(text) })
-    await onSave(championships)
+  const handleLocalImport = async (text, meta) => {
+    const read = (rows) => readConferenceChampionshipsFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows })
+    const championships = await read(splitTsv(text))
+    requireKnownTeams(await read(changedRows(meta)))
+    const removed = await read(removedByHand(meta).map((r) => r.seed))
+    if (!removed.length) requireImportRows(championships.filter((cc) => cc.team1 && cc.team2))
+    await onSave(championships, { removed })
     onClose()
   }
 

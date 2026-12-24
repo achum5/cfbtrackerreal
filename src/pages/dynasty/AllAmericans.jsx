@@ -210,7 +210,8 @@ export default function AllAmericans() {
     // running it for a preseason list would stamp a real All-American honor
     // on a player who hasn't earned one — visible forever on their player
     // page and in every honors tally. Only final honors get attributed.
-    if (!isPreseasonView && data.allAmericans && data.allAmericans.length > 0) {
+    const previousAA = existingYearData.allAmericans || []
+    if (!isPreseasonView && data.allAmericans && (data.allAmericans.length > 0 || previousAA.length > 0)) {
       const aaEntries = data.allAmericans.map(entry => ({
         ...entry,
         name: entry.player,
@@ -222,7 +223,8 @@ export default function AllAmericans() {
         'allAmericans',
         aaEntries,
         year,
-        []
+        [],
+        { replaces: previousAA }
       )
 
       if (aaResult.needsConfirmation && aaResult.confirmations?.length > 0) {

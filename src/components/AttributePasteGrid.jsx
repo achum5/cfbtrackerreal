@@ -2,7 +2,8 @@ import { useState, useEffect, useRef } from 'react'
 import Button from './ui/Button'
 import PasteEntrySteps from './ui/PasteEntrySteps'
 import { useToast } from './ui/Toast'
-import { splitTsv } from '../utils/tsvParse'
+import { splitTsv, splitTsvTolerant } from '../utils/tsvParse'
+import { pasteWholeReply } from '../utils/pasteGrid'
 import { parseAttributeRows, serializeAttributeRows } from '../utils/attributeEntry'
 import {
   DEV_TRAIT_VALUES,
@@ -78,7 +79,7 @@ export default function AttributePasteGrid({
 
   const applyRawText = (text) => {
     setRawText(text)
-    setGrid(parseAttributeRows(splitTsv(text), fmt))
+    setGrid(parseAttributeRows(splitTsvTolerant(text), fmt))
   }
 
   const editCell = (rowIdx, field, value) => {
@@ -154,7 +155,7 @@ export default function AttributePasteGrid({
       onClose()
     } catch (error) {
       console.error('Attribute paste import failed:', error)
-      toast.error('Could not import the ratings. Check the values and try again.')
+      toast.error(error?.message || 'Could not import the ratings. Check the values and try again.')
     } finally {
       setImporting(false)
     }
@@ -176,6 +177,7 @@ export default function AttributePasteGrid({
         <textarea
           value={rawText}
           onChange={(e) => applyRawText(e.target.value)}
+          onPaste={(e) => pasteWholeReply(e, applyRawText)}
           placeholder={hint}
           autoCorrect="off"
           autoCapitalize="off"

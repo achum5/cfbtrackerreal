@@ -23,6 +23,7 @@ import {
 import { buildAIPrompt } from '../utils/aiPrompt'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { requireImportRows } from '../utils/importRows'
 
 const isMobileDevice = () => {
   if (typeof window === 'undefined') return false
@@ -314,9 +315,16 @@ FINAL CHECK before you send
   // returns the SAME flat { key: number|null } object the Google reader
   // returns, so the existing onSave (replaces teamStatsByYear[year]) applies
   // unchanged.
-  const handleLocalImport = async (text) => {
-    const stats = parseTeamStatsLocal(splitTsv(text))
-    await onSave(stats)
+  // A stat the paste leaves out or blank keeps its saved value; one the user
+  // emptied in the grid is cleared.
+  const handleLocalImport = async (text, meta) => {
+    const known = (rows) => Object.entries(parseTeamStatsLocal(rows)).filter(([, value]) => value != null)
+    const imported = known(splitTsv(text))
+    const emptied = meta.rows.filter((r) => r.seed && !String(r.cells[2] ?? '').trim())
+    const cleared = known([...emptied, ...meta.removed].map((r) => r.seed)).map(([key]) => [key, null])
+    if (!cleared.length) requireImportRows(imported)
+    const saved = currentDynasty?.teamStatsByYear?.[currentYear]
+    await onSave({ ...parseTeamStatsLocal([]), ...saved, ...Object.fromEntries(cleared), ...Object.fromEntries(imported) })
     onClose()
   }
 

@@ -1952,47 +1952,38 @@ export default function GameEdit() {
 
   // Handle box score save from modal
   const handleBoxScoreSave = async (data) => {
-    if (!currentGameId || !currentDynasty?.id) return
+    // Thrown errors reach the box score window, which stays open and says so.
+    const existingGame = (currentDynasty?.games || []).find(g => g.id === currentGameId)
+    if (!currentGameId || !existingGame) throw new Error('This game has not been saved yet. Save it, then add its box score.')
 
-    try {
-      const games = currentDynasty.games || []
-      const existingGame = games.find(g => g.id === currentGameId)
-      if (!existingGame) throw new Error(`Game ${currentGameId} not found`)
+    const teamsForResolve = currentDynasty?.teams || currentDynasty?.customTeams
+    let updatedGame = existingGame
 
-      const teamsForResolve = currentDynasty?.teams || currentDynasty?.customTeams
-      let updatedGame = existingGame
-
-      // Route each sheet's data to the canonical byTid store via the
-      // helpers. Player-stats data is keyed by the target team's tid;
-      // team-stats data arrives already tid-keyed from the sheet reader;
-      // scoringSummary is a flat array (unchanged).
-      if (boxScoreModalType === 'teamStats') {
-        const canon = canonicalBoxScore(updatedGame, teamsForResolve) || { byTid: {}, teamStatsByTid: {}, scoringSummary: [] }
-        updatedGame = {
-          ...updatedGame,
-          boxScore: {
-            byTid: canon.byTid,
-            teamStatsByTid: { ...canon.teamStatsByTid, ...data },
-            scoringSummary: canon.scoringSummary || []
-          }
-        }
-      } else if (boxScoreModalType === 'scoring') {
-        updatedGame = setScoringSummary(updatedGame, data || [], teamsForResolve)
-      } else if (boxScoreModalType === 'playerStats') {
-        if (boxScoreModalTargetTid != null) {
-          updatedGame = setPlayerStatsForTid(updatedGame, boxScoreModalTargetTid, data || {}, teamsForResolve)
+    // Route each sheet's data to the canonical byTid store via the
+    // helpers. Player-stats data is keyed by the target team's tid;
+    // team-stats data arrives already tid-keyed from the sheet reader;
+    // scoringSummary is a flat array (unchanged).
+    if (boxScoreModalType === 'teamStats') {
+      const canon = canonicalBoxScore(updatedGame, teamsForResolve) || { byTid: {}, teamStatsByTid: {}, scoringSummary: [] }
+      updatedGame = {
+        ...updatedGame,
+        boxScore: {
+          byTid: canon.byTid,
+          teamStatsByTid: { ...canon.teamStatsByTid, ...data },
+          scoringSummary: canon.scoringSummary || []
         }
       }
-
-      // Use addGame to ensure delta tracking is applied for player stats
-      // This prevents double-counting when editing a game multiple times
-      await addGame(currentDynasty.id, updatedGame)
-    } catch (error) {
-      console.error('Error saving box score data:', error)
-      // Tells the entry window to stay open and say so, instead of reporting
-      // the stats as imported.
-      throw new Error('Could not save these stats. Please try again.')
+    } else if (boxScoreModalType === 'scoring') {
+      updatedGame = setScoringSummary(updatedGame, data || [], teamsForResolve)
+    } else if (boxScoreModalType === 'playerStats') {
+      if (boxScoreModalTargetTid != null) {
+        updatedGame = setPlayerStatsForTid(updatedGame, boxScoreModalTargetTid, data || {}, teamsForResolve)
+      }
     }
+
+    // Use addGame to ensure delta tracking is applied for player stats
+    // This prevents double-counting when editing a game multiple times
+    await addGame(currentDynasty.id, updatedGame)
   }
 
   // Handle sheet creation - save sheet ID to game so it can be reused

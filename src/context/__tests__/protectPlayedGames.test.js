@@ -131,3 +131,16 @@ describe('computeScheduleDiff protectPlayed', () => {
     expect(diff.toRemove).toHaveLength(1)
   })
 })
+
+describe('a week with a leftover second game record', () => {
+  it("compares the entry with the game the saved schedule links to", () => {
+    const real = game({ id: 'real', team1Score: 52, team2Score: 14 })
+    const leftover = game({ id: 'leftover', team2Tid: OPP_B, team1Score: 41, team2Score: 7, isPlayed: true })
+    const dynasty = dynastyWith([real, leftover])
+    dynasty.teams[USER_TID].byYear = { 2026: { schedule: [{ week: 5, opponent: 'AAA', opponentTid: OPP_A, location: 'home', gameId: 'real' }] } }
+    const diff = computeScheduleDiff(dynasty, [{ week: 5, opponent: 'AAA', opponentTid: OPP_A, location: 'home' }], USER_TID, 2026)
+    expect(diff.toUpdate).toEqual([])
+    expect(diff.toRemove).toEqual([])
+    expect(diff.updatedSchedule[0].gameId).toBe('real')
+  })
+})

@@ -59,3 +59,20 @@ export function parseNilAmount(raw) {
   const n = Number(s)
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null
 }
+
+/**
+ * A stat or rank cell → a number, or null for blank/unreadable. The game prints
+ * "1,024"; a bare parseInt stops at the comma and saves 1.
+ */
+export function parseNumberCell(raw) {
+  const s = String(raw ?? '').trim().replace(/\u2212/g, '-').replace(/[$%#]/g, '').replace(/,(?=\d{3}(?!\d))/g, '')
+  const n = parseFloat(s)
+  return Number.isFinite(n) ? n : null
+}
+
+/** A box-score cell: blank → null, a plain number → that number, anything else as typed. */
+export function parseStatCell(raw) {
+  const s = String(raw ?? '').trim()
+  if (s === '') return null
+  return /^[-+\u2212]?[\d.,]+%?$/.test(s) ? parseNumberCell(s) ?? s : s
+}

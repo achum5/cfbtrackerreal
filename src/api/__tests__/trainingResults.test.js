@@ -177,3 +177,27 @@ describe('buildTrainingResultsAttributesSave', () => {
     expect(updates.trainingResultsByYear).toBeUndefined()
   })
 })
+
+describe('training results land on this season\'s roster', () => {
+  const twins = {
+    ...dynasty,
+    players: [
+      { pid: 7, name: 'Same Name', overall: 90, teamsByYear: { 2024: UK }, overallByYear: { 2024: 90 } },
+      { pid: 8, name: 'Same Name', overall: 70, teamsByYear: { 2028: UK }, overallByYear: {} },
+    ],
+    trainingResultsByYear: { 2028: [{ playerName: 'Earlier Row', newOverall: 80 }] },
+  }
+
+  it('updates the current player, not a graduate with the same name', () => {
+    const { updates } = buildTrainingResultsSave(twins, [{ playerName: 'Same Name', newOverall: 75 }])
+    expect(updates.players[0]).toBe(twins.players[0])
+    expect(updates.players[1].overallByYear[2028]).toBe(75)
+  })
+
+  it('reports names it could not place and keeps rows a second paste leaves out', () => {
+    const rows = [{ playerName: 'Same Name', newOverall: 75 }, { playerName: 'Nobody', newOverall: 60 }]
+    const { updates, unmatchedRows } = buildTrainingResultsSave(twins, rows, { removedNames: [] })
+    expect(unmatchedRows).toEqual(['Nobody'])
+    expect(updates.trainingResultsByYear[2028].map(r => r.playerName)).toEqual(['Earlier Row', 'Same Name', 'Nobody'])
+  })
+})

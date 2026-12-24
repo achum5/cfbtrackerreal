@@ -53,19 +53,23 @@ function extractTsvBlock(text) {
 }
 
 export function splitTsv(text) {
+  return dataLines(text)
+    .map((line) => line.replace(/[ \t]+$/, '')) // drop trailing spaces/tabs only
+    .filter((line) => line.trim() !== '')
+    .map((line) => line.split('\t'))
+}
+
+// The lines of a reply minus fences and labels, blank ones still in place.
+function dataLines(text) {
   if (!text) return []
   return String(extractTsvBlock(text))
     .replace(/\r\n?/g, '\n')
     .split('\n')
-    .map((line) => line.replace(/[ \t]+$/, '')) // drop trailing spaces/tabs only
     .filter((line) => {
       const t = line.trim()
-      if (t === '') return false
       if (t.startsWith('```')) return false // markdown code fence
-      if (/^={2,}.*={2,}$/.test(t)) return false // === paste-target label ===
-      return true
+      return !/^={2,}.*={2,}$/.test(t) // === paste-target label ===
     })
-    .map((line) => line.split('\t'))
 }
 
 // One line of a paste that lost its tabs, split into cells: a Markdown table
@@ -91,4 +95,31 @@ export function splitTsvTolerant(text) {
   const rows = splitTsv(text)
   if (rows.some((r) => r.length > 1)) return rows
   return rows.map(([line]) => splitLooseLine(line)).filter(Boolean)
+}
+
+// Rows of a reply whose lines are placed BY ORDER (22 awards, 12 seeds, 30
+// team stats). A blank line is an unknown value holding its slot, so it comes
+// back as []. Blank lines are only spacing when the reply already fills every
+// slot or has more lines than slots; an empty line before the first row counts
+// only when the lines then add up exactly. `isDataRow` drops the AI's comments.
+export function splitFixedOrder(text, slots, isDataRow = () => true) {
+  const lines = dataLines(text)
+  const trimmed = lines.map((line) => line.replace(/[ \t]+$/, ''))
+  const tabbed = trimmed.some((line) => line.includes('\t'))
+  const rows = lines
+    .map((line, i) => {
+      if (trimmed[i] === '') return { cells: [], tabs: line.includes('\t') }
+      const cells = tabbed ? trimmed[i].split('\t') : splitLooseLine(line)
+      return cells && isDataRow(cells) ? { cells } : null
+    })
+    .filter(Boolean)
+  const filled = rows.filter((r) => r.cells.length > 0).map((r) => r.cells)
+  if (filled.length === 0) return []
+  let first = rows.findIndex((r) => r.cells.length > 0)
+  let last = rows.length - 1
+  while (rows[last].cells.length === 0) last--
+  if (last + 1 === slots) first = 0
+  else while (first > 0 && rows[first - 1].tabs) first--
+  const span = rows.slice(first, last + 1)
+  return filled.length >= slots || span.length > slots ? filled : span.map((r) => r.cells)
 }

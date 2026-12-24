@@ -23,7 +23,9 @@ import { getModalColors } from '../utils/colorUtils'
 import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
-import { splitTsv } from '../utils/tsvParse'
+import { serializeGrid } from '../utils/pasteGrid'
+import { requireImportRows } from '../utils/importRows'
+import { awardGridRows, awardKey, mergeSeasonAwards } from '../utils/awardRows'
 import { getTeamNameOptions, getTeamNameAliases } from '../data/teamRegistry'
 import { getHeismanVideoUrl, withHeismanVideoUrl } from '../utils/heismanVideo'
 
@@ -200,6 +202,46 @@ FINAL CHECK before you send
     dynastyTeams: currentDynasty?.teams,
   }), [currentYear, currentDynasty?.teams])
 
+  // LOCAL-PASTE prompt: each line leads with its award, so a winner that isn't
+  // on screen can be left out without moving the ones after it.
+  const localAiPrompt = useMemo(() => buildAIPrompt({
+    title: `${currentYear} Season Awards`,
+    structure: `Output ONE line per award whose winner you can see. Each line LEADS with the award's name, so order does not matter and there is no fixed line count.
+
+═══════════════════════════════════════════════════════════
+CRITICAL RULES — read before anything else
+═══════════════════════════════════════════════════════════
+1. Each line has EXACTLY 5 tab-separated fields (4 tabs):
+   Award<TAB>Player<TAB>Position<TAB>Team<TAB>Class
+2. Award MUST be one of these exact names:
+${AWARDS_LIST.map((a) => `     ${a}`).join('\n')}
+3. ONLY two of them go to coaches: "Bear Bryant Coach of the Year" (a head coach) and "Broyles" (an assistant coach). For those two, Player is the coach's name, Team is his school, and Position and Class are BLANK.
+   Every other award goes to a PLAYER, including Walter Camp, which is only named after a coach.
+4. OMIT an award whose winner you cannot see. Never guess, never write "Unknown" or "N/A".
+5. Leave Position or Class blank (keep the tabs) if it is not shown.
+6. NO header row, NO blank lines, NO commentary INSIDE the data.
+
+═══════════════════════════════════════════════════════════
+FIELD FORMATS
+═══════════════════════════════════════════════════════════
+- Player: full name (e.g. John Smith).
+- Position: EXACTLY one of QB | HB | FB | WR | TE | LT | LG | C | RG | RT | LEDG | REDG | DT | SAM | MIKE | WILL | CB | FS | SS | K | P
+- Team: team name from the TEAM NAMES list at the bottom. NEVER an abbreviation, nickname, or mascot.
+- Class: EXACTLY one of Fr | RS Fr | So | RS So | Jr | RS Jr | Sr | RS Sr
+
+═══════════════════════════════════════════════════════════
+REQUIRED OUTPUT FORMAT
+═══════════════════════════════════════════════════════════
+=== AWARDS ===
+Heisman\\t<Player>\\t<Position>\\t<Team>\\t<Class>
+Bear Bryant Coach of the Year\\t<Coach>\\t\\t<Team>\\t
+…one line per award you can see
+
+(Each \\t above represents a LITERAL TAB character — use actual tab characters, not the text "\\t".)`,
+    includeTeamMap: true,
+    dynastyTeams: currentDynasty?.teams,
+  }), [currentYear, currentDynasty?.teams])
+
   // Ref to prevent concurrent sheet creation (state updates are async, refs are immediate)
   const creatingSheetRef = useRef(false)
   const creationAttemptedRef = useRef(false)
@@ -287,21 +329,20 @@ FINAL CHECK before you send
     }
   }, [isOpen])
 
-  // Local paste import: the AI reply omits column A (award name, pre-filled on
-  // the sheet) and emits exactly 22 lines of B–E in the fixed AWARDS_LIST order.
-  // Prepend each award name by position so the parser's row[0] (award) resolves,
-  // matching the [award, ...cells] shape the Sheets API returns.
-  const handleLocalImport = async (text) => {
-    // The grid is labeled (rowLabels={AWARDS_LIST}), so LocalDataEntry serializes
-    // each row index-led ("<i>\t<B>\t<C>..."). Key each row to its award by that
-    // index rather than by line position — a dropped/blank line can no longer
-    // slide every later award onto the wrong winner.
-    const rows = splitTsv(text).map((cells) => {
-      const i = Number(cells[0])
-      return [Number.isInteger(i) ? (AWARDS_LIST[i] ?? '') : '', ...cells.slice(1)]
-    })
-    const awards = await readAwardsFromSheet(null, currentYear, (currentDynasty?.teams || currentDynasty?.customTeams), { rows })
-    await onSave(withHeismanVideoUrl(awards, heismanVideoUrl))
+  const savedAwards = currentDynasty?.awardsByYear?.[currentYear]
+  const initialText = useMemo(
+    () => serializeGrid(awardGridRows(savedAwards, AWARDS_LIST, currentDynasty?.teams), { labeled: true }),
+    [savedAwards, currentDynasty?.teams],
+  )
+
+  // The grid has one row per award, in AWARDS_LIST order. An award the reply
+  // leaves out keeps its saved winner; one whose name the user emptied goes.
+  const handleLocalImport = async (_text, meta) => {
+    const teams = currentDynasty?.teams || currentDynasty?.customTeams
+    const imported = await readAwardsFromSheet(null, currentYear, teams, { rows: meta.rows.map(({ cells }, i) => [AWARDS_LIST[i], ...cells]) })
+    const emptied = AWARDS_LIST.filter((_, i) => meta.rows[i]?.seed?.[0] && !String(meta.rows[i].cells[0] ?? '').trim()).map(awardKey)
+    if (!emptied.length) requireImportRows(Object.keys(imported))
+    await onSave(withHeismanVideoUrl(mergeSeasonAwards(savedAwards, imported, emptied), heismanVideoUrl))
     onClose()
   }
 
@@ -423,7 +464,8 @@ FINAL CHECK before you send
         <div className="flex-1 flex flex-col overflow-hidden p-4 sm:p-6">
         {useLocal && !showDeletedNote ? (
           <LocalDataEntry
-            aiPrompt={aiPrompt}
+            aiPrompt={localAiPrompt}
+            initialText={initialText}
             onImport={handleLocalImport}
             onUseGoogle={() => setUseLocal(false)}
             onCancel={handleClose}

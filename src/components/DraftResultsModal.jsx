@@ -24,6 +24,7 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { removedByHand, requireImportRows } from '../utils/importRows'
 
 const isMobileDevice = () => {
   if (typeof window === 'undefined') return false
@@ -254,9 +255,11 @@ FINAL CHECK before you send
   // Local paste import: the AI emits Player<TAB>DraftRound rows, exactly the two
   // columns the parser reads as row[0]/row[1] — no pre-filled columns, so the
   // pasted rows map straight through with no normalization.
-  const handleLocalImport = async (text) => {
+  const handleLocalImport = async (text, meta) => {
     const draftResults = await readDraftResultsFromSheet(null, (currentDynasty?.teams || currentDynasty?.customTeams), { rows: splitTsv(text) })
-    await onSave(draftResults)
+    const removedNames = removedByHand(meta).map((r) => r.seed[0])
+    if (!removedNames.length) requireImportRows(draftResults)
+    await onSave(draftResults, { removedNames })
     onClose()
   }
 

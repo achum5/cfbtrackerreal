@@ -89,6 +89,9 @@ import { calculateRecruitingClassScore, formatRecruitingClassScore, flattenClass
 import { normalizeLeavingReason } from '../../utils/leavingReason'
 import { findRosterPlayerByName } from '../../utils/playerMatching'
 import { splitBowlWeek1Games, splitBowlWeek2Games } from '../../utils/bowlEntry'
+import { mergeAllConference } from '../../utils/honorLists'
+import { requireMatches, splitUnlisted, targetsNotOurs, unmatchedNamesMessage } from '../../utils/importRows'
+import { mergeTitleRows } from '../../api/confChamps'
 import { buildPlayersLeavingSave } from '../../api/playersLeaving'
 import { buildTransferDestinationsSave } from '../../api/transferDestinations'
 import { buildPortalTransferClassSave, buildFringeCaseClassSave, getFringeCasePlayers } from '../../api/classAssignments'
@@ -98,6 +101,7 @@ import { buildPositionChangesSave, positionChangesForTeam } from '../../api/posi
 import { buildTrainingResultsSave, buildTrainingResultsAttributesSave } from '../../api/trainingResults'
 import { buildRecruitOverallsSave, buildRecruitOverallsAttributesSave } from '../../api/recruitOveralls'
 import { nextFreePid } from '../../api/pids'
+import { buildDetailedStatsSave, buildGpSnapsSave } from '../../api/seasonStats'
 import { partitionRecruitingRows, reconcileRecruitingRows, isMyTarget } from '../../utils/recruitingTargets'
 import { isPendingRecruit } from '../../utils/recruitStatus'
 import withDynasty from '../../components/withDynasty'
@@ -1178,9 +1182,8 @@ function Dashboard() {
     await saveSchedule(currentDynasty.id, schedule)
   }
 
-  const handleRosterSave = async (players) => {
-    // fullRoster: RosterEntryModal's flows emit the complete roster.
-    await saveRoster(currentDynasty.id, players, { fullRoster: true })
+  const handleRosterSave = async (players, { removePids = [] } = {}) => {
+    await saveRoster(currentDynasty.id, players, { removePids })
   }
 
   const handleTeamRatingsSave = async (ratings) => {
@@ -1327,7 +1330,8 @@ function Dashboard() {
     const year = currentDynasty.currentYear
     // Keep a saved Heisman presentation video across a re-save that didn't
     // mention one (Google-sheet sync). The modal's own field always does.
-    const awards = preserveHeismanVideo(rawAwards, (currentDynasty.awardsByYear || {})[year])
+    const previous = currentDynasty.awardsByYear?.[year]
+    const awards = preserveHeismanVideo(rawAwards, previous)
 
     // Save the awards first, then link the winners to player records (see
     // askHonorTransfers). The honors saves write only their own season (a dot
@@ -1335,7 +1339,7 @@ function Dashboard() {
     // another season back over the saved one.
     await updateDynasty(currentDynasty.id, {
       [`awardsByYear.${year}`]: awards
-    })
+    }, { wholeSeason: { awardsByYear: year } })
 
     // Convert awards object to array format for processing
     const entries = Object.entries(awards).map(([awardKey, data]) => ({
@@ -1350,7 +1354,8 @@ function Dashboard() {
       'awards',
       entries,
       year,
-      [] // No transfer decisions yet
+      [], // No transfer decisions yet
+      { replaces: previous }
     )
     askHonorTransfers('awards', entries, year, result)
   }
@@ -1389,8 +1394,9 @@ function Dashboard() {
       }
     })
 
-    if (data.allAmericans && data.allAmericans.length > 0) {
-      const aaEntries = data.allAmericans.map(entry => ({
+    const previous = existingYearData.allAmericans || []
+    if (data.allAmericans?.length > 0 || previous.length > 0) {
+      const aaEntries = (data.allAmericans || []).map(entry => ({
         ...entry,
         name: entry.player,
         honorCategory: 'allAmericans'
@@ -1401,29 +1407,32 @@ function Dashboard() {
         'allAmericans',
         aaEntries,
         year,
-        []
+        [],
+        { replaces: previous }
       )
       askHonorTransfers('allAmericans', aaEntries, year, result)
     }
   }
 
   // Handle All-Conference data save with player matching
-  const handleAllConferenceSave = async (data) => {
+  const handleAllConferenceSave = async (imported, { pasted = false, removedNames } = {}) => {
     const year = currentDynasty.currentYear
 
     // Save the list first (already grouped by conference), then link the
     // honorees (see askHonorTransfers).
     const existingYearData = currentDynasty.allAmericansByYear?.[year] || {}
+    const data = mergeAllConference(existingYearData, imported, { pasted, removedNames })
     await updateDynasty(currentDynasty.id, {
       [`allAmericansByYear.${year}`]: {
         ...existingYearData,
         allConference: data.allConference || [],
         allConferenceByConference: data.allConferenceByConference || {}
       }
-    })
+    }, { wholeSeason: { allAmericansByYear: year } })
 
-    if (data.allConference && data.allConference.length > 0) {
-      const acEntries = data.allConference.map(entry => ({
+    const previous = existingYearData.allConference || []
+    if (data.allConference?.length > 0 || previous.length > 0) {
+      const acEntries = (data.allConference || []).map(entry => ({
         ...entry,
         name: entry.player,
         honorCategory: 'allConference'
@@ -1434,7 +1443,8 @@ function Dashboard() {
         'allConference',
         acEntries,
         year,
-        []
+        [],
+        { replaces: previous }
       )
       askHonorTransfers('allConference', acEntries, year, result)
     }
@@ -1442,32 +1452,32 @@ function Dashboard() {
 
   // Handle players leaving data save (Offseason)
   // CLEAN SYSTEM: Only uses playersLeavingByYear and movements - no player-level departure fields
-  const handlePlayersLeavingSave = async (playersLeaving) => {
+  const handlePlayersLeavingSave = async (playersLeaving, options) => {
     // Pure builder in src/api — the component only does I/O + feedback.
-    const { updates, unmatchedRows } = buildPlayersLeavingSave(currentDynasty, playersLeaving)
-    await updateDynasty(currentDynasty.id, updates)
+    const { updates, unmatchedRows } = buildPlayersLeavingSave(currentDynasty, playersLeaving, options)
+    await saveMatchedRows(playersLeaving, unmatchedRows, updates)
+  }
 
-    if (unmatchedRows.length) {
-      toast.error(
-        'Saved, but ' + unmatchedRows.length + ' row' + (unmatchedRows.length === 1 ? '' : 's') +
-        ' did not match anyone on the roster: ' + unmatchedRows.join('; ') +
-        '. Those players were NOT updated — fix the name and save again.'
-      )
-    }
+  // Save an import whose rows name players, and say which names weren't found.
+  const saveMatchedRows = async (rows, unmatchedNames, updates) => {
+    requireMatches(rows, unmatchedNames)
+    await updateDynasty(currentDynasty.id, updates)
+    if (unmatchedNames.length) toast.error(unmatchedNamesMessage(unmatchedNames))
   }
 
   // Handle draft results save (Offseason - Recruiting Week 1) - team-centric
-  const handleDraftResultsSave = async (draftResults) => {
-    // Pure builder in src/api — the component only does I/O.
-    const { updates } = buildDraftResultsSave(currentDynasty, draftResults)
-    await updateDynasty(currentDynasty.id, updates)
+  const handleDraftResultsSave = async (draftResults, options) => {
+    // Pure builder in src/api — the component only does I/O + feedback.
+    const { updates, unmatchedRows } = buildDraftResultsSave(currentDynasty, draftResults, options)
+    await saveMatchedRows(draftResults, unmatchedRows, updates)
   }
 
   // Handle transfer destinations save (Offseason - National Signing Day)
   // CLEAN SYSTEM: Only updates teamsByYear and movements - no legacy departure fields
-  const handleTransferDestinationsSave = async (destinations) => {
+  const handleTransferDestinationsSave = async (destinations, options) => {
     // Pure builder in src/api — the component only does I/O + feedback.
-    const { updates, skippedRows } = buildTransferDestinationsSave(currentDynasty, destinations)
+    const { updates, skippedRows, unmatchedRows } = buildTransferDestinationsSave(currentDynasty, destinations, options)
+    requireMatches(destinations, unmatchedRows)
     await updateDynasty(currentDynasty.id, updates)
 
     if (skippedRows.length) {
@@ -1494,7 +1504,7 @@ function Dashboard() {
   // ledger in nationalCommitsByYear[year] that carries each row's created pid,
   // so re-opening the modal edits the SAME players (no duplicates) and removing
   // a row deletes its player.
-  const handleNationalCommitsSave = async (commits) => {
+  const handleNationalCommitsSave = async (commits, { removedNames = null } = {}) => {
     const isAfterYearFlip = currentDynasty.currentPhase === 'offseason' && currentDynasty.currentWeek >= 6
     const year = isAfterYearFlip ? currentDynasty.currentYear - 1 : currentDynasty.currentYear
     const enrollmentYear = year + 1
@@ -1548,10 +1558,12 @@ function Dashboard() {
       isPortal: false,
     })
 
-    const ledger = []
+    // Recruits the import doesn't name stay, unless the user removed their row.
+    const { kept } = splitUnlisted(priorLedger, commits, removedNames)
+    const ledger = [...kept]
     const updatesByPid = new Map()
     const newPlayers = []
-    const keptPids = new Set()
+    const keptPids = new Set(kept.map(c => c.pid))
     let unresolved = 0
 
     for (const row of commits) {
@@ -1562,12 +1574,13 @@ function Dashboard() {
         // Edit of an existing national-commit player — update it in place.
         keptPids.add(row.pid)
         const existing = existingPlayers.find(p => p.pid === row.pid)
+        const prior = priorLedger.find(c => c.pid === row.pid)
         if (existing) {
           updatesByPid.set(row.pid, {
             ...existing,
             name: row.name,
-            position: row.position || '',
-            stars: row.stars || 0,
+            position: row.position || existing.position || '',
+            stars: row.stars || existing.stars || 0,
             team: committedTid ?? existing.team ?? null,
             teamsByYear: {
               ...(existing.teamsByYear || {}),
@@ -1575,7 +1588,13 @@ function Dashboard() {
             },
           })
         }
-        ledger.push({ pid: row.pid, name: row.name, position: row.position || '', stars: row.stars ?? null, committedTo: row.committedTo || '' })
+        ledger.push({
+          pid: row.pid,
+          name: row.name,
+          position: row.position || prior.position || '',
+          stars: row.stars ?? prior.stars ?? null,
+          committedTo: row.committedTo || prior.committedTo || '',
+        })
       } else if (committedTid != null) {
         // New row with a recognized school → create a real recruit player.
         const pid = nextPID++
@@ -1627,26 +1646,26 @@ function Dashboard() {
   }
 
   // Handle training results save (Offseason Week 6)
-  const handleTrainingResultsSave = async (results) => {
-    // Pure builder in src/api — the component only does I/O.
-    const { updates } = buildTrainingResultsSave(currentDynasty, results)
-    await updateDynasty(currentDynasty.id, updates)
+  const handleTrainingResultsSave = async (results, options) => {
+    // Pure builder in src/api — the component only does I/O + feedback.
+    const { updates, unmatchedRows } = buildTrainingResultsSave(currentDynasty, results, options)
+    await saveMatchedRows(results, unmatchedRows, updates)
   }
 
   // Full-attribute Training Results save (CFB 27): entries are
   // [{ playerName, position, overall, attributes }]. Updates each matched
   // player's overall + overallByYear[year] AND merges attributesByYear[year].
   const handleTrainingResultsAttributesSave = async (entries) => {
-    // Pure builder in src/api — the component only does I/O.
-    const { updates } = buildTrainingResultsAttributesSave(currentDynasty, entries)
-    await updateDynasty(currentDynasty.id, updates)
+    // Pure builder in src/api — the component only does I/O + feedback.
+    const { updates, unmatchedRows } = buildTrainingResultsAttributesSave(currentDynasty, entries)
+    await saveMatchedRows(entries, unmatchedRows, updates)
   }
 
   // Handle recruiting class overalls save
   const handleRecruitOverallsSave = async (results) => {
-    // Pure builder in src/api — the component only does I/O.
-    const { updates } = buildRecruitOverallsSave(currentDynasty, results)
-    await updateDynasty(currentDynasty.id, updates)
+    // Pure builder in src/api — the component only does I/O + feedback.
+    const { updates, unmatchedRows } = buildRecruitOverallsSave(currentDynasty, results)
+    await saveMatchedRows(results, unmatchedRows, updates)
   }
 
   // Full-attribute Recruit Overalls save (CFB 27): entries are
@@ -1654,9 +1673,9 @@ function Dashboard() {
   // name + recruitYear and updates overall + overallByYear[freshmanYear] AND
   // merges attributesByYear[freshmanYear].
   const handleRecruitOverallsAttributesSave = async (entries) => {
-    // Pure builder in src/api — the component only does I/O.
-    const { updates } = buildRecruitOverallsAttributesSave(currentDynasty, entries)
-    await updateDynasty(currentDynasty.id, updates)
+    // Pure builder in src/api — the component only does I/O + feedback.
+    const { updates, unmatchedRows } = buildRecruitOverallsAttributesSave(currentDynasty, entries)
+    await saveMatchedRows(entries, unmatchedRows, updates)
   }
 
   // Handle portal transfer class assignment save
@@ -1697,7 +1716,7 @@ function Dashboard() {
 
   // Handle recruiting commitments save - TEAM-CENTRIC
   // This function detects potential returning players AND players from other teams who might be transferring
-  const handleRecruitingCommitmentsSave = async (recruits) => {
+  const handleRecruitingCommitmentsSave = async (recruits, { mode = 'append', removed = [] } = {}) => {
     // On Signing Day (week 6), year has already flipped, so use previous year for recruiting data
     const isAfterYearFlip = currentDynasty.currentPhase === 'offseason' && currentDynasty.currentWeek >= 6
     const year = isAfterYearFlip ? currentDynasty.currentYear - 1 : currentDynasty.currentYear
@@ -1818,6 +1837,8 @@ function Dashboard() {
       setPendingRecruitingData({
         recruits: commitRows,
         targetRows,
+        // null: a Google Sheet lists the whole week, so it replaces the list.
+        removed: mode === 'replace' ? null : removed,
         year,
         commitmentKey,
         potentialReturning,
@@ -1831,11 +1852,11 @@ function Dashboard() {
     }
 
     // No potential returning players - process directly
-    await processRecruitingCommitmentsSave(commitRows, year, commitmentKey, [], [], targetRows)
+    await processRecruitingCommitmentsSave(commitRows, year, commitmentKey, [], [], targetRows, mode === 'replace' ? null : removed)
   }
 
   // Process recruiting save after all confirmations are complete
-  const processRecruitingCommitmentsSave = async (recruits, year, commitmentKey, confirmedReturning, confirmedNew, targetRows = []) => {
+  const processRecruitingCommitmentsSave = async (recruits, year, commitmentKey, confirmedReturning, confirmedNew, targetRows = [], removed = []) => {
     // CRITICAL: Get tid directly - tid is the ONLY source of truth
     const teamTid = getCurrentTeamTid(currentDynasty)
     const teamAbbr = getCurrentTeamAbbr(currentDynasty) || currentDynasty.teamName // For display/key lookups only
@@ -2256,6 +2277,7 @@ function Dashboard() {
     // become tracked player records only (never recruitingCommitments — M1).
     let finalPlayers = updatedPlayers
     const committedRecruitsWithTargets = [...allCommittedRecruits]
+    let leavingClass = removed
     if (targetRows && targetRows.length) {
       const rec = reconcileRecruitingRows({
         rows: targetRows,
@@ -2269,11 +2291,12 @@ function Dashboard() {
       finalPlayers = rec.players
       nextPID = rec.nextPID
       committedRecruitsWithTargets.push(...rec.committedToUs)
+      if (removed) leavingClass = [...removed, ...targetsNotOurs(targetRows, rec.committedToUs)]
     }
 
     // Save if there are any recruits to record OR if player data changed
     const hasPlayerChanges = returningPlayerRecruits.length > 0 || newPlayers.length > 0 || (targetRows && targetRows.length > 0)
-    if (committedRecruitsWithTargets.length > 0 || hasPlayerChanges) {
+    if (committedRecruitsWithTargets.length > 0 || hasPlayerChanges || removed?.length) {
       // Write this week's bucket via the shared helper — it preserves every
       // other bucket (union base) and writes both stores so they can't drift.
       const updates = {
@@ -2281,7 +2304,7 @@ function Dashboard() {
         nextPID: nextPID,
         ...buildRecruitingCommitmentUpdate(currentDynasty, {
           tid: teamTid, teamAbbr, year,
-          bucket: commitmentKey, records: committedRecruitsWithTargets,
+          bucket: commitmentKey, records: committedRecruitsWithTargets, removed: leavingClass,
         }),
       }
 
@@ -2303,6 +2326,7 @@ function Dashboard() {
     const {
       recruits,
       targetRows = [],
+      removed = [],
       year,
       commitmentKey,
       potentialReturning,
@@ -2344,7 +2368,8 @@ function Dashboard() {
         commitmentKey,
         newConfirmedReturning,
         newConfirmedNew,
-        targetRows
+        targetRows,
+        removed
       )
     }
   }
@@ -8331,25 +8356,15 @@ function Dashboard() {
       <ConferenceChampionshipModal
         isOpen={showCCModal}
         onClose={() => setShowCCModal(false)}
-        onSave={async (championships) => {
-          console.log('[CC Sheet] onSave called with championships:', championships)
-          // Store championships by year to preserve history
+        onSave={async (championships, options) => {
           const year = currentDynasty.currentYear
-          console.log('[CC Sheet] Current year:', year)
-          const existingByYear = currentDynasty.conferenceChampionshipsByYear || {}
-          console.log('[CC Sheet] Existing by year:', existingByYear)
-          console.log('[CC Sheet] Calling updateDynasty...')
+          const byYear = currentDynasty.conferenceChampionshipsByYear || {}
+          const rows = mergeTitleRows(byYear[year], championships, options?.removed)
           await updateDynasty(currentDynasty.id, {
-            conferenceChampionships: championships, // Keep current year for display
-            conferenceChampionshipsByYear: {
-              ...existingByYear,
-              [year]: championships
-            }
+            conferenceChampionships: rows, // Keep current year for display
+            conferenceChampionshipsByYear: { ...byYear, [year]: rows },
           })
-          console.log('[CC Sheet] updateDynasty complete, calling saveCPUConferenceChampionships...')
-          // UNIFIED: Also save CPU CC games to games[] array for consistent game recap experience
-          await saveCPUConferenceChampionships(currentDynasty.id, championships, year)
-          console.log('[CC Sheet] saveCPUConferenceChampionships complete')
+          await saveCPUConferenceChampionships(currentDynasty.id, championships, year, options)
         }}
         currentYear={currentDynasty.currentYear}
         teamColors={teamColors}
@@ -8708,61 +8723,11 @@ function Dashboard() {
         isOpen={showStatsEntryModal}
         onClose={() => setShowStatsEntryModal(false)}
         onSave={async (stats) => {
-          // Use String year key for consistency with DetailedStatsEntryModal
           const year = String(currentDynasty.currentYear)
-          console.log('[StatsEntryModal onSave] Saving stats for year:', year)
-          console.log('[StatsEntryModal onSave] Stats from sheet:', stats.length, 'entries')
-
-          let matchedCount = 0
-          let unmatchedCount = 0
-
-          // Update each player's statsByYear with gamesPlayed/snapsPlayed
-          const updatedPlayers = (currentDynasty.players || []).map(player => {
-            // Find this player's stats in the returned array
-            // Use Number() for PID comparison to handle type differences (string vs number)
-            const playerStats = stats.find(s =>
-              (s.pid && player.pid && Number(s.pid) === Number(player.pid)) ||
-              (s.name && player.name && s.name.toLowerCase().trim() === player.name.toLowerCase().trim())
-            )
-
-            if (!playerStats) {
-              unmatchedCount++
-              return player
-            }
-
-            matchedCount++
-            const existingStatsByYear = { ...(player.statsByYear || {}) }
-            // Check both string and number keys for existing stats
-            const existingYearStats = existingStatsByYear[year] || existingStatsByYear[Number(year)] || {}
-            // Per readStatsFromSheet: gamesPlayed / snapsPlayed are
-            // `null` when the sheet row was BLANK (user didn't fill
-            // that cell). Treat blank as "preserve existing" instead
-            // of "wipe to 0" — round-trips that don't touch a row
-            // shouldn't destroy the saved value, and not every category
-            // screenshot the AI receives has both columns visible.
-            existingStatsByYear[year] = {
-              ...existingYearStats,
-              gamesPlayed: playerStats.gamesPlayed != null
-                ? playerStats.gamesPlayed
-                : existingYearStats.gamesPlayed,
-              snapsPlayed: playerStats.snapsPlayed != null
-                ? playerStats.snapsPlayed
-                : existingYearStats.snapsPlayed,
-            }
-
-            return { ...player, statsByYear: existingStatsByYear }
-          })
-
-          console.log('[StatsEntryModal onSave] Matched:', matchedCount, 'Unmatched:', unmatchedCount)
-
-          // Mark GP/Snaps as completed for this year
-          const existingGpSnapsCompleted = currentDynasty.gpSnapsCompletedByYear || {}
-          await updateDynasty(currentDynasty.id, {
-            players: updatedPlayers,
-            gpSnapsCompletedByYear: {
-              ...existingGpSnapsCompleted,
-              [year]: true
-            }
+          const { players, unmatchedNames } = buildGpSnapsSave(currentDynasty, stats, { tid: getCurrentTeamTid(currentDynasty), year })
+          await saveMatchedRows(stats, unmatchedNames, {
+            players,
+            gpSnapsCompletedByYear: { ...(currentDynasty.gpSnapsCompletedByYear || {}), [year]: true },
           })
         }}
         currentYear={currentDynasty.currentYear}
@@ -8775,167 +8740,10 @@ function Dashboard() {
         onClose={() => setShowDetailedStatsModal(false)}
         onSave={async (detailedStats) => {
           const year = String(currentDynasty.currentYear)
-
-          // Category mapping from sheet names to internal names
-          const categoryMapping = {
-            'Passing': 'passing', 'Rushing': 'rushing', 'Receiving': 'receiving',
-            'Blocking': 'blocking', 'Defensive': 'defense', 'Kicking': 'kicking',
-            'Punting': 'punting', 'Kick Return': 'kickReturn', 'Punt Return': 'puntReturn'
-          }
-
-          // Mapping from sheet column names to internal stat keys.
-          // Every column in DETAILED_STATS_TABS (sheetsService.js) MUST
-          // appear here, otherwise convertToInternal falls back to the
-          // literal column-name string as the key — silently storing
-          // user-entered data under a key the app never reads.
-          const SHEET_TO_INTERNAL = {
-            passing: {
-              Completions: 'cmp', Attempts: 'att', Yards: 'yds', Touchdowns: 'td',
-              Interceptions: 'int', 'Passing Long': 'lng', 'Sacks Taken': 'sacks',
-              'Net Yards/Attempt': 'nyPerAtt', 'Adjusted Net Yards/Attempt': 'adjNyPerAtt'
-            },
-            rushing: {
-              Carries: 'car', Yards: 'yds', Touchdowns: 'td', 'Rushing Long': 'lng',
-              Fumbles: 'fum', 'Broken Tackles': 'bt', 'Yards After Contact': 'yac',
-              '20+ Yard Runs': 'twentyPlus'
-            },
-            receiving: {
-              Receptions: 'rec', Yards: 'yds', Touchdowns: 'td', 'Receiving Long': 'lng',
-              Drops: 'drops', 'Yards After Catch': 'rac'
-            },
-            blocking: {
-              'Sacks Allowed': 'sacksAllowed', Pancakes: 'pancakes'
-            },
-            defense: {
-              'Solo Tackles': 'soloTkl', 'Assisted Tackles': 'astTkl', 'Tackles for Loss': 'tfl',
-              Sacks: 'sacks', Interceptions: 'int', 'INT Return Yards': 'intYds',
-              'INT Long': 'intLng',
-              Deflections: 'pd', 'Catches Allowed': 'catchesAllowed',
-              'Forced Fumbles': 'ff', 'Fumble Recoveries': 'fr',
-              'Fumble Return Yards': 'fumbleYds',
-              Blocks: 'blocks', Safeties: 'safeties',
-              'Defensive TDs': 'td'
-            },
-            kicking: {
-              'FG Made': 'fgm', 'FG Attempted': 'fga', 'FG Long': 'lng',
-              'XP Made': 'xpm', 'XP Attempted': 'xpa', Kickoffs: 'kickoffs', Touchbacks: 'touchbacks',
-              'FG Blocked': 'fgb', 'XP Blocked': 'xpb',
-              'FG Made (0-29)': 'fgm29', 'FG Att (0-29)': 'fga29',
-              'FG Made (30-39)': 'fgm39', 'FG Att (30-39)': 'fga39',
-              'FG Made (40-49)': 'fgm49', 'FG Att (40-49)': 'fga49',
-              'FG Made (50+)': 'fgm50', 'FG Att (50+)': 'fga50'
-            },
-            punting: {
-              Punts: 'punts', 'Punting Yards': 'yds', 'Net Punting Yards': 'netYds',
-              'Punts Inside 20': 'in20', 'Punt Long': 'lng', Touchbacks: 'tb',
-              'Punts Blocked': 'block'
-            },
-            kickReturn: {
-              'Kickoff Returns': 'ret', 'KR Yardage': 'yds', 'KR Touchdowns': 'td', 'KR Long': 'lng'
-            },
-            puntReturn: {
-              'Punt Returns': 'ret', 'PR Yardage': 'yds', 'PR Touchdowns': 'td', 'PR Long': 'lng'
-            }
-          }
-
-          // Convert sheet format to internal format, skipping null values
-          const convertToInternal = (statsOnly, categoryName) => {
-            const mapping = SHEET_TO_INTERNAL[categoryName] || {}
-            const converted = {}
-            Object.entries(statsOnly).forEach(([key, value]) => {
-              // Skip null/undefined - don't overwrite existing stats
-              if (value === null || value === undefined) return
-              const internalKey = mapping[key] || key
-              const numValue = typeof value === 'string' ? parseFloat(value) : value
-              if (!isNaN(numValue)) {
-                converted[internalKey] = numValue
-              }
-            })
-            return converted
-          }
-
-          // Build a map of player stats by name
-          const playerStatsMap = new Map()
-          Object.entries(detailedStats).forEach(([categoryName, players]) => {
-            const internalCat = categoryMapping[categoryName] || categoryName.toLowerCase()
-            if (Array.isArray(players)) {
-              players.forEach(playerData => {
-                if (!playerData.name) return
-                const key = playerData.name.toLowerCase().trim()
-                if (!playerStatsMap.has(key)) {
-                  playerStatsMap.set(key, {})
-                }
-                // Copy stats without name/pid and convert to internal format
-                const statsOnly = { ...playerData }
-                delete statsOnly.name
-                delete statsOnly.pid
-                const convertedStats = convertToInternal(statsOnly, internalCat)
-                // Only add if there are actual stats (not all null/empty)
-                if (Object.keys(convertedStats).length > 0) {
-                  playerStatsMap.get(key)[internalCat] = convertedStats
-                }
-              })
-            }
-          })
-
-          // Update each player's statsByYear with DEEP merge.
-          // Inverted from the previous .map(allPlayers): on big rosters
-          // (5000+ records, only ~100 in the sheet) we were paying for
-          // thousands of no-op iterations + the full array reallocation.
-          // Now: build a name→index lookup once, shallow-clone the array,
-          // and walk only the sheet entries to mutate the matched
-          // indexes in place. O(N + sheetPlayers) vs the old
-          // O(N) iteration cost per click.
-          const sourcePlayers = currentDynasty.players || []
-          const indexByName = new Map()
-          for (let i = 0; i < sourcePlayers.length; i++) {
-            const k = sourcePlayers[i].name?.toLowerCase().trim()
-            if (k && !indexByName.has(k)) indexByName.set(k, i)
-          }
-          const updatedPlayers = sourcePlayers.slice()
-          for (const [playerNameKey, detailedPlayerStats] of playerStatsMap) {
-            if (!detailedPlayerStats || Object.keys(detailedPlayerStats).length === 0) continue
-            const idx = indexByName.get(playerNameKey)
-            if (idx == null) continue
-            const player = updatedPlayers[idx]
-            const existingStatsByYear = player.statsByYear || {}
-            // Read under either key shape, but write only the string form so we
-            // don't leave stale numeric-keyed entries behind.
-            const existingYearStats = existingStatsByYear[year] || existingStatsByYear[Number(year)] || {}
-
-            const mergedYearStats = { ...existingYearStats }
-            Object.entries(detailedPlayerStats).forEach(([category, newCategoryStats]) => {
-              const existingCategoryStats = existingYearStats[category] || {}
-              mergedYearStats[category] = {
-                ...existingCategoryStats,
-                ...newCategoryStats
-              }
-            })
-
-            const nextStatsByYear = { ...existingStatsByYear }
-            // Remove any numeric-keyed duplicate for this season before writing the string key
-            if (Number(year) !== year && nextStatsByYear[Number(year)] !== undefined) {
-              delete nextStatsByYear[Number(year)]
-            }
-            if (String(year) !== year && nextStatsByYear[String(year)] !== undefined) {
-              delete nextStatsByYear[String(year)]
-            }
-            nextStatsByYear[year] = mergedYearStats
-
-            updatedPlayers[idx] = {
-              ...player,
-              statsByYear: nextStatsByYear
-            }
-          }
-
-          // Mark Detailed Stats as completed for this year
-          const existingDetailedStatsCompleted = currentDynasty.detailedStatsCompletedByYear || {}
-          await updateDynasty(currentDynasty.id, {
-            players: updatedPlayers,
-            detailedStatsCompletedByYear: {
-              ...existingDetailedStatsCompleted,
-              [year]: true
-            }
+          const { players, rows, unmatchedNames } = buildDetailedStatsSave(currentDynasty, detailedStats, { tid: getCurrentTeamTid(currentDynasty), year })
+          await saveMatchedRows(rows, unmatchedNames, {
+            players,
+            detailedStatsCompletedByYear: { ...(currentDynasty.detailedStatsCompletedByYear || {}), [year]: true },
           })
         }}
         currentYear={currentDynasty.currentYear}
@@ -9000,11 +8808,10 @@ function Dashboard() {
           const existingTeams = currentDynasty.teams || {}
           const mergedTeams = { ...existingTeams }
           Object.entries(teamsUpdates).forEach(([tid, data]) => {
-            if (!mergedTeams[tid]) mergedTeams[tid] = {}
-            if (!mergedTeams[tid].byYear) mergedTeams[tid].byYear = {}
-            mergedTeams[tid].byYear[year] = {
-              ...(mergedTeams[tid].byYear[year] || {}),
-              ...data.byYear[year]
+            const team = mergedTeams[tid] || {}
+            mergedTeams[tid] = {
+              ...team,
+              byYear: { ...(team.byYear || {}), [year]: { ...(team.byYear?.[year] || {}), ...data.byYear[year] } }
             }
           })
 
@@ -9017,7 +8824,7 @@ function Dashboard() {
             },
             teamCalculatedRecordByTeamYear: mergedTeamRecords,
             teams: mergedTeams
-          })
+          }, { wholeSeason: { conferenceStandingsByYear: year } })
 
           console.log('[ConferenceStandings] Save complete')
         }}

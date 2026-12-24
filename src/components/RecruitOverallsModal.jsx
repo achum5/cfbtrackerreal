@@ -27,6 +27,7 @@ import { arePlayerAttributesEnabled } from '../editions'
 import AttributePasteGrid from './AttributePasteGrid'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { requireImportRows } from '../utils/importRows'
 import SheetLoadingHint from './SheetLoadingHint'
 
 // Built once — static table, long enough that per-render work would be waste.
@@ -380,7 +381,7 @@ FINAL CHECK before you send
   // jerseyNumber } — the fields handleRecruitOverallsSave matches on — so the
   // Google reader and the local paste feed onSave the same shape.
   const handleLocalImport = async (text) => {
-    const results = parseRecruitOverallsLocal(splitTsv(text))
+    const results = requireImportRows(parseRecruitOverallsLocal(splitTsv(text)))
     await onSave(results)
     onClose()
   }

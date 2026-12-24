@@ -1005,13 +1005,15 @@ Don't just glance at this list. Physically execute each check on your draft.
       const nameOf = (tid) => getTeamNameLabel(currentDynasty?.teams || {}, tid)
       const lines = missing.slice(0, 8).map(g => `${nameOf(g.team1Tid)} ${g.team1Score}, ${nameOf(g.team2Tid)} ${g.team2Score}`)
       const more = missing.length > 8 ? `\nand ${missing.length - 8} more` : ''
-      removeMissing = await confirm({
-        title: `${missing.length} saved game${missing.length === 1 ? " isn't" : "s aren't"} in this import`,
+      const one = missing.length === 1
+      const answer = await confirm({
+        title: `${missing.length} saved game${one ? " isn't" : "s aren't"} in this import`,
         message: `Already saved for Week ${week}, but not in what you're importing:\n\n${lines.join('\n')}${more}`,
-        confirmLabel: 'Remove them',
-        cancelLabel: 'Keep them',
-        variant: 'danger',
+        confirmLabel: one ? 'Keep' : 'Keep them',
+        extraLabel: one ? 'Remove' : 'Remove them',
       })
+      if (!answer) return false
+      removeMissing = answer === 'extra'
     }
 
     // Intentional CLEAR. saveWeeklyScores hard-blocks an empty save so a
