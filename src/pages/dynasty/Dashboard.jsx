@@ -93,7 +93,7 @@ import { buildTransferDestinationsSave } from '../../api/transferDestinations'
 import { buildPortalTransferClassSave, buildFringeCaseClassSave, getFringeCasePlayers } from '../../api/classAssignments'
 import { buildDraftResultsSave } from '../../api/draftResults'
 import { buildRecruitingClassRankSave } from '../../api/recruitingClassRank'
-import { buildPositionChangesSave } from '../../api/positionChanges'
+import { buildPositionChangesSave, positionChangesForTeam } from '../../api/positionChanges'
 import { buildTrainingResultsSave, buildTrainingResultsAttributesSave } from '../../api/trainingResults'
 import { buildRecruitOverallsSave, buildRecruitOverallsAttributesSave } from '../../api/recruitOveralls'
 import { nextFreePid } from '../../api/pids'
@@ -209,7 +209,7 @@ function renderTodoList({ todos, isViewOnly }) {
 }
 
 function Dashboard() {
-  const { currentDynasty, dynasties, getDynastyPlayers, loadingDynastyId, saveSchedule, saveRoster, saveTeamRatings, saveCoachingStaff, saveConferences, saveConferenceAlignment, addGame, saveGameSetChanges, saveCPUBowlGames, saveCFPGames, saveCPUConferenceChampionships, updateDynasty, updatePlayer, processHonorPlayers, isViewOnly, exportDynasty, phaseOverride } = useDynasty()
+  const { currentDynasty, dynasties, getDynastyPlayers, loadingDynastyId, saveSchedule, saveRoster, saveTeamRatings, saveCoachingStaff, saveConferences, saveConferenceAlignment, addGame, saveGameSetChanges, saveCPUBowlGames, saveCFPGames, saveCPUConferenceChampionships, updateDynasty, processHonorPlayers, isViewOnly, exportDynasty, phaseOverride } = useDynasty()
 
   // CFB27 (PC) dynasties get everything below auto-synced from the save
   // itself — Conference Championship results, CFP seeds/bracket, weekly
@@ -1824,20 +1824,15 @@ function Dashboard() {
 
   // Handle position changes save (National Signing Day)
   const handlePositionChangesSave = async (changes) => {
-    // What changes is decided by the pure builder in src/api; only the
-    // storage-specific write strategy lives here.
+    // Pure builder in src/api — the component only does I/O. One save for the
+    // whole list: a save per player would each start from the same roster and
+    // leave only the last change on screen.
     const { positionChangesByYear, changedPlayers, updatedPlayers } = buildPositionChangesSave(currentDynasty, changes)
-
-    // Cloud: write each changed player individually (1 Firestore doc per player)
-    // instead of rewriting every player in the subcollection. For local storage
-    // (IndexedDB) the full write is fast enough — keep it simple there.
-    const isCloud = typeof currentDynasty.id === 'string' && currentDynasty.id.length >= 20
-    if (isCloud) {
-      await Promise.all(changedPlayers.map(p => updatePlayer(currentDynasty.id, p)))
-      await updateDynasty(currentDynasty.id, { positionChangesByYear })
-    } else {
-      await updateDynasty(currentDynasty.id, { players: updatedPlayers, positionChangesByYear })
-    }
+    await updateDynasty(
+      currentDynasty.id,
+      changedPlayers.length ? { players: updatedPlayers, positionChangesByYear } : { positionChangesByYear },
+      { changedPlayerPids: changedPlayers.map(p => p.pid) },
+    )
   }
 
   // Handle training results save (Offseason Week 6)
@@ -6848,7 +6843,7 @@ function Dashboard() {
                 })
 
                 // Position Changes
-                const positionChangesThisYear = currentDynasty.positionChangesByYear?.[offseasonDataYear] || []
+                const positionChangesThisYear = positionChangesForTeam(currentDynasty, getUserTeamTid(currentDynasty), offseasonDataYear)
                 const hasPositionChanges = positionChangesThisYear.length > 0
                 o26Todos.push({
                   key: 'position-changes',
@@ -9448,7 +9443,7 @@ function Dashboard() {
         players={(currentDynasty?.players || []).filter(p =>
           isPlayerOnRoster(p, getCurrentTeamTid(currentDynasty), currentDynasty.currentYear, currentDynasty)
         )}
-        existingChanges={currentDynasty?.positionChangesByYear?.[offseasonDataYear] || []}
+        existingChanges={positionChangesForTeam(currentDynasty, getUserTeamTid(currentDynasty), offseasonDataYear)}
         teamColors={teamColors}
       />
 
