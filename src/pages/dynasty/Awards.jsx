@@ -12,7 +12,7 @@ import { AWARD_IMAGES } from '../../data/awardImages'
 import { TEAMS, resolveTid, getCurrentTeamAbbr, getTidFromAbbr } from '../../data/teamRegistry'
 import AwardsModal from '../../components/AwardsModal'
 import { normalizePlayerName as normalizePlayerNameUtil } from '../../utils/playerMatching'
-import { preserveHeismanVideo, stripVideoUrl, normalizeVideoUrl } from '../../utils/heismanVideo'
+import { preserveHeismanVideo, stripVideoUrl, normalizeVideoUrl, withHeismanVideoUrl } from '../../utils/heismanVideo'
 import { HeismanPlayButton } from '../../components/HeismanVideo'
 import {
   PageHero,
@@ -229,12 +229,10 @@ export default function Awards() {
     const existingByYear = currentDynasty.awardsByYear || {}
     const yearAwardsNow = existingByYear[displayYear] || existingByYear[String(displayYear)] || {}
     if (!yearAwardsNow.heisman) return
-    const clean = normalizeVideoUrl(url)
-    const heisman = { ...yearAwardsNow.heisman }
-    if (clean) heisman.videoUrl = clean
-    else delete heisman.videoUrl
+    // Removing it stores '': cloud saves add to the season's awards, so a link
+    // that is merely left out would stay.
     await updateDynasty(currentDynasty.id, {
-      awardsByYear: { ...existingByYear, [displayYear]: { ...yearAwardsNow, heisman } },
+      awardsByYear: { ...existingByYear, [displayYear]: withHeismanVideoUrl(yearAwardsNow, url) },
     })
   }
 
