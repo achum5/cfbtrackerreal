@@ -152,6 +152,15 @@ describe.each([['device', deviceDynasty], ['cloud', cloudDynasty]])('%s dynasty'
       expect(stored(other).map((g) => g.team1Score)).toEqual([7])
     })
 
+    it('keeps the other games of an FCS placeholder, which plays several a week', async () => {
+      const FCS_EAST = Number(Object.keys(teams()).find((tid) => teams()[tid].abbr === 'FCSE'))
+      const app = openDynasty(DynastyProvider, make({ teams: teams(), games: [
+        game('a', 3, 10, FCS_EAST, 45, 0, { source: 'weekly-scores' }), game('b', 3, 11, FCS_EAST, 52, 7, { source: 'weekly-scores' }),
+      ] }))
+      await app.call('saveWeeklyScores', [row(10, FCS_EAST, 48, 0)], YEAR, 3)
+      expect(stored(app).map((g) => g.team1Score).sort()).toEqual([48, 52])
+    })
+
     it('replaces a finished game whose opponent was corrected', async () => {
       const app = openDynasty(DynastyProvider, make({ teams: teams(), games: [game('w', 3, 10, 11, 20, 17, { source: 'weekly-scores' })] }))
       await app.call('saveWeeklyScores', [row(10, 12, 20, 17)], YEAR, 3)

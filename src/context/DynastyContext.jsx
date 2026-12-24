@@ -2969,16 +2969,21 @@ export function applyGameRanksToTeams(dynasty, game) {
 /**
  * Finished weekly-scores games already saved for a week that an import leaves
  * out. A game one of whose teams plays someone else in the import was corrected,
- * not left out. The user's own games never count: they have their own window.
+ * not left out — but an FCS placeholder plays several games a week, so for those
+ * only the other team counts. The user's own games never count: they have their
+ * own window.
  */
 export function missingWeeklyGames(dynasty, imported, year, week) {
-  const mentioned = new Set((imported || []).flatMap(row => [Number(row.homeTid), Number(row.awayTid)]))
+  const pair = (a, b) => [Number(a), Number(b)].sort((x, y) => x - y).join('-')
+  const pairs = new Set((imported || []).map(row => pair(row.homeTid, row.awayTid)))
+  const teams = new Set((imported || []).flatMap(row => [Number(row.homeTid), Number(row.awayTid)])
+    .filter(tid => !isFCSPlaceholderTid(dynasty?.teams, tid)))
   const userTid = Number(getUserTidForYear(dynasty, year))
   return (dynasty?.games || []).filter(g => g && g.source === 'weekly-scores'
     && Number(g.year) === Number(year) && Number(g.week) === Number(week)
     && g.team1Tid && g.team2Tid && isGamePlayed(g)
     && Number(g.team1Tid) !== userTid && Number(g.team2Tid) !== userTid
-    && !mentioned.has(Number(g.team1Tid)) && !mentioned.has(Number(g.team2Tid)))
+    && !pairs.has(pair(g.team1Tid, g.team2Tid)) && !teams.has(Number(g.team1Tid)) && !teams.has(Number(g.team2Tid)))
 }
 
 /** The same as updateDynasty paths, for the ranks the save actually changes. */
