@@ -9014,8 +9014,9 @@ export function DynastyProvider({ children }) {
       // makes the transform a fixed point (8→7, 7→7), so re-running it on an
       // already-migrated value is a genuine no-op and the unpersisted flag
       // stops mattering.
+      // PC dynasties use the save's own weeks, which do go to 8.
       if (!migrated._offseasonWeekCollapseV1) {
-        if (migrated.currentPhase === 'offseason' && typeof migrated.currentWeek === 'number') {
+        if (migrated.currentPhase === 'offseason' && typeof migrated.currentWeek === 'number' && !isPcAutoDynasty(migrated)) {
           const w = migrated.currentWeek
           const newW = w >= 8 ? 7 : w
           if (newW !== w) migrated = { ...migrated, currentWeek: newW }
