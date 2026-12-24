@@ -4,7 +4,7 @@ import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { resolvePortraitUrl } from '../../utils/imageProxy'
 import { useDynasty, getPlayerBoxScoreTotals } from '../../context/DynastyContext'
 import { getEditionConfig } from '../../editions'
-import { resolveTargetCommitment, isTargetPlayer } from '../../utils/recruitingTargets'
+import { resolveTargetCommitment, isTargetPlayer, hasTargetEnrolled } from '../../utils/recruitingTargets'
 import { materializeTransferOrigin } from '../../utils/previousSchool'
 import { canonicalizeRecommits, absorbRecommitDuplicates, recommitCycles, recommitRecruitProfile } from '../../utils/portalRecommit'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
@@ -1057,15 +1057,19 @@ export default function PlayerEdit() {
     // status, and enrollment stay consistent — open = no enrollment, committed =
     // a freshman at the chosen team next season. (The class-score store isn't
     // synced from here; use Resolve Targets to commit a target to your own team.)
-    if (isTargetPlayer(player)) {
+    // Once enrolled they are a roster player: re-applying the commitment would
+    // mark them a recruit again, so only an actual change to it is applied.
+    const enrolled = hasTargetEnrolled(player, dynasty)
+    const tid = (formData.commitmentTid == null || formData.commitmentTid === '') ? null : Number(formData.commitmentTid)
+    if (enrolled) updatedPlayer.isRecruit = false
+    if (isTargetPlayer(player) && (!enrolled || tid !== Number(player.commitmentTid))) {
       const classYear = Number(player.targetYear) || Number(dynasty?.currentYear)
-      const tid = (formData.commitmentTid == null || formData.commitmentTid === '') ? null : Number(formData.commitmentTid)
       const resolved = resolveTargetCommitment(updatedPlayer, { commitmentTid: tid, classYear, weekKey: player.commitWeekKey })
       updatedPlayer.commitmentTid = resolved.commitmentTid
       updatedPlayer.commitWeekKey = resolved.commitWeekKey
       updatedPlayer.team = resolved.team
       updatedPlayer.teamsByYear = resolved.teamsByYear
-      updatedPlayer.isRecruit = resolved.isRecruit
+      updatedPlayer.isRecruit = resolved.isRecruit && !enrolled
       updatedPlayer.recruitYear = resolved.recruitYear
       updatedPlayer.targetYear = resolved.targetYear
       updatedPlayer.isTarget = true

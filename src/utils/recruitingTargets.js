@@ -74,6 +74,19 @@ export function classifyCommitment(cell, userTid, dynastyTeams = null) {
 
 export const isTargetPlayer = (p) => !!p?.isTarget
 
+/**
+ * A committed target whose class has joined its team. The year flips at
+ * Signing Day (offseason week 6) but signees enroll going into preseason.
+ */
+export function hasTargetEnrolled(p, dynasty) {
+  if (!p?.isTarget || p.commitmentTid == null) return false
+  const enrollYear = Number(p.targetYear) + 1
+  const year = Number(dynasty?.currentYear)
+  if (!Number.isFinite(enrollYear) || !Number.isFinite(year)) return false
+  const signing = dynasty.currentPhase === 'offseason' && Number(dynasty.currentWeek) >= 6
+  return year > enrollYear || (year === enrollYear && !signing)
+}
+
 // An OPEN target — the only kind that must be hidden from generic all-player
 // lists. Committed targets (yours or elsewhere) are real freshmen on a roster
 // and should appear normally.

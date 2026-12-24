@@ -98,6 +98,7 @@ import { buildTrainingResultsSave, buildTrainingResultsAttributesSave } from '..
 import { buildRecruitOverallsSave, buildRecruitOverallsAttributesSave } from '../../api/recruitOveralls'
 import { nextFreePid } from '../../api/pids'
 import { partitionRecruitingRows, reconcileRecruitingRows, isMyTarget } from '../../utils/recruitingTargets'
+import { isPendingRecruit } from '../../utils/recruitStatus'
 import withDynasty from '../../components/withDynasty'
 
 // Helper function to normalize player names for consistent lookup
@@ -7047,7 +7048,7 @@ function Dashboard() {
 
               const returningPlayers = allPlayers.filter(p => {
                 if (leavingPids.has(p.pid)) return false
-                if (p.isRecruit) return false
+                if (isPendingRecruit(p, offseasonDataYear)) return false
                 if (p.isHonorOnly) return false
                 const wasOnTeamLastYear = isPlayerOnRoster(p, teamTid || teamAbbr, offseasonDataYear, currentDynasty)
                 const isOnTeamThisYear = isPlayerOnRoster(p, teamTid || teamAbbr, currentYearW7, currentDynasty)
@@ -9498,7 +9499,7 @@ function Dashboard() {
           // Uses isPlayerOnRoster which handles both stint-based and legacy players
           const returningPlayers = allPlayers.filter(p => {
             if (leavingPids.has(p.pid)) return false
-            if (p.isRecruit) return false
+            if (isPendingRecruit(p, offseasonDataYear)) return false
             if (p.isHonorOnly) return false
             const wasOnTeamLastYear = isPlayerOnRoster(p, teamTid || teamAbbr, offseasonDataYear, currentDynasty)
             const isOnTeamThisYear = isPlayerOnRoster(p, teamTid || teamAbbr, currentYear, currentDynasty)

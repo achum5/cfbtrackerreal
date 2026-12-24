@@ -24,6 +24,7 @@ import { getExcludedBowlGames, getBowlWeekOverrides } from '../editions'
 import { OAuthError, RateLimitError } from '../utils/authErrors'
 export { getPortalTransferClassOptions, getPortalTransferDefaultClass } from '../utils/transferClassOptions'
 import { getPortalTransferClassOptions } from '../utils/transferClassOptions'
+import { isPendingRecruit } from '../utils/recruitStatus'
 import { parseRecruitingRows, parseAttributes, RECRUITING_READ_RANGE, TOTAL_COLS, PID_COL, NIL_COL, UPDATED_AT_COL, colLetter } from '../utils/recruitSheetParse'
 import { normalizeWeeklyScoreRow, normalizeWeeklyScoreRows } from '../utils/weeklyScoreRealign'
 import { ATTRIBUTE_COLUMNS, ATTRIBUTE_ABBR, attributeNamesFor, serializeAttributes } from '../utils/recruitAttributes'
@@ -11206,7 +11207,7 @@ export async function createPlayersLeavingSheet(dynastyName, year, players, team
     const teamTid = getTidFromAbbr(teamAbbr, dynastyTeams)
     const currentRosterPlayers = players.filter(p => {
       if (p.isHonorOnly) return false
-      if (p.isRecruit) return false
+      if (isPendingRecruit(p, year)) return false
 
       // Use centralized isPlayerOnRoster - handles both stint-based and legacy systems.
       // Pass dynasty so teambuilder-renamed slots resolve when teamAbbr is the

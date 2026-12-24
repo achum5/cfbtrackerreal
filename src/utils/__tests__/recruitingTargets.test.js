@@ -7,6 +7,7 @@ import {
   getTargetStatus,
   isMyTarget,
   resolveTargetCommitment,
+  hasTargetEnrolled,
   buildCommitmentRecord,
   PURSUING,
 } from '../recruitingTargets'
@@ -18,6 +19,22 @@ const row = (over = {}) => ({ name: 'John Smith', position: 'QB', stars: 4, clas
 
 const run = (rows, players = []) =>
   reconcileRecruitingRows({ rows, players, userTid: USER, classYear: YEAR })
+
+describe('hasTargetEnrolled', () => {
+  const target = { isTarget: true, commitmentTid: USER, targetYear: YEAR }
+  const at = (currentYear, currentPhase, currentWeek) => ({ currentYear, currentPhase, currentWeek })
+  it('is false through the class year and its signing weeks, true from the next preseason', () => {
+    expect(hasTargetEnrolled(target, at(YEAR, 'offseason', 5))).toBe(false)
+    expect(hasTargetEnrolled(target, at(YEAR + 1, 'offseason', 8))).toBe(false) // year already flipped
+    expect(hasTargetEnrolled(target, at(YEAR + 1, 'preseason', 0))).toBe(true)
+    expect(hasTargetEnrolled(target, at(YEAR + 1, 'offseason', 1))).toBe(true) // after the first season
+    expect(hasTargetEnrolled(target, at(YEAR + 2, 'offseason', 7))).toBe(true)
+  })
+  it('never applies to an open target or an ordinary player', () => {
+    expect(hasTargetEnrolled({ ...target, commitmentTid: null }, at(YEAR + 3, 'preseason', 0))).toBe(false)
+    expect(hasTargetEnrolled({ targetYear: YEAR }, at(YEAR + 3, 'preseason', 0))).toBe(false)
+  })
+})
 
 describe('classifyCommitment', () => {
   it('blank ⇒ committed to your team', () => {
