@@ -5,7 +5,7 @@ vi.mock('../AuthContext', () => ({ useAuth: () => ({ user: null, isPremium: fals
 vi.mock('../../components/ui/Toast', () => ({ useToast: () => ({ toast: { error() {}, success() {}, info() {}, warning() {} } }) }))
 
 import { DynastyProvider } from '../DynastyContext'
-import { openDynasty, pcDynasty, saveAt, played, game, TID, USER, ARMY, NAVY } from './pcSyncHarness'
+import { openDynasty, pcDynasty, saveAt, played, game, bowl, oneEach, player, passing, statsFor, TID, USER, ARMY, NAVY } from './pcSyncHarness'
 
 const open = (over) => openDynasty(DynastyProvider, pcDynasty(over))
 const mine = (d) => d.games.filter(g => [g.team1Tid, g.team2Tid].includes(USER))
@@ -46,12 +46,38 @@ describe('conference championships', () => {
   })
 
   it('gives every title game its box score when the save numbers that week 15', async () => {
-    const stats = (tid) => ({ team_id: tid, source: 'offensive', first_name: 'Q', last_name: `B${tid}`, raw: { PASSATTEMPTS: 20, PASSYARDS: 200 } })
     const { sync } = open({ currentPhase: 'conference_championship', currentWeek: 1 })
     const d = await sync(saveAt([2026, 'bowl', 1], {
-      games: season, gameStats: { computedWeeks: [15], teamStatsByWeek: { 15: {} }, playerStatsByWeek: { 15: [0, 3, 4, 5].map(stats) } },
+      games: season, gameStats: statsFor(15, [0, 3, 4, 5].map(t => passing(t, 'Q', `B${t}`, 200))),
     }))
     const titles = d.games.filter(g => g.gameType === 'conference_championship')
     expect(titles.map(g => g.boxScore?.byTid[g.team1Tid].passing[0].yards)).toEqual([200, 200])
+  })
+})
+
+// EA may roll the save's year over as the offseason starts or only at Signing
+// Day, so everything about the season just played is checked both ways.
+const OFFSEASON_YEAR = [['already the new year', 2027], ['still the old year', 2026]]
+
+describe.each(OFFSEASON_YEAR)('the season just played, with the offseason save on %s', (_, year) => {
+  it('counts a title game first seen in the offseason in that season', async () => {
+    const { sync } = open({ currentPhase: 'postseason', currentWeek: 4 })
+    const save = saveAt([year, 'offseason', 1], { games: [bowl(19, 0, 5)], gameStats: statsFor(19, [passing(0, 'AlA', 'Starter', 250)]) })
+    let d = await sync(save)
+    d = await sync({ ...save, season: { ...save.season, week: 2 } })
+    expect(d.games.map(g => [g.year, g.team1Score])).toEqual([[2026, 30]])
+    const p = d.players.find(x => x.name === 'AlA Starter')
+    expect(p.statsByYear[2026].passing.yds).toBe(250)
+    expect(p.statsByYear[2027]).toBeUndefined()
+  })
+
+  it("keeps a bowl's box score once its players start leaving", async () => {
+    const senior = player(0, 'Old', 'Senior', { year: 'Senior' })
+    const lines = [passing(0, 'Old', 'Senior', 300), passing(0, 'AlA', 'Starter', 50)]
+    const { sync } = open({ currentPhase: 'postseason', currentWeek: 1 })
+    await sync(saveAt([2026, 'bowl', 2], { players: [...oneEach(), senior], games: [bowl(17, 0, 5)], gameStats: statsFor(17, lines) }))
+    const d = await sync(saveAt([year, 'offseason', 4], { games: [bowl(17, 0, 5)], gameStats: statsFor(17, lines.slice(1)) }))
+    expect(d.games[0].boxScore.byTid[USER].passing).toHaveLength(2)
+    expect(d.players.find(x => x.name === 'Old Senior').statsByYear[2026].passing.yds).toBe(300)
   })
 })

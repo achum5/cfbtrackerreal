@@ -11267,6 +11267,7 @@ export function DynastyProvider({ children }) {
     const plan = buildSyncPlan(dynastyForPlan, parsed, {
       targetPhase: seasonAdvance?.phase ?? null,
       targetWeek: seasonAdvance?.week ?? null,
+      trackerYear,
     })
 
     // Training Results (offseason week 7) needs a "before training camp"
@@ -11408,7 +11409,9 @@ export function DynastyProvider({ children }) {
     })
     await enterPhase('recalcStats', 'Applying game results…')
 
-    const statsYear = syncYear
+    // A bowl's box score usually first shows up once the save is past the
+    // season, when the game is filed under that season instead of syncYear.
+    const statsYears = [...new Set([syncYear, ...plan.postseasonGamesToWrite.filter((g) => g.boxScore).map((g) => Number(g.year))])]
 
     // Reconcile the roster (arrivals/departures/rating & class patches from
     // plan) against mergedGames' box scores ONCE, here — both storage
@@ -11426,7 +11429,10 @@ export function DynastyProvider({ children }) {
     // every player's season stat totals from them (same machinery the
     // manual "Fix Player Stats" admin action uses), or the box scores sit
     // on the games unread and every stats page stays empty.
-    const mergedPlayers = recalculateStatsFromBoxScores([...existingByPid.values()], mergedGames, statsYear)
+    const mergedPlayers = statsYears.reduce(
+      (players, year) => recalculateStatsFromBoxScores(players, mergedGames, year),
+      [...existingByPid.values()]
+    )
 
     // Auto-advance currentWeek/currentPhase/currentYear to match the save's
     // own season state — computed here (pure, not by invoking advanceWeek)
@@ -11832,18 +11838,18 @@ export function DynastyProvider({ children }) {
         const freshPlayer = freshPlayersByPid.get(player.pid)
         // stableStringify — same key-order-independence reasoning as the
         // games/players diffs in updateDynasty.
-        const before = stableStringify(freshPlayer?.statsByYear?.[statsYear] || null)
-        const after = stableStringify(player.statsByYear?.[statsYear] || null)
-        if (before !== after) {
+        const changedYears = statsYears.filter((year) =>
+          stableStringify(freshPlayer?.statsByYear?.[year] || null) !== stableStringify(player.statsByYear?.[year] || null))
+        if (changedYears.length) {
           statsPatches.push({
             pid: player.pid,
-            patch: { statsByYear: { ...(freshPlayer?.statsByYear || {}), [statsYear]: player.statsByYear?.[statsYear] || {} } },
+            patch: { statsByYear: { ...(freshPlayer?.statsByYear || {}), ...Object.fromEntries(changedYears.map((year) => [year, player.statsByYear?.[year] || {}])) } },
           })
         }
       }
       const createsWithStats = plan.toCreatePlayers.map((p) => {
         const recalc = recalculatedByPid.get(p.pid)
-        return recalc?.statsByYear?.[statsYear] ? { ...p, statsByYear: { ...(p.statsByYear || {}), [statsYear]: recalc.statsByYear[statsYear] } } : p
+        return recalc?.statsByYear ? { ...p, statsByYear: recalc.statsByYear } : p
       })
 
       if (createsWithStats.length || plan.toUpdatePatches.length || plan.departurePatches.length || statsPatches.length) {

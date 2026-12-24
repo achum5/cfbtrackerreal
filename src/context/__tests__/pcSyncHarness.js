@@ -133,3 +133,11 @@ export function saveAt([year, part, week = 0], over = {}) {
     conferences: [{ name: 'Big Ten', teamIds: [0, 1, 2, 3] }, { name: 'SEC', teamIds: [4, 5, 6] }], ...over,
   }
 }
+
+/** A passing line for the parser's playerStatsByWeek. */
+export const passing = (team, first, last, yards) => ({
+  team_id: team, source: 'offensive', first_name: first, last_name: last, raw: { PASSATTEMPTS: 20, PASSYARDS: yards },
+})
+export const statsFor = (week, players) => ({
+  computedWeeks: [week], teamStatsByWeek: { [week]: {} }, playerStatsByWeek: { [week]: players },
+})

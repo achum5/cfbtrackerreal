@@ -1479,6 +1479,25 @@ function buildPlayoffSlotTeams(parsed, rawTeamIdMap) {
   return slotTeams
 }
 
+const IN_SEASON_PHASES = new Set(['regular_season', 'conference_championship', 'postseason'])
+
+/**
+ * The season a save's bowls, honors and awards belong to.
+ *
+ * While a season is being decided that's the save's own year, and once the next
+ * one starts it's the year before. In the offseason it depends on whether the
+ * game has rolled its year over yet, which the save doesn't say, so go by the
+ * dynasty: a season it was still in the middle of at its last sync, or already
+ * holds results for, under the save's year means the year hasn't moved.
+ */
+export function finishedSeasonYear({ saveYear, phase, trackerYear, trackerPhase, games }) {
+  if (phase === 'postseason' || phase === 'conference_championship') return saveYear
+  if (phase !== 'offseason') return saveYear - 1
+  const notRolledOver = (Number(trackerYear) === saveYear && IN_SEASON_PHASES.has(trackerPhase))
+    || (games || []).some((g) => g?.isPlayed && Number(g.year) === saveYear)
+  return notRolledOver ? saveYear : saveYear - 1
+}
+
 /**
  * Bowl + full CFP bracket results, EVERY team including the user's own
  * (unlike buildWholeLeagueGames above, which is CPU-only and regular-season-
@@ -1507,10 +1526,13 @@ function buildPlayoffSlotTeams(parsed, rawTeamIdMap) {
  * @param {object} parsed - raw save-parse result
  * @param {Map<number,number>} rawTeamIdMap - from buildRawTeamIdMap
  * @param {object[]} existingGames - dynasty's current games
- * @param {number} year
+ * @param {number} year - the season these games belong to (see finishedSeasonYear)
+ * @param {object} [opts]
+ * @param {boolean} [opts.seasonOver] - the save is past the postseason, so
+ *   players have been leaving: a box score already on file is the fuller one
  * @returns {object[]} games to upsert into dynasty.games
  */
-export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existingGames, year) {
+export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existingGames, year, { seasonOver = false } = {}) {
   const toWrite = []
   const existingByKey = new Map()
   for (const g of existingGames || []) {
@@ -1567,7 +1589,8 @@ export function buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, existin
     // bowl/CFP week's stats are always freshly computed. Checked anyway
     // for defense in depth rather than relying on that invariant silently.
     const weekWasComputed = !parsed.gameStats?.computedWeeks || parsed.gameStats.computedWeeks.includes(g.week)
-    if (isPlayed && parsed.gameStats && weekWasComputed) {
+    const keepBox = seasonOver && boxScoreHasContent(existing?.boxScore)
+    if (isPlayed && parsed.gameStats && weekWasComputed && !keepBox) {
       const teamStatsRaw = parsed.gameStats.teamStatsByWeek?.[g.week] || {}
       const playerStatsRaw = parsed.gameStats.playerStatsByWeek?.[g.week] || []
       const byTid = {}
@@ -2487,22 +2510,16 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // bracket structure (see buildPostseasonGames/PLAYOFF_SLOT_TO_CFP_SLOT) —
   // no ranking-based guessing involved.
   //
-  // Year: NOT the outer `year` (this sync's CURRENT season-in-progress
-  // year) whenever the save has already moved past postseason — the save's
-  // own `season.year` flips the moment weekType becomes 'OffSeason' (see
-  // mapSeasonInfo/getPhaseDisplay's Week-0 comments), but parsed.games still
-  // carries the just-finished season's now-decided bowl/CFP games. A sync
-  // that runs from preseason (or any later point) onward — which is nearly
-  // every sync, since almost nobody syncs mid-bowl-week right before the
-  // flip — used to stamp those already-completed games with `year` (the
-  // NEW season), duplicating them under the wrong year: a National
-  // Championship win counted as a "current season" game with zero games
-  // actually played yet, a bowl win appearing in BOTH the real year and the
-  // one after it on Coach Career. Confirmed via a real dynasty (2026-08-28).
-  // Only 'postseason'/'conference_championship' phases mean the year hasn't
-  // flipped yet, so postseason games still belong to `year` unchanged.
-  const postseasonYear = (phase === 'postseason' || phase === 'conference_championship') ? year : year - 1
-  const postseasonGames = buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, dynasty.games || [], postseasonYear)
+  // Year: NOT the outer `year`, the save's own — parsed.games still carries the
+  // just-finished season's bowl/CFP games after the save has moved on to the
+  // next one. Stamping those with `year` duplicated them under the wrong
+  // season (a title counted in a season with no games played yet).
+  const postseasonYear = finishedSeasonYear({
+    saveYear: year, phase, trackerYear: options.trackerYear ?? year, trackerPhase: dynasty.currentPhase, games: dynasty.games,
+  })
+  const postseasonGames = buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, dynasty.games || [], postseasonYear, {
+    seasonOver: phase !== 'postseason' && phase !== 'conference_championship',
+  })
 
   // Real CFP seed list + bowl-host config, mirroring CFPSeedsModal's exact
   // save shape — null until the bracket is actually locked (see
