@@ -23,10 +23,12 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { requireImportRows } from '../utils/importRows'
+import { foldStatTitles } from '../api/seasonStats'
 
 // Mapping from internal stat keys (player.statsByYear) to box score format
-// (used by sheet). MUST stay in lock-step with SHEET_TO_INTERNAL in
-// Dashboard.jsx — every internal key the sheet round-trips needs an entry
+// (used by sheet). MUST stay in lock-step with STAT_KEYS in
+// api/seasonStats.js — every internal key the sheet round-trips needs an entry
 // here so write-back to the sheet doesn't drop fields.
 const INTERNAL_TO_BOXSCORE = {
   passing: {
@@ -204,7 +206,7 @@ export default function DetailedStatsEntryModal({
     const aggregatedStats = {}
     roster.forEach(player => {
       if (!player.name) return
-      const s = player.statsByYear?.[yearKey] ?? player.statsByYear?.[numKey] ?? player.statsByYear?.[currentYear]
+      const s = foldStatTitles(player.statsByYear?.[yearKey] ?? player.statsByYear?.[numKey])
       if (!s) return
       const playerStats = {}
       categories.forEach(cat => {
@@ -598,9 +600,7 @@ FINAL CHECK before you send
 
           const playersWithSnaps = currentRoster.map(player => {
             // Get stats from player.statsByYear (the only source of truth)
-            const playerYearStats = player.statsByYear?.[yearKey]
-              ?? player.statsByYear?.[numKey]
-              ?? player.statsByYear?.[currentYear]
+            const playerYearStats = foldStatTitles(player.statsByYear?.[yearKey] ?? player.statsByYear?.[numKey])
 
             return {
               ...player,
@@ -696,6 +696,7 @@ FINAL CHECK before you send
   // so the existing save path applies unchanged.
   const handleLocalImport = async (text) => {
     const detailedStats = parseDetailedStatsLocal(splitTsv(text))
+    requireImportRows(Object.values(detailedStats).flat().filter((row) => Object.values(row).some((v) => typeof v === 'number')))
     await onSave(detailedStats)
     onClose()
   }

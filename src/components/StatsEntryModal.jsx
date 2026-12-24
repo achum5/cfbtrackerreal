@@ -14,6 +14,7 @@ import { useAuthErrorHandler } from '../hooks/useAuthErrorHandler'
 import SheetToolbar from './SheetToolbar'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv } from '../utils/tsvParse'
+import { requireImportRows } from '../utils/importRows'
 import {
   createStatsEntrySheet,
   readStatsFromSheet,
@@ -431,6 +432,7 @@ FINAL CHECK before you send
   // array the Google reader returns, so the existing onSave applies unchanged.
   const handleLocalImport = async (text) => {
     const stats = parseGpSnapsLocal(splitTsv(text))
+    requireImportRows(stats.filter((row) => row.gamesPlayed != null || row.snapsPlayed != null))
     await onSave(stats)
     onClose()
   }
