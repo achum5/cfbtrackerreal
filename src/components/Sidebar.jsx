@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useDynasty } from '../context/DynastyContext'
-import { getEditionKey, isPcAutoDynasty } from '../editions'
+import { currentRecruitingYear, getEditionKey, isPcAutoDynasty } from '../editions'
 import { TEAMS, getTidFromTeamName } from '../data/teamRegistry'
 import { isEditor } from '../data/leagueModel'
 import { getCoaches } from '../data/coachModel'
@@ -210,7 +210,7 @@ export default function Sidebar({ isOpen, onClose, dynastyId, teamColors, curren
     { name: 'Top 25', path: `${pathPrefix}/rankings` },
     { name: 'CFP Bracket', path: `${pathPrefix}/cfp-bracket` },
     { name: 'Conf. Standings', label: 'Conference Standings', path: `${pathPrefix}/conference-standings` },
-    { name: 'Recruiting', path: `${pathPrefix}/recruiting/${teamTid}/${currentYear}` },
+    { name: 'Recruiting', path: `${pathPrefix}/recruiting/${teamTid}/${currentRecruitingYear(currentDynasty)}` },
     // Top Classes deliberately has NO sidebar entry — it's reached via a
     // pill button on Recruiting's Commitments tab instead, per the user's
     // request, to keep it discoverable from the recruiting context it's

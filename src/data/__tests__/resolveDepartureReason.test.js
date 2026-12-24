@@ -9,16 +9,12 @@ import { resolveDepartureReason } from '../cfb27SaveSync'
 // shows ("Transfer (Pro Potential)", etc.) — verified against a real save,
 // see extractPlayers.cjs's buildLeavingPlayers/LEAVE_TYPE_MAP. These tests
 // cover resolveDepartureReason's precedence: real draft round > real
-// LeavingPlayer data > graduated as the last resort.
+// LeavingPlayer data > graduated for a senior > no reason at all.
 //
-// The Sr-vs-not guess (non-Sr with no resolvable LeavingPlayer entry ->
-// assume pro_draft) was removed entirely: confirmed against two real
-// players that it produced a false "NFL Draft" tag for someone who was
-// never actually drafted (a Junior who'd really just entered the transfer
-// portal), and that tag never self-corrected even after the player showed
-// up playing again the next season. 'pro_draft' is now assigned ONLY from a
-// real, confirmed draftRound — every other unresolved case reads as
-// graduated.
+// 'pro_draft' is assigned ONLY from a real, confirmed draftRound: guessing it
+// for any non-senior put a false "NFL Draft" tag on a Junior who'd really just
+// entered the transfer portal, and it never went away. Guessing "graduated" for
+// them did the same to everyone else.
 
 describe('resolveDepartureReason', () => {
   it('a real draft round always wins, regardless of any LeavingPlayer data', () => {
@@ -48,13 +44,12 @@ describe('resolveDepartureReason', () => {
     expect(result).toEqual({ departure: 'graduated', departureReason: null })
   })
 
-  it('falls back to graduated when LeavingPlayer has no resolvable entry, regardless of class', () => {
-    const senior = resolveDepartureReason({ draftRound: null, leaving: null, lastClass: 'Sr' })
-    expect(senior).toEqual({ departure: 'graduated', departureReason: null })
-
-    // Not a senior, and no confirmed draft round -- never guess pro_draft.
-    const nonSenior = resolveDepartureReason({ draftRound: null, leaving: null, lastClass: 'Jr' })
-    expect(nonSenior).toEqual({ departure: 'graduated', departureReason: null })
+  it('with no resolvable LeavingPlayer entry, only a senior graduated', () => {
+    const reason = (lastClass) => resolveDepartureReason({ draftRound: null, leaving: null, lastClass })
+    expect(reason('Sr')).toEqual({ departure: 'graduated', departureReason: null })
+    expect(reason('RS Sr')).toEqual({ departure: 'graduated', departureReason: null })
+    expect(reason('Jr')).toEqual({ departure: null, departureReason: null })
+    expect(reason('RS Jr')).toEqual({ departure: null, departureReason: null })
   })
 
   it('falls back to graduated for an unmapped LeavingPlayer category too', () => {

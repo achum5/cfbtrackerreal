@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import {
+import { hasUnrecordedWeek,
   boxScoreHasContent,
   lastRegularSeasonWeekWithBoxScore,
   buildBoxScoresForUserGames,
@@ -86,6 +86,23 @@ describe('lastRegularSeasonWeekWithBoxScore', () => {
   it('tolerates string tids and years, as stored records sometimes carry', () => {
     const dynasty = { games: [{ year: '2026', week: '4', gameType: 'regular', team1Tid: '7', team2Tid: 9, boxScore: filled() }] }
     expect(lastRegularSeasonWeekWithBoxScore(dynasty, { userTid: '7', year: '2026' })).toBe(4)
+  })
+})
+
+describe('hasUnrecordedWeek', () => {
+  const others = (week) => ({ year: 2026, week, gameType: 'regular', team1Tid: 3, team2Tid: 4 })
+  const opts = { userTid: USER, year: 2026, throughWeek: 3 }
+
+  it('is false when every week has games between other teams', () => {
+    expect(hasUnrecordedWeek({ games: [others(1), others(2), others(3)] }, opts)).toBe(false)
+  })
+
+  it("is true for a missing week, whatever the user's own games say", () => {
+    expect(hasUnrecordedWeek({ games: [others(1), others(3), userGame(2, filled())] }, opts)).toBe(true)
+  })
+
+  it('is false before anything has synced', () => {
+    expect(hasUnrecordedWeek({ games: [] }, { ...opts, throughWeek: null })).toBe(false)
   })
 })
 

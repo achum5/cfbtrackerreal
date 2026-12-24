@@ -15,6 +15,7 @@ import { isPlayerOnRoster, useDynasty } from '../context/DynastyContext';
 import { buildRevealedPool } from '../utils/devTraitLearning';
 import { buildAttributeQualityMap } from '../utils/devPrediction';
 import { getContrastTextColor } from '../utils/colorUtils';
+import { currentRecruitingYear } from '../editions';
 import { Modal } from './ui';
 
 // Drop target for a sub-position group in the Current Roster list — the whole
@@ -1313,7 +1314,7 @@ export default function ScoutAnalysis({ players = [], removedRecruits = [], onTo
   const renderTargetPill = ({ label, pid }, reactKey, isGeneric, adjustCtx) => (
     <div key={reactKey} className={`group flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-md border bg-surface-4 border-surface-4 text-txt-secondary ${isGeneric ? 'uppercase' : ''}`}>
       <span
-        onClick={pid ? (e => { e.stopPropagation(); navigate(`/dynasty/${dynasty?.id}/recruiting/${dynasty?.currentTid}/${dynasty?.currentYear}?tab=staff&view=database&pid=${pid}`); }) : undefined}
+        onClick={pid ? (e => { e.stopPropagation(); navigate(`/dynasty/${dynasty?.id}/recruiting/${dynasty?.currentTid}/${currentRecruitingYear(dynasty)}?tab=staff&view=database&pid=${pid}`); }) : undefined}
         className={`flex-1 min-w-0 truncate ${pid ? 'cursor-pointer hover:text-txt-primary transition' : ''}`}
       >{label}</span>
       {pid && onToggleBoardRemoved && (
@@ -2813,7 +2814,7 @@ export default function ScoutAnalysis({ players = [], removedRecruits = [], onTo
                           // triggered by clicking anywhere on the row.
                           const goToPlayer = pl => {
                             if (pl.isIncoming) {
-                              navigate(`/dynasty/${dynasty?.id}/recruiting/${dynasty?.currentTid}/${dynasty?.currentYear}?tab=commitments`);
+                              navigate(`/dynasty/${dynasty?.id}/recruiting/${dynasty?.currentTid}/${currentRecruitingYear(dynasty)}?tab=commitments`);
                             } else if (pl.pid) {
                               navigate(`/dynasty/${dynasty?.id}/player/${pl.pid}`);
                             }
@@ -2995,7 +2996,7 @@ export default function ScoutAnalysis({ players = [], removedRecruits = [], onTo
                   return (
                     <div
                       key={pl.pid}
-                      onClick={() => navigate(`/dynasty/${dynasty?.id}/recruiting/${dynasty?.currentTid}/${dynasty?.currentYear}?tab=staff&view=database&pid=${pl.pid}`)}
+                      onClick={() => navigate(`/dynasty/${dynasty?.id}/recruiting/${dynasty?.currentTid}/${currentRecruitingYear(dynasty)}?tab=staff&view=database&pid=${pl.pid}`)}
                       className={`flex items-center gap-3 px-3.5 py-2.5 rounded-lg cursor-pointer hover:bg-surface-3 transition ${removed ? 'opacity-60' : ''}`}
                     >
                       <div className="w-2 h-2 rounded-full shrink-0 bg-surface-5" />

@@ -530,7 +530,9 @@ const JOB_SECURITY_STATUS_LABELS = {
 };
 
 async function buildUserCoachInfo(save, coachRecords) {
-  if (!coachRecords) return { info: null, diagnostics: { nonEmptyRows: 0, userControlledRows: 0 } };
+  if (!coachRecords) return { coaches: [], diagnostics: { nonEmptyRows: 0, userControlledRows: 0 } };
+  // One per human: a save shared by several people flags each of them.
+  const coaches = [];
   let nonEmptyRows = 0;
   let userControlledRows = 0;
   for (const rec of coachRecords) {
@@ -592,25 +594,22 @@ async function buildUserCoachInfo(save, coachRecords) {
       // not a crash reason.
     }
 
-    return {
-      info: {
-        rawTid,
-        position,
-        coachRec: rec,
-        name: `${first} ${last}`.trim() || null,
-        generic_head_asset_name: readCell(rec, 'GenericHeadAssetName') || null,
-        portrait_id: Number(readCell(rec, 'Portrait')) || null,
-        jobSecurityPct: Number.isFinite(jobSecurityPct) ? jobSecurityPct : null,
-        jobSecurityStatus,
-        prestigeGrade,
-        prestigeScore: Number.isFinite(prestigeScore) ? prestigeScore : null,
-        careerWinSeasons: Number.isFinite(careerWinSeasons) ? careerWinSeasons : null,
-        careerStats,
-      },
-      diagnostics: { nonEmptyRows, userControlledRows },
-    };
+    coaches.push({
+      rawTid,
+      position,
+      coachRec: rec,
+      name: `${first} ${last}`.trim() || null,
+      generic_head_asset_name: readCell(rec, 'GenericHeadAssetName') || null,
+      portrait_id: Number(readCell(rec, 'Portrait')) || null,
+      jobSecurityPct: Number.isFinite(jobSecurityPct) ? jobSecurityPct : null,
+      jobSecurityStatus,
+      prestigeGrade,
+      prestigeScore: Number.isFinite(prestigeScore) ? prestigeScore : null,
+      careerWinSeasons: Number.isFinite(careerWinSeasons) ? careerWinSeasons : null,
+      careerStats,
+    });
   }
-  // If this comes back null, userCoachCareerStats/userCoachPortrait are
+  // If this comes back empty, userCoachCareerStats/userCoachPortrait are
   // never written this sync (DynastyContext.jsx's userCoachCareerStatsUpdate
   // is only set "when present" — merge, not overwrite), so the coach profile
   // silently FREEZES on whatever it last successfully synced instead of
@@ -621,7 +620,7 @@ async function buildUserCoachInfo(save, coachRecords) {
   if (nonEmptyRows > 0 && userControlledRows === 0) {
     console.warn(`[buildUserCoachInfo] ${nonEmptyRows} Coach row(s) read but none had IsUserControlled set.`);
   }
-  return { info: null, diagnostics: { nonEmptyRows, userControlledRows } };
+  return { coaches, diagnostics: { nonEmptyRows, userControlledRows } };
 }
 
 /**
@@ -2524,10 +2523,10 @@ async function extractFullSave(filePath, opts = {}) {
   // that used to rely on a single instance was replaced.
   const coachRecords = await getAllTableRecords(save, 'Coach');
   const coachingStaff = buildCoachingStaff(coachRecords);
-  const { info: userCoachInfo, diagnostics: userCoachInfoDiagnostics } = await buildUserCoachInfo(save, coachRecords);
+  const { coaches: userCoachRows, diagnostics: userCoachInfoDiagnostics } = await buildUserCoachInfo(save, coachRecords);
 
   const jobOpeningTable = await getBestTable(save, 'JobOpening');
-  const coachOffers = await buildCoachOffers(save, jobOpeningTable, userCoachInfo?.coachRec);
+  const coachOffers = await buildCoachOffers(save, jobOpeningTable, userCoachRows[0]?.coachRec);
 
   const confTable = await getBestTable(save, 'Conference');
   const conferences = await buildConferences(save, confTable);
@@ -2574,8 +2573,7 @@ async function extractFullSave(filePath, opts = {}) {
   // coachRec (a raw internal file-parsing object, needed only for
   // buildCoachOffers' identity match above) can't survive JSON
   // serialization back to the client — strip it before returning.
-  const { coachRec: _coachRec, ...userCoachInfoSafe } = userCoachInfo || {};
-  const userCoachInfoResult = userCoachInfo ? userCoachInfoSafe : null;
+  const userCoaches = userCoachRows.map(({ coachRec: _coachRec, ...coach }) => coach);
 
   return {
     players,
@@ -2599,7 +2597,8 @@ async function extractFullSave(filePath, opts = {}) {
     playerAwards,
     leagueHonors,
     heismanWatch,
-    userCoachInfo: userCoachInfoResult,
+    userCoachInfo: userCoaches[0] ?? null,
+    userCoaches,
     // Confirms whether the user's OWN coach profile is actually being
     // refreshed this sync, or silently frozen on stale data from before the
     // Coach-table schema issue (userCoachCareerStats/userCoachPortrait are
