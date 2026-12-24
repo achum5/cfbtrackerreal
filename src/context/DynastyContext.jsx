@@ -87,6 +87,7 @@ const PER_YEAR_NAMES = new Set(PER_YEAR_FIELDS)
 const ALL_SEASONAL_FIELD_NAMES = [...PER_YEAR_FIELDS, ...PER_TEAM_YEAR_FIELDS]
 import { normalizeLeavingReason } from '../utils/leavingReason'
 import { hasPlayerStatsForTid } from '../utils/boxScoreHelpers'
+import { renamePlayerReferences } from '../utils/playerRename'
 import { runMigrations } from '../migrations'
 import { nextFreePid } from '../api/pids'
 import { rollOverRosterAtYearFlip, appendAutoGraduatedToLeavingStores, advanceSeasonPlayers, revertRosterYearFlip } from '../api/seasonRollover'
@@ -19654,83 +19655,11 @@ export function DynastyProvider({ children }) {
     // Build the update object
     const updateData = { players: updatedPlayers }
 
-    // If name changed, update all box scores in all games
+    // Everything that stores the player by name follows the new one
     if (nameChanged) {
-      console.log(`[updatePlayer] Name changed from "${oldName}" to "${newName}" - updating box scores`)
-
-      // Helper to check if a game's box score contains the old name.
-      // Walks every team's stat block in the canonical (or legacy) shape.
-      const gameHasPlayerName = (game, name) => {
-        if (!game.boxScore) return false
-        const checkStats = (stats) => Array.isArray(stats) && stats.some(row => row.playerName === name)
-        const checkSide = (side) => side && Object.values(side).some(checkStats)
-        const bs = game.boxScore
-        // New shape: byTid
-        if (bs.byTid) {
-          for (const side of Object.values(bs.byTid)) {
-            if (checkSide(side)) return true
-          }
-        }
-        // Legacy shape: home/away
-        if (checkSide(bs.home) || checkSide(bs.away)) return true
-        return Array.isArray(bs.scoringSummary) &&
-          bs.scoringSummary.some(play => play.scorer === name || play.passer === name)
-      }
-
-      // Helper to update player names in a stat category
-      const updateStatCategory = (stats) => {
-        if (!Array.isArray(stats)) return stats
-        return stats.map(row => {
-          if (row.playerName === oldName) {
-            return { ...row, playerName: newName }
-          }
-          return row
-        })
-      }
-
-      // Rewrite every team's stat block in either shape (canonical byTid
-      // or legacy home/away) — name renames have to land in storage
-      // regardless of which shape the game is currently in.
-      const renamePlayerInSide = (side) => {
-        if (!side) return side
-        const out = { ...side }
-        Object.keys(out).forEach(category => {
-          out[category] = updateStatCategory(out[category])
-        })
-        return out
-      }
-
-      const updatedGames = (dynasty.games || []).map(game => {
-        if (!game.boxScore) return game
-
-        const updatedBoxScore = { ...game.boxScore }
-
-        // New shape: rewrite every tid's slot
-        if (updatedBoxScore.byTid) {
-          const nextByTid = {}
-          for (const [tidKey, side] of Object.entries(updatedBoxScore.byTid)) {
-            nextByTid[tidKey] = renamePlayerInSide(side)
-          }
-          updatedBoxScore.byTid = nextByTid
-        }
-        // Legacy shape: rewrite home/away if present
-        if (updatedBoxScore.home) updatedBoxScore.home = renamePlayerInSide(updatedBoxScore.home)
-        if (updatedBoxScore.away) updatedBoxScore.away = renamePlayerInSide(updatedBoxScore.away)
-
-        // Also update scoring summary if it contains the player's name
-        if (Array.isArray(updatedBoxScore.scoringSummary)) {
-          updatedBoxScore.scoringSummary = updatedBoxScore.scoringSummary.map(play => {
-            const updated = { ...play }
-            if (updated.scorer === oldName) updated.scorer = newName
-            if (updated.passer === oldName) updated.passer = newName
-            return updated
-          })
-        }
-
-        return { ...game, boxScore: updatedBoxScore }
-      })
-
-      updateData.games = updatedGames
+      const { games, changedGames, honorUpdates } = renamePlayerReferences(dynasty, finalPlayer, oldName)
+      if (changedGames.length > 0) updateData.games = games
+      Object.assign(updateData, honorUpdates)
 
       // OPTIMIZATION: For cloud storage with name change, save player + only affected games individually
       if (isCloudStorage) {
@@ -19755,11 +19684,7 @@ export function DynastyProvider({ children }) {
             await deletePlayerFromSubcollection(dynastyId, removePid)
           }
 
-          // Find and save only the games that actually had the player's name
-          const affectedGames = updatedGames.filter(game => gameHasPlayerName(game, newName))
-          console.log(`[updatePlayer] Updating ${affectedGames.length} affected games (out of ${updatedGames.length} total)`)
-
-          for (const game of affectedGames) {
+          for (const game of changedGames) {
             await settleOrProceed(saveGameToSubcollection(dynastyId, game), 10000, `updatePlayer(${dynastyId})`)
           }
 
@@ -19769,7 +19694,7 @@ export function DynastyProvider({ children }) {
           lastGamesUpdateTimestampRef.current = Date.now()
 
           // Update local React state
-          const updatedDynasty = { ...dynasty, players: updatedPlayers, games: updatedGames, lastModified: Date.now() }
+          const updatedDynasty = { ...dynasty, players: updatedPlayers, games: updateData.games || dynasty.games, lastModified: Date.now() }
 
           setDynasties(prev => prev.map(d =>
             String(d.id) === String(dynastyId) ? updatedDynasty : d
@@ -19778,6 +19703,7 @@ export function DynastyProvider({ children }) {
           if (String(currentDynasty?.id) === String(dynastyId)) {
             setCurrentDynasty(updatedDynasty)
           }
+          if (Object.keys(honorUpdates).length > 0) await updateDynasty(dynastyId, honorUpdates)
 
           return
         } catch (error) {

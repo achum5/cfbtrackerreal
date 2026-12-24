@@ -59,3 +59,21 @@ describe('season totals follow the games that are left', () => {
     expect(store.dynasties[0].players[0].classByYear).toEqual({ 2026: 'So' })
   })
 })
+
+describe('renaming a player', () => {
+  it('does not count his games twice when a box score is saved again', async () => {
+    const app = mountProvider(DynastyProvider, dynasty())
+    await app.render().updatePlayer('1', { ...dynasty().players[0], name: 'Joey Back' })
+    await app.render().addGame('1', { ...app.current().games[1] })
+    expect(app.current().games[1].boxScore.byTid[10].rushing[0].playerName).toBe('Joey Back')
+    expect(app.current().players[0].statsByYear[2026]).toMatchObject({ gamesPlayed: 2, rushing: { yds: 250 } })
+  })
+
+  it('repairs itself on a game whose record still has the old name', async () => {
+    const d = dynasty()
+    const games = d.games.map(g => ({ ...g, boxScore: box(10, 'Joey Back', g.boxScore.byTid[10].rushing[0].yards) }))
+    const app = mountProvider(DynastyProvider, { ...d, games, players: [{ ...d.players[0], name: 'Joey Back' }] })
+    await app.render().addGame('1', { ...games[1] })
+    expect(app.current().players[0].statsByYear[2026].rushing.yds).toBe(250)
+  })
+})
