@@ -4,7 +4,7 @@ import { LAST_REGULAR_SEASON_WEEK, CONF_CHAMP_WEEK_SLOT, regularSeasonWeekOption
 import { preserveHeismanVideo, stripVideoUrl } from '../../utils/heismanVideo'
 import { saveWeeklyGamesChanges } from '../../services/dynastyService'
 import { Link, useParams, useNavigate, useLocation } from 'react-router-dom'
-import { useDynasty, getCurrentSchedule, getScheduleWithGameData, getCurrentRoster, getCurrentPreseasonSetup, getCurrentTeamRatings, getCurrentCoachingStaff, getCurrentGoogleSheet, findCurrentTeamGame, getCurrentTeamGames, GAME_TYPES, getGamesByType, getCurrentCustomConferences, MOVEMENT_TYPES, createMovement, getUserGamePerspective, isTeamInGame, getTeamGamePerspective, isFirstYearOnTeam, getCurrentTeamRecord, getTeamRecord, getCurrentTeamRanking, getTeamRanking, getEncourageTransfers, getRecruitingCommitments, buildRecruitingCommitmentUpdate, getConferenceChampionshipData, createOrUpdateCFPGameShells, createOrUpdateBowlGameShell, getUserCFPGameStatus, getCFPRoundDisplayName, propagateCFPWinner, findUserCFPGameShell, isPlayerOnRoster, getPlayerClassForYear, lookupByTeamYear, getTeamConferenceForDynasty, CLASS_PROGRESSION, replacePoll, RANK_SLOT } from '../../context/DynastyContext'
+import { useDynasty, getCurrentSchedule, getScheduleWithGameData, getCurrentRoster, getCurrentPreseasonSetup, getCurrentTeamRatings, getCurrentCoachingStaff, getCurrentGoogleSheet, findCurrentTeamGame, getCurrentTeamGames, GAME_TYPES, getGamesByType, getCurrentCustomConferences, MOVEMENT_TYPES, createMovement, getUserGamePerspective, isTeamInGame, getTeamGamePerspective, isFirstYearOnTeam, getCurrentTeamRecord, getTeamRecord, getCurrentTeamRanking, getTeamRanking, getEncourageTransfers, getRecruitingCommitments, buildRecruitingCommitmentUpdate, getConferenceChampionshipData, createOrUpdateCFPGameShells, rebuildCFPBracket, createOrUpdateBowlGameShell, getUserCFPGameStatus, getCFPRoundDisplayName, findUserCFPGameShell, isPlayerOnRoster, getPlayerClassForYear, lookupByTeamYear, getTeamConferenceForDynasty, CLASS_PROGRESSION, replacePoll, RANK_SLOT } from '../../context/DynastyContext'
 import { useAuth } from '../../context/AuthContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { useTeamColors } from '../../hooks/useTeamColors'
@@ -1106,29 +1106,6 @@ function Dashboard() {
       return
     }
 
-    // Check if shells already exist with VALID tids (numbers, not objects)
-    const existingShells = (currentDynasty.games || []).filter(g =>
-      g.cfpSlot && Number(g.year) === Number(year)
-    )
-
-    // Also check that tids are numbers, not objects (bug fix for bad shells)
-    const hasValidTids = existingShells.every(g =>
-      (g.team1Tid === null || typeof g.team1Tid === 'number') &&
-      (g.team2Tid === null || typeof g.team2Tid === 'number')
-    )
-
-    // Check if QF opponents need to be populated from first round winners
-    const firstRoundGames = existingShells.filter(g => g.cfpRound === 'first_round')
-    const qfGames = existingShells.filter(g => g.cfpRound === 'quarterfinal')
-    const hasCompletedFirstRound = firstRoundGames.some(g => g.team1Score !== null && g.team2Score !== null)
-    const qfNeedsOpponents = qfGames.some(g => g.team1Tid !== null && g.team2Tid === null)
-    const needsWinnerPropagation = hasCompletedFirstRound && qfNeedsOpponents
-
-    if (existingShells.length >= 11 && hasValidTids && !needsWinnerPropagation) return // Valid shells already exist
-
-    // Mark that we're processing to prevent race conditions
-    cfpShellProcessedRef.current = { year, gamesLength, timestamp: now }
-
     // Convert seeds array to tid-based format: { 1: tid, 2: tid, ... }
     const seedsWithTid = {}
     for (const entry of seeds) {
@@ -1140,18 +1117,12 @@ function Dashboard() {
       }
     }
 
-    // Create shells with bowl configuration (if available)
-    const bowlConfig = currentDynasty.cfpBowlConfigByYear?.[year] || null
     const existingGames = currentDynasty.games || []
-    let updatedGames = createOrUpdateCFPGameShells(existingGames, seedsWithTid, year, bowlConfig)
+    const updatedGames = rebuildCFPBracket(existingGames, seedsWithTid, year, currentDynasty.cfpBowlConfigByYear?.[year] || null)
+    if (updatedGames === existingGames) return // Nothing missing
 
-    // Re-propagate first round winners to QF shells (in case FR was saved before shells existed)
-    const frGamesToPropagate = updatedGames.filter(g => g.cfpRound === 'first_round' && Number(g.year) === Number(year))
-    for (const frGame of frGamesToPropagate) {
-      if (frGame.team1Score !== null && frGame.team2Score !== null && frGame.cfpSlot) {
-        updatedGames = propagateCFPWinner(updatedGames, frGame)
-      }
-    }
+    // Mark that we're processing to prevent race conditions
+    cfpShellProcessedRef.current = { year, gamesLength, timestamp: now }
 
     // GUARD: only persist if the CFP shells' meaningful data (tids +
     // scores + slot) actually changed. createOrUpdateCFPGameShells and

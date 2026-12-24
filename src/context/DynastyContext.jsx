@@ -144,6 +144,7 @@ import { CFB27_TEAM_ABBRS } from '../data/cfb27TeamAbbrs'
 import { CFB27_CONFERENCES } from '../data/cfb27Conferences'
 import { CFB27_NIL_BUDGETS } from '../data/cfb27NilBudgets'
 import { normalizeAwardName, COACH_AWARD_KEYS } from '../utils/playerHeal'
+import { hasScores, isDoubledSlot, resolveSlotSides } from '../utils/cfpBracketEdit'
 import { getFirstRoundSlotId, getSlotIdFromBowlName, getCFPGameId, CFP_BRACKET_SLOTS, DEFAULT_BOWL_CONFIG, getBowlForSlot, CFP_BRACKET_FLOW, getBracketFlowConfig } from '../data/cfpConstants'
 import { migrateDynastyToEditors, needsEditorsMigration, getMemberTeams, snapshotAllMembersForYear, getCoachNameForUid, canManageMembers, getMemberPhoto, setMemberPhotoValue } from '../data/leagueModel'
 import { migrateDynastyToCoaches, makeCoach, deriveMemberTeamsIndex, getCoaches, getCoachesControlledBy, getCurrentTeamsForControlledCoaches, getActiveCoachForTeam, setCoachSeason, carryForwardControlledCoaches, applyStaffMovesToCoaches, syncCoordinatorCoachesForTeamYear, assignCoachToRole, deriveCoachingStaffNames, reconcileOwnerCoachWithSeasonRecord } from '../data/coachModel'
@@ -634,15 +635,22 @@ export function createOrUpdateCFPGameShells(existingGames, seedsWithTid, year, b
     if (existing) {
       // Update existing shell - preserve scores and propagated teams
       const existingGame = existing.game
+      const has = (tid) => sameTid(existingGame.team1Tid, tid) || sameTid(existingGame.team2Tid, tid)
+      // The seeds decide the first round and each quarterfinal's bye team, but
+      // only until the game has scores: those belong to the teams they were
+      // entered with, in the order they were entered in. A matchup that is
+      // already right keeps its order too.
+      const seedsChanged = !hasScores(existingGame) && (
+        config.round === 'first_round' ? !(has(team1Tid) && has(team2Tid))
+          : config.round === 'quarterfinal' && team1Tid != null && !has(team1Tid)
+      )
+      const [side1, side2] = seedsChanged
+        ? [team1Tid ?? existingGame.team1Tid ?? null, team2Tid ?? existingGame.team2Tid ?? null]
+        : resolveSlotSides(existingGame, [{ team: team1Tid }, { team: team2Tid }])
       games[existing.index] = {
         ...existingGame,
-        // For FR/QF: set teams from seeds. For SF/NC: only set if we have data AND existing is null
-        team1Tid: (config.round === 'first_round' || config.round === 'quarterfinal')
-          ? (team1Tid ?? existingGame.team1Tid)
-          : (existingGame.team1Tid ?? team1Tid),  // Preserve propagated teams for SF/NC
-        team2Tid: (config.round === 'first_round')
-          ? (team2Tid ?? existingGame.team2Tid)
-          : (existingGame.team2Tid ?? team2Tid),  // Preserve propagated teams
+        team1Tid: side1,
+        team2Tid: side2,
         // Preserve scores if already entered
         team1Score: existingGame.team1Score,
         team2Score: existingGame.team2Score,
@@ -678,6 +686,29 @@ export function createOrUpdateCFPGameShells(existingGames, seedsWithTid, year, b
 
   console.log('[createCFPGameShells] Total shells after creation:', games.filter(g => g.cfpSlot && Number(g.year) === Number(year)).length)
   return games
+}
+
+/**
+ * A season's bracket put back in order from its seeds: missing slots created,
+ * and entered winners sent on to unplayed games that lack a team. Returns
+ * `games` itself when the bracket needs nothing.
+ */
+export function rebuildCFPBracket(games, seedsWithTid, year, bowlConfig = null) {
+  const slots = (list) => (list || []).filter(g => g?.cfpSlot && Number(g.year) === Number(year))
+  const saved = slots(games)
+  const validTid = (tid) => tid === null || typeof tid === 'number'
+  const waitsForWinner = saved.some(g => g.cfpRound === 'first_round' && hasScores(g)) &&
+    saved.some(g => g.cfpRound === 'quarterfinal' && (g.team1Tid == null) !== (g.team2Tid == null))
+  if (saved.length >= 11 && !waitsForWinner && !saved.some(isDoubledSlot) &&
+      saved.every(g => validTid(g.team1Tid) && validTid(g.team2Tid))) return games
+
+  let next = createOrUpdateCFPGameShells(games || [], seedsWithTid, year, bowlConfig)
+  for (const round of ['first_round', 'quarterfinal', 'semifinal']) {
+    for (const g of slots(next).filter(g => g.cfpRound === round && hasScores(g))) {
+      next = propagateCFPWinner(next, g, { onlyEmpty: round !== 'first_round' })
+    }
+  }
+  return next
 }
 
 /**
@@ -778,9 +809,10 @@ export function upsertGames(games, changed) {
  *
  * @param {Array} games - Current games array
  * @param {Object} savedGame - The game that was just saved with scores
+ * @param {boolean} options.onlyEmpty - Fill an empty side, never replace a team
  * @returns {Array} Updated games array with winner propagated
  */
-export function propagateCFPWinner(games, savedGame) {
+export function propagateCFPWinner(games, savedGame, { onlyEmpty = false } = {}) {
   const { cfpSlot } = savedGame
   if (!cfpSlot) {
     console.warn('[propagateCFPWinner] No cfpSlot on saved game, cannot propagate')
@@ -896,7 +928,22 @@ export function propagateCFPWinner(games, savedGame) {
   // A 0-0 shell is not a result (see the tie check above).
   const updatedGames = [...games]
   const existingShell = updatedGames[targetIndex]
-  const slotKey = feedsPosition === 'team1' ? 'team1Tid' : 'team2Tid'
+  const acrossKey = feedsPosition === 'team1' ? 'team2Tid' : 'team1Tid'
+  if (sameTid(existingShell[acrossKey], winnerTid)) return games // already there, on the other side
+  // The next game can hold its teams in either order (the bracket editor and
+  // the Bowl Week 2 grid save them as listed), so when this winner's usual side
+  // holds the team it plays, it belongs on the other one.
+  const comesFromAcross = (tid) => {
+    if (tid == null) return false
+    const inGame = (g) => sameTid(g.team1Tid, tid) || sameTid(g.team2Tid, tid)
+    const sameYear = games.filter(g => g?.cfpSlot && Number(g.year) === Number(year))
+    if (nextSlotId.startsWith('cfpqf')) return !sameYear.some(g => g.cfpSlot.startsWith('cfpfr') && inGame(g))
+    const sibling = CFP_BRACKET_SLOTS[nextSlotId].feedsFrom.find(slot => slot !== cfpSlot)
+    return sameYear.some(g => g.cfpSlot === sibling && inGame(g))
+  }
+  let slotKey = feedsPosition === 'team1' ? 'team1Tid' : 'team2Tid'
+  if (comesFromAcross(existingShell[slotKey]) && !comesFromAcross(existingShell[acrossKey])) slotKey = acrossKey
+  if (onlyEmpty && existingShell[slotKey] != null) return games
   const targetPlayed = existingShell.team1Score != null && existingShell.team2Score != null &&
     Number(existingShell.team1Score) !== Number(existingShell.team2Score)
   if (targetPlayed && existingShell[slotKey] != null && Number(existingShell[slotKey]) !== Number(winnerTid)) {
@@ -907,8 +954,7 @@ export function propagateCFPWinner(games, savedGame) {
     ...existingShell,
     // Ensure cfpSlot is set (might be missing on legacy data)
     cfpSlot: nextSlotId,
-    // Set winner at the correct position based on explicit feedsPosition
-    [feedsPosition === 'team1' ? 'team1Tid' : 'team2Tid']: winnerTid,
+    [slotKey]: winnerTid,
   }
 
   console.log(`[propagateCFPWinner] Updated ${nextSlotId} shell:`, {

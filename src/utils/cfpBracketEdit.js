@@ -8,12 +8,17 @@ export function findSlotGameIndex(games, slotId, year) {
   return (games || []).findIndex((g) => g?.cfpSlot === slotId && Number(g.year) === Number(year))
 }
 
-const toTid = (t) => (t == null || t === '' ? null : Number(t))
+const toTid = (t) => (t == null || t === '' || !Number.isFinite(Number(t)) ? null : Number(t))
 
-/** Both scores are in and they differ: a 0-0 placeholder is not a result. */
-export function hasResult(game) {
+/** Both scores are in. A 0-0 placeholder has none yet. */
+export function hasScores(game) {
   return game?.team1Score != null && game?.team2Score != null &&
-    Number(game.team1Score) !== Number(game.team2Score)
+    (Number(game.team1Score) !== 0 || Number(game.team2Score) !== 0)
+}
+
+/** An unplayed game with the same team on both sides: not a real matchup. */
+export function isDoubledSlot(game) {
+  return !hasScores(game) && toTid(game?.team1Tid) != null && toTid(game.team1Tid) === toTid(game.team2Tid)
 }
 
 /**
@@ -26,15 +31,15 @@ export function hasResult(game) {
  * order, so the team due is always the one that isn't on the other side yet;
  * filling by position put the bye seed on both sides.
  *
- * Only a game without a result is corrected: a team its feeder game knocked
+ * Only a game without scores is corrected: a team its feeder game knocked
  * out, or the same team on both sides, counts as empty.
  */
 export function resolveSlotSides(game, feeds, draft = []) {
   const picked = [0, 1].map((i) => draft[i] !== undefined)
   const sides = [toTid(game?.team1Tid), toTid(game?.team2Tid)]
-  if (!hasResult(game)) {
+  if (!hasScores(game)) {
     const out = feeds.map((f) => toTid(f?.out)).filter((t) => t != null)
-    const doubled = sides[0] != null && sides[0] === sides[1]
+    const doubled = isDoubledSlot(game)
     for (const i of [0, 1]) if (doubled || out.includes(sides[i])) sides[i] = null
   }
   for (const i of [0, 1]) if (picked[i]) sides[i] = toTid(draft[i])
