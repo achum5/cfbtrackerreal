@@ -1153,6 +1153,14 @@ export function adoptCfpSlotIdentity(dynasty, game, updatedGames) {
 }
 
 /**
+ * Whether an open dynasty that is missing from the shared list was someone
+ * else's, and so is gone for this user. A dynasty on this device is never in
+ * that list, whoever its owner id names (none, if it was made signed out).
+ */
+export const isLostSharedDynasty = (dynasty, uid) =>
+  !!dynasty && dynasty.storageType === 'cloud' && dynasty.userId !== uid
+
+/**
  * Collapse duplicate CFP records that describe the SAME bracket slot.
  *
  * A CFP game entered outside the bracket page used to be stored under a
@@ -1170,8 +1178,9 @@ export function adoptCfpSlotIdentity(dynasty, game, updatedGames) {
  * CFP game's identity and is the one thing both copies agree on even when
  * one has no teams at all.
  *
- * The richest record wins WHOLESALE (scores beat teams beat neither; ties
- * go to whichever already sits on the slot id). Deliberately not a
+ * The richest record wins WHOLESALE (scores beat teams beat neither; then the
+ * result the next round agrees with; then whichever already sits on the slot
+ * id). Deliberately not a
  * field-by-field merge: team order and score order are paired, and mixing
  * `team1Tid` from one copy with `team1Score` from another — they're often
  * stored in opposite order — would silently invert a result.
@@ -1196,10 +1205,18 @@ export function healCfpSlotDuplicates(dynasty) {
     if (idxs.length < 2) continue
     const [yearStr, slot] = key.split('|')
     const slotId = getCFPGameId(slot, Number(yearStr))
+    // Two results that disagree: the one whose winner plays in the next round.
+    const nextSlot = getBracketFlowConfig(slot)?.feedsInto
+    const nextGame = nextSlot && games.find(g => g?.cfpSlot === nextSlot && Number(g.year) === Number(yearStr))
+    const wentOn = (g) => {
+      const [a, b] = [Number(g.team1Score), Number(g.team2Score)]
+      const winner = a === b ? null : a > b ? g.team1Tid : g.team2Tid
+      return winner != null && !!nextGame && [nextGame.team1Tid, nextGame.team2Tid].some(t => t != null && Number(t) === Number(winner))
+    }
     const rank = (g) => {
       const hasScores = g.team1Score != null && g.team2Score != null
       const hasTeams = g.team1Tid != null && g.team2Tid != null
-      return (hasScores ? 4 : 0) + (hasTeams ? 2 : 0) + (g.id === slotId ? 1 : 0)
+      return (hasScores ? 8 : 0) + (hasTeams ? 4 : 0) + (hasScores && hasTeams && wentOn(g) ? 2 : 0) + (g.id === slotId ? 1 : 0)
     }
     const sorted = [...idxs].sort((a, b) => rank(games[b]) - rank(games[a]))
     const keepIdx = sorted[0]
@@ -8165,13 +8182,15 @@ export function DynastyProvider({ children }) {
   // WebSocket on each click — re-handshakes were a major contributor to
   // the variable cold-load times users reported.
   const currentDynastyIdRef = useRef(null)
+  const currentDynastyRef = useRef(null)
   // Track which dynasty is currently having its data loaded
   const [loadingDynastyId, setLoadingDynastyId] = useState(null)
 
   // Keep the listener-readable ref in sync with currentDynasty.
   useEffect(() => {
+    currentDynastyRef.current = currentDynasty
     currentDynastyIdRef.current = currentDynasty?.id || null
-  }, [currentDynasty?.id])
+  }, [currentDynasty])
 
   // Per-dynasty, per-session tracking of which subcollections have been
   // confirmed against the SERVER (not just the local Firestore cache) —
@@ -22571,12 +22590,12 @@ export function DynastyProvider({ children }) {
         // (audit M6). Guard inside the setter: never null a dynasty we OWN
         // (owned dynasties never appear in the shared snapshot, so absence
         // there is expected and handled by the owner-list effect).
-        setCurrentDynasty(prev => {
-          if (!prev || String(prev.id) !== String(openId)) return prev
-          if (prev.userId === user?.uid) return prev
-          try { toast.info('This dynasty is no longer available — it may have been deleted by the commish.') } catch {}
-          return null
-        })
+        if (isLostSharedDynasty(currentDynastyRef.current, user.uid)) {
+          toast.info('This dynasty is no longer available — it may have been deleted by the commish.')
+        }
+        setCurrentDynasty(prev => (
+          prev && String(prev.id) === String(openId) && isLostSharedDynasty(prev, user.uid) ? null : prev
+        ))
       }
     })
     return unsub

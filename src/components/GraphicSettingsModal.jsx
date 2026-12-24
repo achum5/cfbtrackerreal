@@ -1,6 +1,24 @@
 import { createPortal } from 'react-dom'
 import { GRAPHIC_STYLE_OPTIONS, GRAPHIC_EMPHASIS_OPTIONS, DEFAULT_GRAPHIC_SETTINGS } from '../utils/scoreGraphicPrompt'
 
+const sectionLabel = { fontSize: '10px', fontWeight: 700, letterSpacing: '1.5px', textTransform: 'uppercase', color: 'var(--text-tertiary)' }
+
+// Defined out here so a drag isn't cut off when the value changes.
+const Slider = ({ label, options, idx, current, onPick }) => (
+  <div>
+    <div className="flex items-baseline justify-between mb-1.5">
+      <span style={sectionLabel}>{label}</span>
+      <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>{current.label}</span>
+    </div>
+    <input type="range" min={0} max={options.length - 1} step={1} value={idx}
+      onChange={(e) => onPick(options[Number(e.target.value)].key)} className="w-full" />
+    <div className="flex justify-between mt-1" style={{ fontSize: '10px', color: 'var(--text-tertiary)' }}>
+      <span>{options[0].label}</span>
+      <span>{options[options.length - 1].label}</span>
+    </div>
+  </div>
+)
+
 /**
  * Graphic Settings — the score-graphic analog of RecapSettingsModal. Sliders
  * that adjust how the copied image prompt is written: overall Design style plus
@@ -32,23 +50,6 @@ export default function GraphicSettingsModal({
   const currentRank = GRAPHIC_EMPHASIS_OPTIONS[rankIdx]
   const recordIdx = idxOf(GRAPHIC_EMPHASIS_OPTIONS, recordEmphasis, DEFAULT_GRAPHIC_SETTINGS.recordEmphasis)
   const currentRecord = GRAPHIC_EMPHASIS_OPTIONS[recordIdx]
-
-  const sectionLabel = { fontSize: '10px', fontWeight: 700, letterSpacing: '1.5px', textTransform: 'uppercase', color: 'var(--text-tertiary)' }
-
-  const Slider = ({ label, options, idx, current, onPick }) => (
-    <div>
-      <div className="flex items-baseline justify-between mb-1.5">
-        <span style={sectionLabel}>{label}</span>
-        <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>{current.label}</span>
-      </div>
-      <input type="range" min={0} max={options.length - 1} step={1} value={idx}
-        onChange={(e) => onPick(options[Number(e.target.value)].key)} className="w-full" />
-      <div className="flex justify-between mt-1" style={{ fontSize: '10px', color: 'var(--text-tertiary)' }}>
-        <span>{options[0].label}</span>
-        <span>{options[options.length - 1].label}</span>
-      </div>
-    </div>
-  )
 
   return createPortal(
     <div

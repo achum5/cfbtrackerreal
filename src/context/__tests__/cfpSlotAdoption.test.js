@@ -185,6 +185,21 @@ describe('healCfpSlotDuplicates', () => {
     expect(cu).toBe(23)
   })
 
+  it('keeps the result whose winner plays in the next round when two copies disagree', () => {
+    const qf = { year: 2028, gameType: 'cfp_quarterfinal' }
+    const copies = [
+      { ...qf, id: 'cfpqf1-2028', cfpSlot: 'cfpqf1', team1Tid: 59, team2Tid: 79, team1Score: 35, team2Score: 40 },
+      { ...qf, id: 'cfp-cfp_quarterfinal-2028-1', bowlName: 'Sugar Bowl', team1Tid: 79, team2Tid: 59, team1Score: 35, team2Score: 40 },
+    ]
+    const heal = (winner) => healCfpSlotDuplicates({
+      cfpSeedsByYear: { 2028: seeds2028 },
+      games: [...copies, { id: 'cfpsf1-2028', year: 2028, cfpSlot: 'cfpsf1', gameType: 'cfp_semifinal', team1Tid: winner, team2Tid: null }],
+    }).games.find(g => g.id === 'cfpqf1-2028')
+    expect(heal(59)).toMatchObject({ team1Tid: 79, team1Score: 35, team2Tid: 59, team2Score: 40 })
+    expect(heal(79)).toMatchObject({ team1Tid: 59, team1Score: 35 })
+    expect(heal(null)).toMatchObject({ team1Tid: 59, team1Score: 35 })
+  })
+
   it('leaves a clean bracket untouched', () => {
     const clean = {
       currentYear: 2028,
