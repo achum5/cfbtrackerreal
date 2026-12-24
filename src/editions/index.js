@@ -161,6 +161,15 @@ export function hasPcDynastySynced(dynasty) {
   return (dynasty?.players || []).some((p) => p?.cfb27AssetName)
 }
 
+// The class year a dynasty is recruiting for right now. That's its current year,
+// except in a PC offseason whose save already says the new year: the class still
+// being signed then is last season's (cfb27ClassYear, stored by every sync).
+export function currentRecruitingYear(dynasty) {
+  const year = Number(dynasty?.currentYear)
+  const synced = Number(dynasty?.cfb27ClassYear)
+  return isPcAutoDynasty(dynasty) && synced === year - 1 ? synced : year
+}
+
 // Given a dynasty OR an edition key, return the resolved config bundle.
 export function getEditionConfig(dynastyOrKey) {
   const key =

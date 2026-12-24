@@ -11810,7 +11810,7 @@ export function DynastyProvider({ children }) {
       // is what lets the header/modal tell "Sync from Save" (first time)
       // apart from "Advance Week" (every sync after).
       await enterPhase('saveFinal', 'Saving…')
-      await updateDynasty(dynastyId, { players: mergedPlayers, teams: plan.mergedTeams, games: mergedGames, ...seasonFieldUpdates, ...teamFutureUpdate, ...playersOfWeekUpdate, ...heismanWatchUpdate, ...rivalriesUpdate, ...draftResultsUpdate, ...cfpSeedsUpdate, ...honorsUpdate, ...userJobChangeUpdate, ...userCoachPortraitUpdate, ...userCoachCareerStatsUpdate, ...coachOffersUpdate, ...playersLeavingUpdate, ...leagueDraftResultsUpdate, ...trainingSnapshotUpdate, platform: 'pc', cfb27SyncCompletedOnce: true }, { changedGameIds })
+      await updateDynasty(dynastyId, { players: mergedPlayers, teams: plan.mergedTeams, games: mergedGames, ...seasonFieldUpdates, ...teamFutureUpdate, ...playersOfWeekUpdate, ...heismanWatchUpdate, ...rivalriesUpdate, ...draftResultsUpdate, ...cfpSeedsUpdate, ...honorsUpdate, ...userJobChangeUpdate, ...userCoachPortraitUpdate, ...userCoachCareerStatsUpdate, ...coachOffersUpdate, ...playersLeavingUpdate, ...leagueDraftResultsUpdate, ...trainingSnapshotUpdate, platform: 'pc', cfb27SyncCompletedOnce: true, cfb27ClassYear: plan.recruitingClassYear }, { changedGameIds })
       finishSyncTiming()
       if (onProgress) { try { onProgress({ message: 'Done', pct: 100, etaSeconds: 0 }) } catch (_) {} }
     } else {
@@ -11878,6 +11878,7 @@ export function DynastyProvider({ children }) {
         ...honorsUpdate, ...userJobChangeUpdate, ...userCoachPortraitUpdate, ...userCoachCareerStatsUpdate,
         ...coachOffersUpdate, ...playersLeavingUpdate, ...leagueDraftResultsUpdate, ...trainingSnapshotUpdate, platform: 'pc',
         cfb27SyncCompletedOnce: true,
+        cfb27ClassYear: plan.recruitingClassYear,
         // Already saved above; this only puts them on screen, last, so a
         // background read during the other chunks can't swap the old ones back.
         players: mergedPlayers,

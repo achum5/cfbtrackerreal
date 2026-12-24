@@ -141,3 +141,10 @@ export const passing = (team, first, last, yards) => ({
 export const statsFor = (week, players) => ({
   computedWeeks: [week], teamStatsByWeek: { [week]: {} }, playerStatsByWeek: { [week]: players },
 })
+
+/** A recruiting-board row for a high school recruit; `stage` as the save writes it. */
+export const recruit = (first, stage, over = {}) => ({
+  asset_name: '', first_name: first, last_name: 'Recruit', position: 'WR', recruit_class: 'HighSchool',
+  recruit_stage: stage, committed_team_id: 0, top_schools: [{ team_id: 0 }], ratings: {}, height: 72, weight: 30,
+  hometown: 'Lima', home_state: 'Ohio', stars: 'FOUR_STAR', ...over,
+})

@@ -5,7 +5,8 @@ vi.mock('../AuthContext', () => ({ useAuth: () => ({ user: null, isPremium: fals
 vi.mock('../../components/ui/Toast', () => ({ useToast: () => ({ toast: { error() {}, success() {}, info() {}, warning() {} } }) }))
 
 import { DynastyProvider, createOrUpdateCFPGameShells } from '../DynastyContext'
-import { openDynasty, pcDynasty, saveAt, played, game, bowl, bracket, oneEach, player, passing, statsFor, TID, USER, ARMY, NAVY } from './pcSyncHarness'
+import { currentRecruitingYear } from '../../editions'
+import { openDynasty, pcDynasty, saveAt, played, game, bowl, bracket, oneEach, player, passing, recruit, statsFor, TID, USER, ARMY, NAVY } from './pcSyncHarness'
 
 const open = (over) => openDynasty(DynastyProvider, pcDynasty(over))
 const mine = (d) => d.games.filter(g => [g.team1Tid, g.team2Tid].includes(USER))
@@ -211,5 +212,31 @@ describe.each(OFFSEASON_YEAR)('the season just played, with the offseason save o
     d = await sync(saveAt([2027, 'preseason'], { games }))
     expect(d.games.filter(g => g.year !== 2026)).toEqual([])
     expect(d.teams[USER].byYear[2027]?.schedule).toBeUndefined()
+  })
+
+  it('files the signing class under it, enrolled for the season that follows', async () => {
+    const league = (stage) => ({ leagueRecruitingClasses: { 1: [{ stars: 'FIVE_STAR', recruit_stage: stage, first_name: 'Rival', last_name: 'Signee' }] } })
+    const board = (d, y) => (d.teams[USER].byYear[y]?.recruitingCommitments?.edit || []).map(r => r.name)
+    const { sync } = open()
+    await sync(saveAt([2026, 'regular', 10], { recruitingBoard: [recruit('Early', 'HardCommitted'), recruit('Late', 'Top5')], ...league('HardCommitted') }))
+    let d = await sync(saveAt([year, 'offseason', 4], { recruitingBoard: [recruit('Early', 'HardCommitted'), recruit('Late', 'HardCommitted')], ...league('HardCommitted') }))
+    expect(currentRecruitingYear(d)).toBe(2026)
+
+    // Signing Day: both have joined the roster and are still on the board.
+    const signees = ['Early', 'Late'].map(n => player(0, n, 'Recruit', { position: 'WR', year: 'Freshman', height: 72, weight: 30 }))
+    d = await sync(saveAt([2027, 'offseason', 6], { players: [...oneEach(), ...signees], recruitingBoard: [recruit('Early', 'Signed'), recruit('Late', 'Signed')], ...league('Signed') }))
+    const late = d.players.filter(p => p.name === 'Late Recruit')
+    expect(late).toHaveLength(1)
+    expect(late[0]).toMatchObject({ targetYear: 2026, recruitYear: 2026, teamsByYear: { 2027: USER } })
+    expect(board(d, 2026)).toEqual(['Early Recruit', 'Late Recruit'])
+    expect(d.teams[TID[1]].byYear[2026].recruitingClassStats.fiveStars).toBe(1)
+
+    // The next class starts; the one that signed stays put.
+    d = await sync(saveAt([2027, 'offseason', 8], { players: [...oneEach(), ...signees] }))
+    d = await sync(saveAt([2027, 'regular', 3], { players: [...oneEach(), ...signees], recruitingBoard: [recruit('Next', 'HardCommitted')] }))
+    expect(board(d, 2026)).toEqual(['Early Recruit', 'Late Recruit'])
+    expect(board(d, 2027)).toEqual(['Next Recruit'])
+    expect(currentRecruitingYear(d)).toBe(2027)
+    expect(d.players.find(p => p.name === 'Next Recruit').teamsByYear).toEqual({ 2028: USER })
   })
 })

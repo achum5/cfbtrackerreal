@@ -744,7 +744,8 @@ function boardPatch(existing, fields, { enrollYear, committedToUser, rostered })
  * @param {object[]} existingPlayers
  * @param {object} opts
  * @param {number} opts.userTid
- * @param {number} opts.year - the recruiting CLASS year (dynasty.currentYear) — NOT the
+ * @param {number} opts.year - the recruiting CLASS year (dynasty.currentYear, or the
+ *   year before in an offseason whose save has rolled over) — NOT the
  *   enrollment year. ScoutBoard.jsx's board filters on `p.targetYear === selectedYear`,
  *   which defaults to `dynasty.currentYear` with no offset (verified: an earlier version
  *   of this function passed currentYear+1 here, which silently made every synced target
@@ -2113,6 +2114,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   const userTid = Number(dynasty.currentTid)
   const existingPlayers = dynasty.players || []
   const dynastyTeams = dynasty.teams || {}
+  const currentTeams = options.currentTeams || dynastyTeams
 
   // Built early (normally computed further down alongside team ratings/
   // coaching staff) — reconcileRecruitingBoard needs it to resolve which
@@ -2143,9 +2145,21 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   const rosterArrivalsPossible = computeRosterArrivalsPossible(existingPlayers, options)
 
   const playerDiff = reconcilePlayers(parsed.players || [], existingPlayers, { year, dynastyTeams, leavingPlayers: parsed.leavingPlayers, departuresPossible, rosterArrivalsPossible })
-  const recruitDiff = reconcileRecruitingBoard(parsed.recruitingBoard || [], existingPlayers, {
+  // A class belongs to the season it's recruited during. Through Signing Day an
+  // offseason save is still on the class of the season just played, whichever
+  // year the save says; past that, signed recruits are what's left of it.
+  const pastSigningDay = phase === 'preseason'
+    || (phase === 'offseason' && Number(options.targetWeek) > ROSTER_ARRIVAL_MIN_OFFSEASON_WEEK)
+  const classYearOf = (recruits) => {
+    if (pastSigningDay) return recruits.some((r) => r.recruit_stage === 'Signed') ? postseasonYear : year
+    return phase === 'offseason' ? postseasonYear : year
+  }
+  const recruitingBoard = parsed.recruitingBoard || []
+  const recruitingClassYear = classYearOf(recruitingBoard)
+  const leagueClassYear = classYearOf(Object.values(parsed.leagueRecruitingClasses || {}).flat())
+  const recruitDiff = reconcileRecruitingBoard(recruitingBoard, existingPlayers, {
     userTid,
-    year, // the recruiting CLASS year — see reconcileRecruitingBoard's param comment for why NOT +1
+    year: recruitingClassYear, // see reconcileRecruitingBoard's param comment for why NOT +1
     rawTeamIdMap,
     leagueRecruitDirectory: parsed.leagueRecruitDirectory,
     rosteredPids: playerDiff.rosteredPids,
@@ -2238,6 +2252,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
     const schoolGrades = mapSchoolGrades(parsed.leagueSchoolGrades?.[rawTid])
     const statRecords = mapTeamStatRecords(parsed.leagueStatRecords, rawTid)
     const patchedYear = { ...yearData }
+    const byYear = { ...team.byYear, [year]: patchedYear }
     if (ratings) {
       patchedYear.teamRatings = ratings
       teamsRatingsUpdated += 1
@@ -2247,14 +2262,16 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
       teamsCoachingUpdated += 1
     }
     if (recruitingClass) {
-      patchedYear.recruitingClassRank = recruitingClass.recruitingClassRank
-      patchedYear.recruitingClassConferenceRank = recruitingClass.recruitingClassConferenceRank
-      patchedYear.recruitingClassStats = recruitingClass.recruitingClassStats
+      const classData = leagueClassYear === year ? patchedYear : { ...team.byYear[leagueClassYear] }
+      byYear[leagueClassYear] = classData
+      classData.recruitingClassRank = recruitingClass.recruitingClassRank
+      classData.recruitingClassConferenceRank = recruitingClass.recruitingClassConferenceRank
+      classData.recruitingClassStats = recruitingClass.recruitingClassStats
       // The named roster behind the stats above — every committed recruit
       // league-wide, not just the user's own board (see mapTeamRecruitingClass).
       // This is what lets another team's Commitments tab show real names
       // instead of just the aggregate star-tier counts.
-      patchedYear.recruitingClassRoster = recruitingClass.recruitingClassRoster
+      classData.recruitingClassRoster = recruitingClass.recruitingClassRoster
       recruitingClassesUpdated += 1
     }
     if (schoolGrades) {
@@ -2277,7 +2294,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
       // A flat, overwritten-every-sync field keeps this at a constant size
       // regardless of how many seasons the dynasty has played.
       ...(statRecords ? { statRecords } : {}),
-      byYear: { ...team.byYear, [year]: patchedYear },
+      byYear,
     }
   }
 
@@ -2347,9 +2364,11 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   {
     const tidKey = String(userTid)
     const team = mergedTeams[tidKey]
-    if (team) {
-      const yearData = team.byYear[year] || {}
-      const existingCommitments = yearData.recruitingCommitments?.edit || []
+    // An emptied board says nothing about who was in the class.
+    if (team && recruitingBoard.length) {
+      const yearData = team.byYear[recruitingClassYear] || {}
+      const onFile = yearData.recruitingCommitments || currentTeams[tidKey]?.byYear?.[recruitingClassYear]?.recruitingCommitments
+      const existingCommitments = onFile?.edit || []
       // Presence of the KEY, not truthiness of its value — a CFB27-synced
       // recruit commonly has cfb27AssetName === '' (empty string, still a
       // real key this sync wrote), which a truthiness check would wrongly
@@ -2365,9 +2384,9 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
           ...team,
           byYear: {
             ...team.byYear,
-            [year]: {
+            [recruitingClassYear]: {
               ...yearData,
-              recruitingCommitments: { ...(yearData.recruitingCommitments || {}), edit: nextEdit },
+              recruitingCommitments: { ...onFile, edit: nextEdit },
             },
           },
         }
@@ -2381,7 +2400,6 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // Final Top 25" screen), so it goes in that season's Final Poll slot, the
   // one Rankings and the Dashboard look for. Not in a week slot: offseason
   // weeks count from 0 again, and those belong to the regular season.
-  const currentTeams = options.currentTeams || dynastyTeams
   const inOffseason = phase === 'offseason'
   mergedTeams = inOffseason
     ? applyPoll(mergedTeams, currentTeams, 'rankByWeek', postseasonYear, FINAL_POLL_SLOT, rankings)
@@ -2836,6 +2854,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
     // and awardsUpdate to the right year the same way postseasonGames above
     // already is — see postseasonYear's own comment for why.
     postseasonYear,
+    recruitingClassYear,
     depthChartUpdates,
     playersOfWeekUpdate,
     heismanWatchUpdate,
