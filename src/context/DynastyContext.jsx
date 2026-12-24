@@ -2421,6 +2421,25 @@ export function getUserTidForYear(dynasty, year) {
 }
 
 /**
+ * Whether `tid` is the team the dynasty itself played `year` with. Answers
+ * saved per season without a team (the "...ByYear" fields) are about that team
+ * only, not the owner's second team or another member's. currentTid can't tell
+ * them apart: it follows whichever team is being viewed.
+ */
+export function isDynastyOwnTeam(dynasty, tid, year) {
+  const record = dynasty?.coachTeamByYear || {}
+  let ownTid = record[year]?.tid
+  if (ownTid == null) {
+    // The record is written when the season starts. Before that, follow the
+    // owner's coach on from the last season that has one.
+    const last = Math.max(...Object.keys(record).map(Number).filter(y => y < Number(year)))
+    const coach = getActiveCoachForTeam(dynasty, dynasty?.userId, record[last]?.tid, last)
+    ownTid = coach?.byYear?.[String(year)]?.teamTid ?? getUserTidForYear(dynasty, year)
+  }
+  return ownTid == null || Number(ownTid) === Number(tid)
+}
+
+/**
  * Whether a stored game was entered through the user-game flow
  * (GameEntryModal — pre-game ranks) or the CPU-game flow
  * (WeeklyScoresModal — post-game ranks). User games' team1Rank /
@@ -7430,8 +7449,35 @@ export function getConferenceChampionshipData(dynasty, tidOrAbbr, year) {
   if (teamYear) return teamYear
 
   // Fall back to year-only structure (legacy format)
+  if (tid != null && !isDynastyOwnTeam(dynasty, tid, year)) return null
   return dynasty.conferenceChampionshipDataByYear?.[year] ||
          dynasty.conferenceChampionshipDataByYear?.[String(year)] || null
+}
+
+/**
+ * updateDynasty payload that changes `patch` in a team's conference
+ * championship answers, in every place getConferenceChampionshipData reads.
+ */
+export function buildConferenceChampionshipUpdate(dynasty, tid, year, patch) {
+  const abbr = dynasty.teams?.[tid]?.abbr || getAbbrFromTid(dynasty.teams, tid)
+  const ccData = { ...getConferenceChampionshipData(dynasty, Number(tid), year), ...patch }
+  const byTeamYear = { ...dynasty.conferenceChampionshipDataByTeamYear }
+  // Dual-keyed under abbr AND tid (rename-safe).
+  for (const key of [abbr, tid].filter(Boolean)) byTeamYear[key] = { ...byTeamYear[key], [year]: ccData }
+  const byYear = dynasty.conferenceChampionshipDataByYear || {}
+  const team = dynasty.teams?.[tid]
+  return {
+    conferenceChampionshipDataByTeamYear: byTeamYear,
+    ...(isDynastyOwnTeam(dynasty, tid, year) && {
+      conferenceChampionshipDataByYear: { ...byYear, [year]: { ...byYear[year], ...ccData } },
+    }),
+    ...(team && {
+      teams: {
+        ...dynasty.teams,
+        [tid]: { ...team, byYear: { ...team.byYear, [year]: { ...team.byYear?.[year], conferenceChampionshipData: ccData } } },
+      },
+    }),
+  }
 }
 
 /**
@@ -16171,8 +16217,10 @@ export function DynastyProvider({ children }) {
       nextWeek = 1
 
       // Execute pending coordinator firing if any
-      // Read from conferenceChampionshipDataByYear (where Dashboard saves it)
-      const ccDataForYear = dynasty.conferenceChampionshipDataByYear?.[dynasty.currentYear] || {}
+      // dynasty.coachingStaff is the dynasty's own team's staff, so only that
+      // team's answer counts (another team's coach may have answered last).
+      const ownTid = Number(dynasty.coachTeamByYear?.[dynasty.currentYear]?.tid ?? getUserTeamTid(dynasty))
+      const ccDataForYear = getConferenceChampionshipData(dynasty, ownTid, dynasty.currentYear) || {}
       const pendingFiring = ccDataForYear.pendingFiring
       if (pendingFiring && pendingFiring !== 'none') {
         const firedOCName = (pendingFiring === 'oc' || pendingFiring === 'both') ? dynasty.coachingStaff?.ocName : null

@@ -32,6 +32,8 @@
 //   salary:   Dynasty Points earned that season (CFB 27)
 //   hiredVia: 'carousel' | 'free_agent' | 'retained' | 'promoted'
 
+import { getTidFromAbbr } from './teamRegistry'
+
 export const COACH_ROLES = ['HC', 'OC', 'DC']
 
 export const COACH_ROLE_LABELS = {
@@ -278,6 +280,24 @@ export function applyControlledCoachTeam(dynasty, cid, year, tid) {
   })
   const memberTeams = deriveMemberTeamsIndex({ ...dynasty, coaches })
   return { coaches, memberTeams }
+}
+
+/**
+ * Whether the coach `uid` now has on team `tid` was with a different team in
+ * season `year`. Their own seasons decide: coachTeamByYear only holds the
+ * dynasty owner's team, so it answers just for a dynasty (or a viewer) with no
+ * coach record to go by.
+ */
+export function didCoachSwitchTeams(dynasty, uid, tid, year) {
+  const mine = getCoachesControlledBy(dynasty, uid)
+  const coach = mine.find((c) => getCurrentTeamTidForCoach(c, dynasty?.currentYear) === Number(tid))
+    || (mine.length === 1 ? mine[0] : null)
+  let before = coach?.byYear?.[String(year)]?.teamTid
+  if (before == null && mine.length <= 1 && (uid === dynasty?.userId || !dynasty?.memberTeams?.[uid])) {
+    const own = dynasty?.coachTeamByYear?.[year]
+    before = own?.tid ?? getTidFromAbbr(own?.team, dynasty)
+  }
+  return before != null && tid != null && Number(before) !== Number(tid)
 }
 
 /**

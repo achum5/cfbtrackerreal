@@ -4,7 +4,8 @@ import { LAST_REGULAR_SEASON_WEEK, CONF_CHAMP_WEEK_SLOT, regularSeasonWeekOption
 import { preserveHeismanVideo, stripVideoUrl } from '../../utils/heismanVideo'
 import { saveWeeklyGamesChanges } from '../../services/dynastyService'
 import { Link, useParams, useNavigate, useLocation } from 'react-router-dom'
-import { useDynasty, getCurrentSchedule, getScheduleWithGameData, getCurrentRoster, getCurrentPreseasonSetup, getCurrentTeamRatings, getCurrentCoachingStaff, getCurrentGoogleSheet, findCurrentTeamGame, getCurrentTeamGames, GAME_TYPES, getGamesByType, getCurrentCustomConferences, MOVEMENT_TYPES, createMovement, getUserGamePerspective, isTeamInGame, getTeamGamePerspective, isFirstYearOnTeam, getCurrentTeamRecord, getTeamRecord, getCurrentTeamRanking, getTeamRanking, getEncourageTransfers, getRecruitingCommitments, buildRecruitingCommitmentUpdate, getConferenceChampionshipData, createOrUpdateCFPGameShells, createOrUpdateBowlGameShell, backfillBowlGameShell, getUserCFPGameStatus, getCFPRoundDisplayName, propagateCFPWinner, findUserCFPGameShell, isPlayerOnRoster, getPlayerClassForYear, lookupByTeamYear, getTeamConferenceForDynasty, CLASS_PROGRESSION, replacePoll, RANK_SLOT } from '../../context/DynastyContext'
+import { useDynasty, getCurrentSchedule, getScheduleWithGameData, getCurrentRoster, getCurrentPreseasonSetup, getCurrentTeamRatings, getCurrentCoachingStaff, getCurrentGoogleSheet, findCurrentTeamGame, getCurrentTeamGames, GAME_TYPES, getGamesByType, getCurrentCustomConferences, MOVEMENT_TYPES, createMovement, getUserGamePerspective, isTeamInGame, getTeamGamePerspective, isFirstYearOnTeam, getCurrentTeamRecord, getTeamRecord, getCurrentTeamRanking, getTeamRanking, getEncourageTransfers, getRecruitingCommitments, buildRecruitingCommitmentUpdate, getConferenceChampionshipData, buildConferenceChampionshipUpdate, isDynastyOwnTeam, createOrUpdateCFPGameShells, createOrUpdateBowlGameShell, backfillBowlGameShell, getUserCFPGameStatus, getCFPRoundDisplayName, propagateCFPWinner, findUserCFPGameShell, isPlayerOnRoster, getPlayerClassForYear, lookupByTeamYear, getTeamConferenceForDynasty, CLASS_PROGRESSION, replacePoll, RANK_SLOT } from '../../context/DynastyContext'
+import { didCoachSwitchTeams } from '../../data/coachModel'
 import { useAuth } from '../../context/AuthContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { useTeamColors } from '../../hooks/useTeamColors'
@@ -89,13 +90,13 @@ import { calculateRecruitingClassScore, formatRecruitingClassScore, flattenClass
 import { normalizeLeavingReason } from '../../utils/leavingReason'
 import { findRosterPlayerByName } from '../../utils/playerMatching'
 import { splitBowlWeek1Games, splitBowlWeek2Games } from '../../utils/bowlEntry'
-import { buildPlayersLeavingSave } from '../../api/playersLeaving'
+import { buildPlayersLeavingSave, getSavedPlayersLeaving } from '../../api/playersLeaving'
 import { buildTransferDestinationsSave } from '../../api/transferDestinations'
 import { buildPortalTransferClassSave, buildFringeCaseClassSave, getFringeCasePlayers } from '../../api/classAssignments'
 import { buildDraftResultsSave } from '../../api/draftResults'
 import { buildRecruitingClassRankSave } from '../../api/recruitingClassRank'
 import { buildPositionChangesSave } from '../../api/positionChanges'
-import { buildTrainingResultsSave, buildTrainingResultsAttributesSave } from '../../api/trainingResults'
+import { buildTrainingResultsSave, getSavedTrainingResults, buildTrainingResultsAttributesSave } from '../../api/trainingResults'
 import { buildRecruitOverallsSave, buildRecruitOverallsAttributesSave } from '../../api/recruitOveralls'
 import { nextFreePid } from '../../api/pids'
 import { partitionRecruitingRows, reconcileRecruitingRows, isMyTarget } from '../../utils/recruitingTargets'
@@ -1278,59 +1279,19 @@ function Dashboard() {
 
   // handleGameSave removed - now using game pages instead
 
+  // Coordinators fired at the end of championship week are kept with the
+  // dynasty's own team's season answers, so another team never shows them.
+  const ownTeamCCData = (isDynastyOwnTeam(currentDynasty, userTeamTid, currentDynasty?.currentYear)
+    && currentDynasty?.conferenceChampionshipDataByYear?.[currentDynasty.currentYear]) || {}
+  const saveCCAnswer = (patch) => updateDynasty(
+    currentDynasty.id,
+    buildConferenceChampionshipUpdate(currentDynasty, userTeamTid, currentDynasty.currentYear, patch)
+  )
+
   // Handle CC championship answer - team-centric
   const handleCCAnswer = async (madeChampionship) => {
     setCCMadeChampionship(madeChampionship)
-    const year = currentDynasty.currentYear
-    const teamAbbr = getCurrentTeamAbbr(currentDynasty) || currentDynasty.teamName
-    const existingByTeamYear = currentDynasty.conferenceChampionshipDataByTeamYear || {}
-    const existingForTeam = existingByTeamYear[teamAbbr] || {}
-    const tid = getTidFromAbbr(teamAbbr, currentDynasty)
-    const ccData = { ...(existingForTeam[year] || {}), madeChampionship }
-
-    // Also get existing year-only structure for backward compatibility
-    const existingByYear = currentDynasty.conferenceChampionshipDataByYear || {}
-
-    const updates = {
-      // Write to team-centric structure — dual-keyed (rename-safe)
-      conferenceChampionshipDataByTeamYear: {
-        ...existingByTeamYear,
-        [teamAbbr]: {
-          ...(existingByTeamYear[teamAbbr] || {}),
-          [year]: ccData
-        },
-        ...(tid ? { [tid]: { ...(existingByTeamYear[tid] || {}), [year]: ccData } } : {})
-      },
-      // Also write to year-only structure for backward compatibility with restore useEffect
-      conferenceChampionshipDataByYear: {
-        ...existingByYear,
-        [year]: ccData
-      }
-    }
-
-    // Also write to NEW tid-based byYear structure
-    if (tid && currentDynasty.teams) {
-      const existingTeams = currentDynasty.teams
-      const existingTeamData = existingTeams[tid] || {}
-      const existingByYearTid = existingTeamData.byYear || {}
-      const existingYearData = existingByYearTid[year] || {}
-
-      updates.teams = {
-        ...existingTeams,
-        [tid]: {
-          ...existingTeamData,
-          byYear: {
-            ...existingByYearTid,
-            [year]: {
-              ...existingYearData,
-              conferenceChampionshipData: ccData
-            }
-          }
-        }
-      }
-    }
-
-    await updateDynasty(currentDynasty.id, updates)
+    await saveCCAnswer({ madeChampionship })
   }
 
   // Handle CC opponent selection - team-centric.
@@ -1343,56 +1304,7 @@ function Dashboard() {
     setCCOpponent(opponentAbbr)
     setCCOpponentSearch('')
     setShowCCOpponentDropdown(false)
-    const year = currentDynasty.currentYear
-    const teamAbbr = getCurrentTeamAbbr(currentDynasty) || currentDynasty.teamName
-    const existingByTeamYear = currentDynasty.conferenceChampionshipDataByTeamYear || {}
-    const existingForTeam = existingByTeamYear[teamAbbr] || {}
-    const tid = getTidFromAbbr(teamAbbr, currentDynasty)
-    const ccData = { ...(existingForTeam[year] || {}), opponentTid, opponent: opponentAbbr }
-
-    // Also get existing year-only structure for backward compatibility
-    const existingByYearOnly = currentDynasty.conferenceChampionshipDataByYear || {}
-
-    const updates = {
-      // Write to team-centric structure — dual-keyed (rename-safe)
-      conferenceChampionshipDataByTeamYear: {
-        ...existingByTeamYear,
-        [teamAbbr]: {
-          ...(existingByTeamYear[teamAbbr] || {}),
-          [year]: ccData
-        },
-        ...(tid ? { [tid]: { ...(existingByTeamYear[tid] || {}), [year]: ccData } } : {})
-      },
-      // Also write to year-only structure for backward compatibility
-      conferenceChampionshipDataByYear: {
-        ...existingByYearOnly,
-        [year]: ccData
-      }
-    }
-
-    // Also write to NEW tid-based byYear structure
-    if (tid && currentDynasty.teams) {
-      const existingTeams = currentDynasty.teams
-      const existingTeamData = existingTeams[tid] || {}
-      const existingByYear = existingTeamData.byYear || {}
-      const existingYearData = existingByYear[year] || {}
-
-      updates.teams = {
-        ...existingTeams,
-        [tid]: {
-          ...existingTeamData,
-          byYear: {
-            ...existingByYear,
-            [year]: {
-              ...existingYearData,
-              conferenceChampionshipData: ccData
-            }
-          }
-        }
-      }
-    }
-
-    await updateDynasty(currentDynasty.id, updates)
+    await saveCCAnswer({ opponentTid, opponent: opponentAbbr })
   }
 
   // handleCCGameSave and handleBowlGameSave removed - now using game pages instead
@@ -1428,57 +1340,7 @@ function Dashboard() {
   const handleFiringSelection = async (selection) => {
     setCoordinatorToFire(selection)
     setFiringCoordinators(selection !== 'none')
-
-    const year = currentDynasty.currentYear
-    const teamAbbr = getCurrentTeamAbbr(currentDynasty) || currentDynasty.teamName
-    const existingByTeamYear = currentDynasty.conferenceChampionshipDataByTeamYear || {}
-    const existingForTeam = existingByTeamYear[teamAbbr] || {}
-    const tid = getTidFromAbbr(teamAbbr, currentDynasty)
-    const ccData = { ...(existingForTeam[year] || {}), pendingFiring: selection }
-
-    // Also get existing year-only structure for backward compatibility
-    const existingByYearOnly = currentDynasty.conferenceChampionshipDataByYear || {}
-
-    const updates = {
-      // Write to team-centric structure — dual-keyed (rename-safe)
-      conferenceChampionshipDataByTeamYear: {
-        ...existingByTeamYear,
-        [teamAbbr]: {
-          ...(existingByTeamYear[teamAbbr] || {}),
-          [year]: ccData
-        },
-        ...(tid ? { [tid]: { ...(existingByTeamYear[tid] || {}), [year]: ccData } } : {})
-      },
-      // Also write to year-only structure for backward compatibility
-      conferenceChampionshipDataByYear: {
-        ...existingByYearOnly,
-        [year]: ccData
-      }
-    }
-
-    // Also write to NEW tid-based byYear structure
-    if (tid && currentDynasty.teams) {
-      const existingTeams = currentDynasty.teams
-      const existingTeamData = existingTeams[tid] || {}
-      const existingByYear = existingTeamData.byYear || {}
-      const existingYearData = existingByYear[year] || {}
-
-      updates.teams = {
-        ...existingTeams,
-        [tid]: {
-          ...existingTeamData,
-          byYear: {
-            ...existingByYear,
-            [year]: {
-              ...existingYearData,
-              conferenceChampionshipData: ccData
-            }
-          }
-        }
-      }
-    }
-
-    await updateDynasty(currentDynasty.id, updates)
+    await saveCCAnswer({ pendingFiring: selection })
   }
 
   // Handle awards data save with player matching
@@ -3907,15 +3769,7 @@ function Dashboard() {
                   setCCMadeChampionship(null)
                   setCCOpponent('')
                   setCCOpponentTid(null)
-                  const year = currentDynasty.currentYear
-                  const existingByYear = currentDynasty.conferenceChampionshipDataByYear || {}
-                  const currentCCData = existingByYear[year] || {}
-                  await updateDynasty(currentDynasty.id, {
-                    conferenceChampionshipDataByYear: {
-                      ...existingByYear,
-                      [year]: { ...currentCCData, madeChampionship: null, opponent: null, opponentTid: null }
-                    }
-                  })
+                  await saveCCAnswer({ madeChampionship: null, opponent: null, opponentTid: null })
                 } : null,
                 actionLabel: ccQuestionDone ? 'Edit' : null,
               })
@@ -5402,7 +5256,7 @@ function Dashboard() {
               // inline on this row (one position at a time — OC first,
               // then DC). The "Enter new OC/DC name" input opens under the
               // row (belowContent) when the wizard is mid-flow.
-              const ccDataForYear = currentDynasty.conferenceChampionshipDataByYear?.[currentDynasty.currentYear] || {}
+              const ccDataForYear = ownTeamCCData
               const firedOC = ccDataForYear.firedOCName
               const firedDC = ccDataForYear.firedDCName
               const showCoordinator = currentDynasty.coachPosition === 'HC' && (firedOC || firedDC)
@@ -6279,7 +6133,7 @@ function Dashboard() {
               })
             }
 
-            const w34CcDataForYear = currentDynasty.conferenceChampionshipDataByYear?.[currentDynasty.currentYear] || {}
+            const w34CcDataForYear = ownTeamCCData
             const w34FiredOC = w34CcDataForYear.firedOCName
             const w34FiredDC = w34CcDataForYear.firedDCName
             const w34ShowCoordinator = currentDynasty.coachPosition === 'HC' && (w34FiredOC || w34FiredDC)
@@ -6502,13 +6356,10 @@ function Dashboard() {
 
             // Offseason Week 1: Players Leaving. Unified via renderTodoList.
             if (week === 1) {
-              const prevEntry = currentDynasty.coachTeamByYear?.[currentDynasty.currentYear]
-              const previousTeamTid = prevEntry?.tid ?? getTidFromAbbr(prevEntry?.team, currentDynasty)
-              const currentTeamTid = getUserTeamTid(currentDynasty)
-              const switchedTeams = previousTeamTid && currentTeamTid && previousTeamTid !== currentTeamTid
+              const switchedTeams = didCoachSwitchTeams(currentDynasty, user?.uid, userTeamTid, currentDynasty.currentYear)
 
-              const hasPlayersLeavingData = currentDynasty?.playersLeavingByYear?.[currentDynasty.currentYear]?.length > 0
-              const playersLeavingCount = currentDynasty?.playersLeavingByYear?.[currentDynasty.currentYear]?.length || 0
+              const playersLeavingCount = getSavedPlayersLeaving(currentDynasty, currentDynasty.currentYear).length
+              const hasPlayersLeavingData = playersLeavingCount > 0
 
               if (switchedTeams) {
                 const skippedTodos = [{
@@ -6962,10 +6813,7 @@ function Dashboard() {
             // Offseason Week 7: Training Results (post-flip). Unified via renderTodoList.
             if (week === 7) {
               const offseasonDataYear = currentDynasty.currentYear - 1
-              const prevEntry = currentDynasty.coachTeamByYear?.[offseasonDataYear]
-              const previousTeamTid = prevEntry?.tid ?? getTidFromAbbr(prevEntry?.team, currentDynasty)
-              const currentTeamTid = getUserTeamTid(currentDynasty)
-              const switchedTeams = previousTeamTid && currentTeamTid && previousTeamTid !== currentTeamTid
+              const switchedTeams = didCoachSwitchTeams(currentDynasty, user?.uid, userTeamTid, offseasonDataYear)
 
               if (switchedTeams) {
                 const skippedTodos = [{
@@ -7020,8 +6868,8 @@ function Dashboard() {
                 return isPlayerOnRoster(p, teamTid || teamAbbr, currentYearW7, currentDynasty)
               })
               const trainingPlayers = [...returningPlayers, ...portalTransfers]
-              const hasTrainingResultsData = currentDynasty?.trainingResultsByYear?.[currentYearW7]?.length > 0
-              const trainingResultsCount = currentDynasty?.trainingResultsByYear?.[currentYearW7]?.length || 0
+              const trainingResultsCount = getSavedTrainingResults(currentDynasty, currentYearW7).length
+              const hasTrainingResultsData = trainingResultsCount > 0
 
               // Incoming Freshmen Overalls live ONLY on the Signing Day phase, not
               // here on Training Results.
@@ -7573,11 +7421,11 @@ function Dashboard() {
 
             {/* Conference Championship Game - shows when user made the championship */}
             {(() => {
-              const ccDataForYear = currentDynasty.conferenceChampionshipDataByYear?.[currentDynasty.currentYear] || {}
+              const ccDataForYear = getConferenceChampionshipData(currentDynasty, userTeamTid, currentDynasty.currentYear) || {}
               return ccMadeChampionship === true || ccDataForYear.madeChampionship === true
             })() && (() => {
               const ccGame = getCCGame()
-              const ccDataForYear = currentDynasty.conferenceChampionshipDataByYear?.[currentDynasty.currentYear] || {}
+              const ccDataForYear = getConferenceChampionshipData(currentDynasty, userTeamTid, currentDynasty.currentYear) || {}
               // Root the opponent in tid: the game shell first, then the
               // pre-game pick (ccOpponentTid / stored opponentTid), then a
               // legacy abbr only as a last resort.
