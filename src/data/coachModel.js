@@ -304,6 +304,20 @@ export function carryForwardControlledCoaches(coaches, newYear) {
   return next
 }
 
+/**
+ * A coach `uid` controls takes a new job for `season`: the one on `fromTid`
+ * the year before, or their only coach when that team isn't known. The season
+ * just played stays with the old team.
+ * Returns the moved coach, or null when there is no coach to move.
+ */
+export function coachWithNewJob(dynasty, uid, { fromTid, toTid, role, season }) {
+  const mine = getCoachesControlledBy(dynasty, uid)
+  const coach = getActiveCoachForTeam(dynasty, uid, fromTid, Number(season) - 1)
+    || (mine.length === 1 ? mine[0] : null)
+  if (!coach) return null
+  return setCoachSeason(coach, season, { teamTid: Number(toTid), role: role || 'HC', hiredVia: 'carousel' })
+}
+
 // ── legacy name bridge ───────────────────────────────────────────────
 //
 // The team header popup + Dashboard read legacy name-only fields

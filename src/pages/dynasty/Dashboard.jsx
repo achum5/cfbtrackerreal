@@ -1053,7 +1053,7 @@ function Dashboard() {
       setNewJobTeam('')
       setNewJobPosition('')
     }
-  }, [currentDynasty?.id, currentDynasty?.newJobData, currentDynasty?.newJobDataByUser, user?.uid, currentDynasty?.currentWeek])
+  }, [currentDynasty?.id, currentDynasty?.currentTid, currentDynasty?.newJobData, currentDynasty?.newJobDataByUser, user?.uid, currentDynasty?.currentWeek])
 
   // Restore coordinator hiring state from saved dynasty data
   useEffect(() => {
@@ -1275,13 +1275,21 @@ function Dashboard() {
   // Members read/write a uid-keyed entry in newJobDataByUser instead; every
   // write is uid-stamped so a legacy unstamped answer can be attributed to
   // the owner (pre-shared-league behavior).
+  // An owner who controls a second team answers for THAT coach the way a
+  // member does; only the dynasty's own team uses the dynasty-level answer.
+  // currentDynasty.currentTid is the team on screen, so the dynasty's own one
+  // comes from the stored copy.
   const isDynastyOwner = !currentDynasty?.userId || !user?.uid || currentDynasty.userId === user.uid
-  const myNewJobData = isDynastyOwner
+  const ownTeamTid = getUserTeamTid(dynasties?.find(d => String(d.id) === String(currentDynasty?.id)))
+  const answersForDynasty = isDynastyOwner &&
+    (!user?.uid || ownTeamTid == null || Number(ownTeamTid) === Number(currentDynasty?.currentTid))
+  const myEntryByUser = currentDynasty?.newJobDataByUser?.[user?.uid]
+  const myNewJobData = answersForDynasty
     ? ((currentDynasty?.newJobData && (currentDynasty.newJobData.uid == null || currentDynasty.newJobData.uid === user?.uid)) ? currentDynasty.newJobData : null)
-    : (currentDynasty?.newJobDataByUser?.[user?.uid] ?? null)
+    : ((myEntryByUser?.fromTid == null || Number(myEntryByUser.fromTid) === Number(currentDynasty?.currentTid)) ? (myEntryByUser ?? null) : null)
   const buildNewJobUpdate = (jobData) => {
     const stamped = jobData == null ? null : { ...jobData, uid: user?.uid ?? null }
-    if (isDynastyOwner) return { newJobData: stamped }
+    if (answersForDynasty) return { newJobData: stamped }
     return {
       [`newJobDataByUser.${user.uid}`]: stamped == null ? null : {
         ...stamped,
@@ -1307,7 +1315,7 @@ function Dashboard() {
         position: null,
         declinedInWeek: currentDynasty.currentWeek
       })
-      if (isDynastyOwner) updates.teams = clearPendingUserTeam(currentDynasty.teams)
+      if (answersForDynasty) updates.teams = clearPendingUserTeam(currentDynasty.teams)
       await updateDynasty(currentDynasty.id, updates)
     } else {
       const newTeamTid = getTidFromTeamName(jobData.team, currentDynasty.teams)
@@ -1317,7 +1325,7 @@ function Dashboard() {
         teamTid: newTeamTid ?? null,
         position: jobData.position
       })
-      if (isDynastyOwner) {
+      if (answersForDynasty) {
         updates.teams = newTeamTid
           ? setPendingUserTeam(currentDynasty.teams, newTeamTid, jobData.position)
           : currentDynasty.teams
@@ -2817,7 +2825,7 @@ function Dashboard() {
                 const newTeamTid = myNewJobData?.teamTid ?? getTidFromTeamName(newJobTeam || myNewJobData?.team, currentDynasty.teams)
                 // pendingUserId drives the OWNER's team swap at the
                 // season flip — never set it for a member's job.
-                const updatedTeams = (isDynastyOwner && newTeamTid)
+                const updatedTeams = (answersForDynasty && newTeamTid)
                   ? setPendingUserTeam(currentDynasty.teams, newTeamTid, pos)
                   : null
                 await updateDynasty(currentDynasty.id, {

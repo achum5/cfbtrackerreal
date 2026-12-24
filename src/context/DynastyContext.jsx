@@ -148,7 +148,7 @@ import { CFB27_NIL_BUDGETS } from '../data/cfb27NilBudgets'
 import { normalizeAwardName, COACH_AWARD_KEYS } from '../utils/playerHeal'
 import { getFirstRoundSlotId, getSlotIdFromBowlName, getCFPGameId, CFP_BRACKET_SLOTS, DEFAULT_BOWL_CONFIG, getBowlForSlot, CFP_BRACKET_FLOW, getBracketFlowConfig } from '../data/cfpConstants'
 import { migrateDynastyToEditors, needsEditorsMigration, getMemberTeams, snapshotAllMembersForYear, getCoachNameForUid, canManageMembers, getMemberPhoto, setMemberPhotoValue } from '../data/leagueModel'
-import { migrateDynastyToCoaches, makeCoach, deriveMemberTeamsIndex, getCoaches, getCoachesControlledBy, getCurrentTeamsForControlledCoaches, getActiveCoachForTeam, setCoachSeason, carryForwardControlledCoaches, applyStaffMovesToCoaches, syncCoordinatorCoachesForTeamYear, assignCoachToRole, deriveCoachingStaffNames, reconcileOwnerCoachWithSeasonRecord } from '../data/coachModel'
+import { migrateDynastyToCoaches, makeCoach, deriveMemberTeamsIndex, getCoaches, getCoachesControlledBy, getCurrentTeamsForControlledCoaches, getActiveCoachForTeam, setCoachSeason, carryForwardControlledCoaches, coachWithNewJob, applyStaffMovesToCoaches, syncCoordinatorCoachesForTeamYear, assignCoachToRole, deriveCoachingStaffNames, reconcileOwnerCoachWithSeasonRecord } from '../data/coachModel'
 import { migrateTeamNameParts } from '../data/teams'
 import { isSameWeek, isSameYear } from '../utils/compareUtils'
 import { shapeTargetForDatabase } from '../utils/recruitAttributes'
@@ -16081,6 +16081,9 @@ export function DynastyProvider({ children }) {
       if (dynasty.previousJobData) {
         additionalUpdates.previousJobData = null
       }
+      if (dynasty.previousCoachMoves) {
+        additionalUpdates.previousCoachMoves = null
+      }
 
       // COACH HISTORY: Record which team the coach is coaching this year
       // This is locked in at season start and does NOT change even if user switches teams later
@@ -16221,23 +16224,43 @@ export function DynastyProvider({ children }) {
       // treated as the owner's (pre-shared-league behavior).
       const newJobData = ownerNewJobData(dynasty)
 
-      // Member job moves: a uid-keyed accepted job switches that member's
-      // team slot (memberTeams drives activeUserTid for members) — the
-      // dynasty's primary team is untouched. Entry cleared after applying.
+      // Every other accepted job: members' coaches, and the owner's coaches on
+      // teams other than the dynasty's own. The coach moves; the dynasty's
+      // primary team is untouched. Entry cleared after applying.
       const jobsByUser = dynasty.newJobDataByUser || {}
+      const movesBefore = { coaches: {}, memberTeams: {}, newJobDataByUser: {} }
+      const nextMemberTeams = { ...(dynasty.memberTeams || {}) }
+      const nextCoaches = { ...getCoaches(dynasty) }
       for (const [uid, jd] of Object.entries(jobsByUser)) {
         if (!jd?.takingNewJob || !jd.team || !jd.position) continue
-        if (uid === dynasty.userId) continue // owner uses the full swap path
+        const fromTid = jd.fromTid != null ? Number(jd.fromTid) : null
+        // The owner's own-team job takes the full swap path below
+        if (uid === dynasty.userId && (fromTid == null || fromTid === Number(getCurrentTeamTid(dynasty)))) continue
         const memberNewTid = jd.teamTid ?? getTidFromTeamName(jd.team, dynasty.teams)
         if (memberNewTid == null) continue
         const curArr = Array.isArray(dynasty.memberTeams?.[uid]) ? dynasty.memberTeams[uid].map(Number) : []
-        const fromTid = jd.fromTid != null ? Number(jd.fromTid) : null
         let nextArr
         if (curArr.length <= 1) nextArr = [Number(memberNewTid)]
         else if (fromTid != null && curArr.includes(fromTid)) nextArr = curArr.map(t => (t === fromTid ? Number(memberNewTid) : t))
         else nextArr = [...curArr.filter(t => t !== Number(memberNewTid)), Number(memberNewTid)]
-        additionalUpdates[`memberTeams.${uid}`] = Array.from(new Set(nextArr))
+        movesBefore.memberTeams[uid] = dynasty.memberTeams?.[uid] ?? null
+        movesBefore.newJobDataByUser[uid] = jd
+        nextMemberTeams[uid] = Array.from(new Set(nextArr))
         additionalUpdates[`newJobDataByUser.${uid}`] = null
+        // The coach is what the switcher and the new-season carry-over read
+        const movedCoach = coachWithNewJob(dynasty, uid, {
+          fromTid: fromTid ?? curArr[0], toTid: memberNewTid, role: jd.position, season: Number(dynasty.currentYear) + 1,
+        })
+        if (movedCoach) {
+          movesBefore.coaches[movedCoach.cid] = getCoaches(dynasty)[movedCoach.cid]
+          nextCoaches[movedCoach.cid] = movedCoach
+        }
+      }
+      if (Object.keys(movesBefore.newJobDataByUser).length > 0) {
+        additionalUpdates.memberTeams = nextMemberTeams
+        if (Object.keys(movesBefore.coaches).length > 0) additionalUpdates.coaches = nextCoaches
+        // For revertWeek
+        additionalUpdates.previousCoachMoves = movesBefore
       }
 
       if (newJobData?.takingNewJob && newJobData.team && newJobData.position) {
@@ -16619,6 +16642,7 @@ export function DynastyProvider({ children }) {
             if (ownerUid && newUserTidEntry) {
               const newUserTid = Number(newUserTidEntry[0])
               const seasonThatJustEnded = Number(dynasty.currentYear)
+              let ownerTeamsSet = false
               if (Number.isFinite(seasonThatJustEnded)) {
                 // Legacy mirror (kept for fallback / read-compat).
                 additionalUpdates.memberTeamHistory = snapshotAllMembersForYear(
@@ -16642,25 +16666,26 @@ export function DynastyProvider({ children }) {
                     role: newJobData.position || 'HC',
                     hiredVia: 'carousel',
                   })
-                  const nextCoaches = { ...getCoaches(dynasty), [activeCoach.cid]: updatedCoach }
-                  additionalUpdates.coaches = nextCoaches
+                  const ownerMoved = { ...nextCoaches, [activeCoach.cid]: updatedCoach }
+                  additionalUpdates.coaches = ownerMoved
                   // Re-derive the security index from the updated coaches, merged
                   // over the existing index so no member is dropped.
                   additionalUpdates.memberTeams = {
-                    ...(dynasty.memberTeams || {}),
+                    ...nextMemberTeams,
                     ...deriveMemberTeamsIndex({
                       ...dynasty,
                       currentYear: seasonThatJustEnded,
-                      coaches: nextCoaches,
+                      coaches: ownerMoved,
                     }),
                   }
+                  ownerTeamsSet = true
                 }
               }
 
               // Fallback memberTeams swap when there was no coach to advance
               // (un-migrated edge) — keeps the live team correct regardless.
-              if (additionalUpdates.memberTeams === undefined) {
-                const existingMemberTeams = dynasty.memberTeams || {}
+              if (!ownerTeamsSet) {
+                const existingMemberTeams = nextMemberTeams
                 const ownerCurrent = Array.isArray(existingMemberTeams[ownerUid])
                   ? existingMemberTeams[ownerUid].map(Number)
                   : []
@@ -18158,6 +18183,15 @@ export function DynastyProvider({ children }) {
 
           // Clear previousJobData since we've restored it
           additionalUpdates.previousJobData = null
+        }
+
+        // Put back the other coaches' job moves too, with their answers
+        const coachMoves = dynasty.previousCoachMoves
+        if (coachMoves) {
+          additionalUpdates.coaches = { ...(additionalUpdates.coaches || getCoaches(dynasty)), ...coachMoves.coaches }
+          additionalUpdates.memberTeams = { ...(additionalUpdates.memberTeams || dynasty.memberTeams), ...coachMoves.memberTeams }
+          additionalUpdates.newJobDataByUser = { ...dynasty.newJobDataByUser, ...coachMoves.newJobDataByUser }
+          additionalUpdates.previousCoachMoves = null
         }
       } else if (dynasty.currentWeek >= 2 && dynasty.currentWeek <= 5 && prevWeek === dynasty.currentWeek - 1) {
         // Reverting within recruiting weeks (2-5)
