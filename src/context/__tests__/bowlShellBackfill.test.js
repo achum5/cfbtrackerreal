@@ -2,7 +2,11 @@ import { describe, it, expect } from 'vitest'
 import { backfillBowlGameShell, getBowlEligibilityData, buildBowlEligibilityUpdate } from '../DynastyContext'
 
 const answer = { eligible: true, bowlGame: 'Sun Bowl', opponentTid: 20 }
+const coach = (uid, seasons) => ({ controlledBy: uid, byYear: Object.fromEntries(Object.entries(seasons).map(([y, teamTid]) => [y, { teamTid }])) })
+// The owner coaches 10 (the dynasty's own team) and 77.
 const dynasty = (over = {}) => ({
+  userId: 'u',
+  coaches: { b: coach('u', { 2030: 77 }), a: coach('u', { 2029: 5, 2030: 10 }) },
   currentYear: 2030,
   currentTid: 10,
   coachTeamByYear: { 2029: { tid: 5 }, 2030: { tid: 10 } },

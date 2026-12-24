@@ -766,7 +766,7 @@ export function backfillBowlGameShell(dynasty) {
   const data = dynasty?.bowlEligibilityDataByYear?.[year]
   if (!data?.eligible || !data.bowlGame) return null
   // The answer is about the dynasty's own team, not a second team being viewed.
-  const userTid = Number(dynasty.coachTeamByYear?.[year]?.tid ?? getUserTeamTid(dynasty))
+  const userTid = getDynastyOwnTid(dynasty, year)
   const games = dynasty.games || []
   const existing = games.find(g => g && Number(g.year) === year && (
     g.bowlName === data.bowlGame ||
@@ -2421,21 +2421,26 @@ export function getUserTidForYear(dynasty, year) {
 }
 
 /**
- * Whether `tid` is the team the dynasty itself played `year` with. Answers
- * saved per season without a team (the "...ByYear" fields) are about that team
- * only, not the owner's second team or another member's. currentTid can't tell
- * them apart: it follows whichever team is being viewed.
+ * The team the dynasty itself played `year` with, as opposed to the owner's
+ * second team or another member's. currentTid can't tell: it follows whichever
+ * team is being viewed.
+ */
+export function getDynastyOwnTid(dynasty, year) {
+  const teamIn = (coach, y) => Number(coach.byYear?.[String(y)]?.teamTid)
+  const mine = getCoachesControlledBy(dynasty, dynasty?.userId).filter(c => teamIn(c, year))
+  if (mine.length === 0) return getUserTidForYear(dynasty, year)
+  // With several teams, coachTeamByYear says which one. It is written when a
+  // season starts; before that, last season's entry finds the same coach.
+  const recorded = (y) => mine.find(c => teamIn(c, y) && teamIn(c, y) === Number(dynasty.coachTeamByYear?.[y]?.tid))
+  return teamIn(recorded(year) || recorded(Number(year) - 1) || mine[0], year)
+}
+
+/**
+ * Answers saved per season without a team (the "...ByYear" fields) are about
+ * the dynasty's own team only. This tells whether `tid` is that team.
  */
 export function isDynastyOwnTeam(dynasty, tid, year) {
-  const record = dynasty?.coachTeamByYear || {}
-  let ownTid = record[year]?.tid
-  if (ownTid == null) {
-    // The record is written when the season starts. Before that, follow the
-    // owner's coach on from the last season that has one.
-    const last = Math.max(...Object.keys(record).map(Number).filter(y => y < Number(year)))
-    const coach = getActiveCoachForTeam(dynasty, dynasty?.userId, record[last]?.tid, last)
-    ownTid = coach?.byYear?.[String(year)]?.teamTid ?? getUserTidForYear(dynasty, year)
-  }
+  const ownTid = getDynastyOwnTid(dynasty, year)
   return ownTid == null || Number(ownTid) === Number(tid)
 }
 
@@ -16218,7 +16223,7 @@ export function DynastyProvider({ children }) {
       // Execute pending coordinator firing if any
       // dynasty.coachingStaff is the dynasty's own team's staff, so only that
       // team's answer counts (another team's coach may have answered last).
-      const ownTid = Number(dynasty.coachTeamByYear?.[dynasty.currentYear]?.tid ?? getUserTeamTid(dynasty))
+      const ownTid = getDynastyOwnTid(dynasty, dynasty.currentYear)
       const ccDataForYear = getConferenceChampionshipData(dynasty, ownTid, dynasty.currentYear) || {}
       const pendingFiring = ccDataForYear.pendingFiring
       if (pendingFiring && pendingFiring !== 'none') {

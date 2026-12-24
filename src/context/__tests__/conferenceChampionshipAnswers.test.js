@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest'
-import { buildConferenceChampionshipUpdate, getConferenceChampionshipData } from '../DynastyContext'
+import { buildConferenceChampionshipUpdate, getConferenceChampionshipData, getDynastyOwnTid } from '../DynastyContext'
 
-// The dynasty's own team is 10; 20 is a second team someone in it controls.
+// The dynasty's own team is 10; its owner coaches 20 as well.
+const coach = (tid) => ({ controlledBy: 'u', byYear: { 2030: { teamTid: tid } } })
 const dynasty = (over = {}) => ({
+  userId: 'u',
+  coaches: { b: coach(20), a: coach(10) },
   currentYear: 2030,
   currentTid: 10,
   coachTeamByYear: { 2030: { tid: 10 } },
@@ -43,6 +46,13 @@ describe('conference championship answers', () => {
     expect(getConferenceChampionshipData(d, 10, 2030)).toEqual({ madeChampionship: true })
     expect(getConferenceChampionshipData(d, 'AAA', 2030)).toEqual({ madeChampionship: true })
     expect(getConferenceChampionshipData(d, 20, 2030)).toBeNull()
-    expect(getConferenceChampionshipData({ ...d, coachTeamByYear: undefined }, 10, 2030)).toEqual({ madeChampionship: true })
+  })
+  it("goes by the coach when an old save's season record names another team, or there is no coach", () => {
+    const wrong = dynasty({ coaches: { a: coach(10) }, coachTeamByYear: { 2030: { tid: 33 } } })
+    for (const d of [wrong, { ...wrong, coaches: undefined }, { ...wrong, userId: null }]) {
+      const saved = answer(d, 10, { pendingFiring: 'oc' })
+      expect(saved.conferenceChampionshipDataByYear[2030].pendingFiring).toBe('oc')
+      expect(getConferenceChampionshipData(saved, getDynastyOwnTid(saved, 2030), 2030).pendingFiring).toBe('oc')
+    }
   })
 })

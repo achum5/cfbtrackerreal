@@ -54,6 +54,7 @@ describe('buildPlayersLeavingSave', () => {
     const two = {
       ...dynasty,
       userId: 'u', coachTeamByYear: { 2027: { tid: UK } },
+      coaches: Object.fromEntries([TWO, UK].map(tid => [tid, { controlledBy: 'u', byYear: { 2027: { teamTid: tid } } }])),
       teams: { ...dynasty.teams, [TWO]: { tid: TWO, abbr: 'TWO', name: 'Second Team', byYear: {} } },
       players: [...dynasty.players, { pid: 5, name: 'Other Senior', team: TWO, movementByYear: {} }],
     }
