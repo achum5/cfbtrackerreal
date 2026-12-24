@@ -131,6 +131,7 @@ import {
 import { importUniverse, mergePosts, ensureUniverseLoaded, DEFAULT_SOCIAL_SETTINGS, DEFAULT_SOCIAL_PLATFORM, SOCIAL_UNIVERSE_VERSION } from '../data/socialModel'
 import { findMatchingPlayer, getPlayerLastHonorDescription, normalizePlayerName } from '../utils/playerMatching'
 import { mergeCommitments } from '../utils/importRows'
+import { withoutDroppedHonors } from '../utils/honorUndo'
 import { buildRosterSave } from '../api/rosterSave'
 import { applyTitleGames } from '../api/confChamps'
 import { syncDerivedFieldsFromV2, legacyMovementToCanonical, reconcileDevTraitMirror } from '../data/rosterModel'
@@ -20819,9 +20820,12 @@ export function DynastyProvider({ children }) {
    * @param {Array} entries - Array of honor entries
    * @param {number} year - Year of the honors
    * @param {Array} transferDecisions - Array of { entryIndex, isSamePlayer } for resolved transfer confirmations
+   * @param {Object} [options]
+   * @param {Array|Object} [options.replaces] - the season's saved list these entries replace;
+   *   players it named and `entries` doesn't lose that honor
    * @returns {Object} { success, needsConfirmation, confirmations, message }
    */
-  const processHonorPlayers = async (dynastyId, honorType, entries, year, transferDecisions = []) => {
+  const processHonorPlayers = async (dynastyId, honorType, entries, year, transferDecisions = [], { replaces = null } = {}) => {
     console.log(`[processHonorPlayers] Starting - honorType: ${honorType}, entries: ${entries.length}, year: ${year}`)
 
     // Use helper functions for consistent storage routing based on dynasty.storageType
@@ -20832,7 +20836,9 @@ export function DynastyProvider({ children }) {
       return { success: false, message: 'Dynasty not found' }
     }
 
-    const existingPlayers = [...(dynasty.players || [])]
+    const existingPlayers = withoutDroppedHonors([...(dynasty.players || [])], {
+      honorType, previous: replaces, entries, year, dynastyTeams: dynasty.teams,
+    })
     // Single id formula — src/api/pids.js. This site used to do
     // `nextPID || players.length + 1`, which re-issues an existing pid the
     // moment a deletion or merge leaves a gap in the sequence; the shared

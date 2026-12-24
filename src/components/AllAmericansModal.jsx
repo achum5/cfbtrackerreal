@@ -25,6 +25,8 @@ import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsvTolerant } from '../utils/tsvParse'
+import { pastedOver } from '../utils/importRows'
+import { mergeAllAmericans } from '../utils/honorLists'
 import { getTeamNameOptions, getTeamNameAliases } from '../data/teamRegistry'
 
 const isMobileDevice = () => {
@@ -305,19 +307,25 @@ FINAL CHECK before you send
   // of the pre-fill (left above a reply pasted into the pre-filled box) and a
   // header row, either of which pushed the reply past the 25 rows the parser
   // reads — the import then saved an empty list over the year's.
-  const handleLocalImport = async (text) => {
+  const handleLocalImport = async (text, meta) => {
     const rows = [[], [], [], ...allAmericanPasteRows(splitTsvTolerant(text))]
     const data = await readAllAmericansOnlyFromSheet(null, currentYear, (currentDynasty?.teams || currentDynasty?.customTeams), { rows })
     if (!(await confirmEmptyImport(data.allAmericans))) return
-    await onSave(data)
+    const removedNames = meta.removed.flatMap(({ seed }) => [seed[1], seed[5], seed[9]]).filter(Boolean)
+    const allAmericans = mergeAllAmericans(savedList(), data.allAmericans, { pasted: data.allAmericans.length > 0 && pastedOver(meta), removedNames })
+    await onSave({ ...data, allAmericans })
     onClose()
+  }
+
+  const savedList = () => {
+    const yearData = currentDynasty?.allAmericansByYear?.[currentYear] || {}
+    return (variant === 'preseason' ? yearData.allAmericansPreseason : yearData.allAmericans) || []
   }
 
   // A paste that yields no honorees never silently replaces a saved list.
   const confirmEmptyImport = async (list) => {
     if (list?.length) return true
-    const yearData = currentDynasty?.allAmericansByYear?.[currentYear] || {}
-    const saved = (variant === 'preseason' ? yearData.allAmericansPreseason : yearData.allAmericans) || []
+    const saved = savedList()
     if (!saved.length) {
       throw new Error("No players found in that paste, so nothing was saved. Paste the AI's whole reply and try again.")
     }

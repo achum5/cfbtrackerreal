@@ -183,7 +183,8 @@ export default function Awards() {
 
   const handleAwardsSave = async (rawAwards) => {
     const year = displayYear
-    const awards = preserveHeismanVideo(rawAwards, (currentDynasty.awardsByYear || {})[year])
+    const previous = currentDynasty.awardsByYear?.[year]
+    const awards = preserveHeismanVideo(rawAwards, previous)
     const entries = Object.entries(awards).map(([awardKey, data]) => ({
       ...stripVideoUrl(data),
       award: awardKey,
@@ -195,7 +196,8 @@ export default function Awards() {
       'awards',
       entries,
       year,
-      []
+      [],
+      { replaces: previous }
     )
 
     if (result.needsConfirmation && result.confirmations?.length > 0) {

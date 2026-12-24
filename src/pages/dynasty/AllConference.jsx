@@ -9,6 +9,7 @@ import { TEAMS, resolveTid, getCurrentTeamAbbr, getGameTeamInfo } from '../../da
 import { conferenceTeams, getAllConferences } from '../../data/conferenceTeams'
 import { getConferenceLogo } from '../../data/conferenceLogos'
 import AllConferenceModal from '../../components/AllConferenceModal'
+import { mergeAllConference } from '../../utils/honorLists'
 import { mergePreseasonForConference, isSeasonFinished } from '../../utils/preseasonHonors'
 import { HonorPlayerTile, SchoolLeaderboard } from '../../components/HonorsUI'
 import { normalizePlayerName } from '../../utils/playerMatching'
@@ -284,7 +285,7 @@ function AllConference() {
     navigate(`${pathPrefix}/all-conference/${displayYear}/${encodeConference(conf)}`)
   }
 
-  const handleAllConferenceSave = async (data) => {
+  const handleAllConferenceSave = async (imported, { pasted = false, removedNames } = {}) => {
     const year = displayYear
 
     // Preseason picks are PREDICTIONS. The page reads them from a separate
@@ -301,7 +302,7 @@ function AllConference() {
     if (isPreseasonView) {
       const merged = mergePreseasonForConference(
         existingYearData.allConferencePreseason,
-        data.allConference || [],
+        imported.allConference || [],
         (entry) => entryConference(entry, year) === displayConference,
       )
       await updateDynasty(currentDynasty.id, {
@@ -309,6 +310,9 @@ function AllConference() {
       })
       return
     }
+
+    const data = mergeAllConference(existingYearData, imported, { pasted, removedNames })
+    const previous = existingYearData.allConference || []
 
     // Save the list before linking honorees to player records, so a failure
     // while linking can't lose it.
@@ -320,8 +324,8 @@ function AllConference() {
       }
     })
 
-    if (data.allConference && data.allConference.length > 0) {
-      const acEntries = data.allConference.map(entry => ({
+    if (data.allConference?.length > 0 || previous.length > 0) {
+      const acEntries = (data.allConference || []).map(entry => ({
         ...entry,
         name: entry.player,
         honorCategory: 'allConference'
@@ -340,7 +344,8 @@ function AllConference() {
         'allConference',
         acEntries,
         year,
-        []
+        [],
+        { replaces: previous }
       )
 
       if (result.needsConfirmation && result.confirmations?.length > 0) {

@@ -88,6 +88,7 @@ import { calculateRecruitingClassScore, formatRecruitingClassScore, flattenClass
 import { normalizeLeavingReason } from '../../utils/leavingReason'
 import { findRosterPlayerByName } from '../../utils/playerMatching'
 import { splitBowlWeek1Games, splitBowlWeek2Games } from '../../utils/bowlEntry'
+import { mergeAllConference } from '../../utils/honorLists'
 import { requireMatches, splitUnlisted, targetsNotOurs, unmatchedNamesMessage } from '../../utils/importRows'
 import { mergeTitleRows } from '../../api/confChamps'
 import { buildPlayersLeavingSave } from '../../api/playersLeaving'
@@ -1537,7 +1538,8 @@ function Dashboard() {
     const year = currentDynasty.currentYear
     // Keep a saved Heisman presentation video across a re-save that didn't
     // mention one (Google-sheet sync). The modal's own field always does.
-    const awards = preserveHeismanVideo(rawAwards, (currentDynasty.awardsByYear || {})[year])
+    const previous = currentDynasty.awardsByYear?.[year]
+    const awards = preserveHeismanVideo(rawAwards, previous)
 
     // Save the awards first, then link the winners to player records (see
     // askHonorTransfers). The honors saves write only their own season (a dot
@@ -1560,7 +1562,8 @@ function Dashboard() {
       'awards',
       entries,
       year,
-      [] // No transfer decisions yet
+      [], // No transfer decisions yet
+      { replaces: previous }
     )
     askHonorTransfers('awards', entries, year, result)
   }
@@ -1599,8 +1602,9 @@ function Dashboard() {
       }
     })
 
-    if (data.allAmericans && data.allAmericans.length > 0) {
-      const aaEntries = data.allAmericans.map(entry => ({
+    const previous = existingYearData.allAmericans || []
+    if (data.allAmericans?.length > 0 || previous.length > 0) {
+      const aaEntries = (data.allAmericans || []).map(entry => ({
         ...entry,
         name: entry.player,
         honorCategory: 'allAmericans'
@@ -1611,19 +1615,21 @@ function Dashboard() {
         'allAmericans',
         aaEntries,
         year,
-        []
+        [],
+        { replaces: previous }
       )
       askHonorTransfers('allAmericans', aaEntries, year, result)
     }
   }
 
   // Handle All-Conference data save with player matching
-  const handleAllConferenceSave = async (data) => {
+  const handleAllConferenceSave = async (imported, { pasted = false, removedNames } = {}) => {
     const year = currentDynasty.currentYear
 
     // Save the list first (already grouped by conference), then link the
     // honorees (see askHonorTransfers).
     const existingYearData = currentDynasty.allAmericansByYear?.[year] || {}
+    const data = mergeAllConference(existingYearData, imported, { pasted, removedNames })
     await updateDynasty(currentDynasty.id, {
       [`allAmericansByYear.${year}`]: {
         ...existingYearData,
@@ -1632,8 +1638,9 @@ function Dashboard() {
       }
     })
 
-    if (data.allConference && data.allConference.length > 0) {
-      const acEntries = data.allConference.map(entry => ({
+    const previous = existingYearData.allConference || []
+    if (data.allConference?.length > 0 || previous.length > 0) {
+      const acEntries = (data.allConference || []).map(entry => ({
         ...entry,
         name: entry.player,
         honorCategory: 'allConference'
@@ -1644,7 +1651,8 @@ function Dashboard() {
         'allConference',
         acEntries,
         year,
-        []
+        [],
+        { replaces: previous }
       )
       askHonorTransfers('allConference', acEntries, year, result)
     }
