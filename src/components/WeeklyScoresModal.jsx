@@ -24,7 +24,7 @@ import { getCurrentTeamTid, getTeamNameLabel, getTeamNameOptions, getTidFromAbbr
 import { getModalColors } from '../utils/colorUtils'
 import { buildAIPrompt } from '../utils/aiPrompt'
 import SheetLoadingHint from './SheetLoadingHint'
-import { getCustomConferencesForYear, currentPollSlot, RANK_SLOT, FULL_POLL_MIN } from '../context/DynastyContext'
+import { getCustomConferencesForYear, currentPollSlot, isGamePlayed, RANK_SLOT, FULL_POLL_MIN } from '../context/DynastyContext'
 import { conferenceTeams as DEFAULT_CONFERENCE_TEAMS } from '../data/conferenceTeams'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { splitTsv, splitLooseLine } from '../utils/tsvParse'
@@ -826,11 +826,13 @@ Don't just glance at this list. Physically execute each check on your draft.
       const awayAbbr = getTeamNameLabel(teams, aTid) || teams[aTid]?.abbr || ''
       const homeScore = homeIsTeam1 ? g.team1Score : g.team2Score
       const awayScore = homeIsTeam1 ? g.team2Score : g.team1Score
+      const played = isGamePlayed(g)
       out.push({
         homeTeam: homeAbbr,
         awayTeam: awayAbbr,
-        homeScore: typeof homeScore === 'number' ? homeScore : null,
-        awayScore: typeof awayScore === 'number' ? awayScore : null,
+        // A game not played yet is stored 0-0; saving that would make it a tie.
+        homeScore: played && typeof homeScore === 'number' ? homeScore : null,
+        awayScore: played && typeof awayScore === 'number' ? awayScore : null,
         homeRank: rankOf(Number(hTid)),
         awayRank: rankOf(Number(aTid)),
         neutral: isNeutral,

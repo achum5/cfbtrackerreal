@@ -150,6 +150,7 @@ import { CFB27_TEAM_ABBRS } from '../data/cfb27TeamAbbrs'
 import { CFB27_CONFERENCES } from '../data/cfb27Conferences'
 import { CFB27_NIL_BUDGETS } from '../data/cfb27NilBudgets'
 import { normalizeAwardName, COACH_AWARD_KEYS } from '../utils/playerHeal'
+import { hasScores, isDoubledSlot, resolveSlotSides } from '../utils/cfpBracketEdit'
 import { getFirstRoundSlotId, getSlotIdFromBowlName, getCFPGameId, CFP_BRACKET_SLOTS, DEFAULT_BOWL_CONFIG, getBowlForSlot, CFP_BRACKET_FLOW, getBracketFlowConfig } from '../data/cfpConstants'
 import { migrateDynastyToEditors, needsEditorsMigration, getMemberTeams, snapshotAllMembersForYear, getCoachNameForUid, canManageMembers, getMemberPhoto, setMemberPhotoValue, claimDynasty } from '../data/leagueModel'
 import { migrateDynastyToCoaches, makeCoach, deriveMemberTeamsIndex, getCoaches, getCoachesControlledBy, getCurrentTeamsForControlledCoaches, getActiveCoachForTeam, setCoachSeason, carryForwardControlledCoaches, applyStaffMovesToCoaches, syncCoordinatorCoachesForTeamYear, assignCoachToRole, deriveCoachingStaffNames, reconcileOwnerCoachWithSeasonRecord, coachWithNewJob } from '../data/coachModel'
@@ -640,15 +641,22 @@ export function createOrUpdateCFPGameShells(existingGames, seedsWithTid, year, b
     if (existing) {
       // Update existing shell - preserve scores and propagated teams
       const existingGame = existing.game
+      const has = (tid) => sameTid(existingGame.team1Tid, tid) || sameTid(existingGame.team2Tid, tid)
+      // The seeds decide the first round and each quarterfinal's bye team, but
+      // only until the game has scores: those belong to the teams they were
+      // entered with, in the order they were entered in. A matchup that is
+      // already right keeps its order too.
+      const seedsChanged = !hasScores(existingGame) && (
+        config.round === 'first_round' ? !(has(team1Tid) && has(team2Tid))
+          : config.round === 'quarterfinal' && team1Tid != null && !has(team1Tid)
+      )
+      const [side1, side2] = seedsChanged
+        ? [team1Tid ?? existingGame.team1Tid ?? null, team2Tid ?? existingGame.team2Tid ?? null]
+        : resolveSlotSides(existingGame, [{ team: team1Tid }, { team: team2Tid }])
       games[existing.index] = {
         ...existingGame,
-        // For FR/QF: set teams from seeds. For SF/NC: only set if we have data AND existing is null
-        team1Tid: (config.round === 'first_round' || config.round === 'quarterfinal')
-          ? (team1Tid ?? existingGame.team1Tid)
-          : (existingGame.team1Tid ?? team1Tid),  // Preserve propagated teams for SF/NC
-        team2Tid: (config.round === 'first_round')
-          ? (team2Tid ?? existingGame.team2Tid)
-          : (existingGame.team2Tid ?? team2Tid),  // Preserve propagated teams
+        team1Tid: side1,
+        team2Tid: side2,
         // Preserve scores if already entered
         team1Score: existingGame.team1Score,
         team2Score: existingGame.team2Score,
@@ -684,6 +692,29 @@ export function createOrUpdateCFPGameShells(existingGames, seedsWithTid, year, b
 
   console.log('[createCFPGameShells] Total shells after creation:', games.filter(g => g.cfpSlot && Number(g.year) === Number(year)).length)
   return games
+}
+
+/**
+ * A season's bracket put back in order from its seeds: missing slots created,
+ * and entered winners sent on to unplayed games that lack a team. Returns
+ * `games` itself when the bracket needs nothing.
+ */
+export function rebuildCFPBracket(games, seedsWithTid, year, bowlConfig = null) {
+  const slots = (list) => (list || []).filter(g => g?.cfpSlot && Number(g.year) === Number(year))
+  const saved = slots(games)
+  const validTid = (tid) => tid === null || typeof tid === 'number'
+  const waitsForWinner = saved.some(g => g.cfpRound === 'first_round' && hasScores(g)) &&
+    saved.some(g => g.cfpRound === 'quarterfinal' && (g.team1Tid == null) !== (g.team2Tid == null))
+  if (saved.length >= 11 && !waitsForWinner && !saved.some(isDoubledSlot) &&
+      saved.every(g => validTid(g.team1Tid) && validTid(g.team2Tid))) return games
+
+  let next = createOrUpdateCFPGameShells(games || [], seedsWithTid, year, bowlConfig)
+  for (const round of ['first_round', 'quarterfinal', 'semifinal']) {
+    for (const g of slots(next).filter(g => g.cfpRound === round && hasScores(g))) {
+      next = propagateCFPWinner(next, g, { onlyEmpty: round !== 'first_round' })
+    }
+  }
+  return next
 }
 
 /**
@@ -815,9 +846,10 @@ export function upsertGames(games, changed) {
  *
  * @param {Array} games - Current games array
  * @param {Object} savedGame - The game that was just saved with scores
+ * @param {boolean} options.onlyEmpty - Fill an empty side, never replace a team
  * @returns {Array} Updated games array with winner propagated
  */
-export function propagateCFPWinner(games, savedGame) {
+export function propagateCFPWinner(games, savedGame, { onlyEmpty = false } = {}) {
   const { cfpSlot } = savedGame
   if (!cfpSlot) {
     console.warn('[propagateCFPWinner] No cfpSlot on saved game, cannot propagate')
@@ -933,7 +965,22 @@ export function propagateCFPWinner(games, savedGame) {
   // A 0-0 shell is not a result (see the tie check above).
   const updatedGames = [...games]
   const existingShell = updatedGames[targetIndex]
-  const slotKey = feedsPosition === 'team1' ? 'team1Tid' : 'team2Tid'
+  const acrossKey = feedsPosition === 'team1' ? 'team2Tid' : 'team1Tid'
+  if (sameTid(existingShell[acrossKey], winnerTid)) return games // already there, on the other side
+  // The next game can hold its teams in either order (the bracket editor and
+  // the Bowl Week 2 grid save them as listed), so when this winner's usual side
+  // holds the team it plays, it belongs on the other one.
+  const comesFromAcross = (tid) => {
+    if (tid == null) return false
+    const inGame = (g) => sameTid(g.team1Tid, tid) || sameTid(g.team2Tid, tid)
+    const sameYear = games.filter(g => g?.cfpSlot && Number(g.year) === Number(year))
+    if (nextSlotId.startsWith('cfpqf')) return !sameYear.some(g => g.cfpSlot.startsWith('cfpfr') && inGame(g))
+    const sibling = CFP_BRACKET_SLOTS[nextSlotId].feedsFrom.find(slot => slot !== cfpSlot)
+    return sameYear.some(g => g.cfpSlot === sibling && inGame(g))
+  }
+  let slotKey = feedsPosition === 'team1' ? 'team1Tid' : 'team2Tid'
+  if (comesFromAcross(existingShell[slotKey]) && !comesFromAcross(existingShell[acrossKey])) slotKey = acrossKey
+  if (onlyEmpty && existingShell[slotKey] != null) return games
   const targetPlayed = existingShell.team1Score != null && existingShell.team2Score != null &&
     Number(existingShell.team1Score) !== Number(existingShell.team2Score)
   if (targetPlayed && existingShell[slotKey] != null && Number(existingShell[slotKey]) !== Number(winnerTid)) {
@@ -944,8 +991,7 @@ export function propagateCFPWinner(games, savedGame) {
     ...existingShell,
     // Ensure cfpSlot is set (might be missing on legacy data)
     cfpSlot: nextSlotId,
-    // Set winner at the correct position based on explicit feedsPosition
-    [feedsPosition === 'team1' ? 'team1Tid' : 'team2Tid']: winnerTid,
+    [slotKey]: winnerTid,
   }
 
   console.log(`[propagateCFPWinner] Updated ${nextSlotId} shell:`, {
@@ -992,12 +1038,17 @@ export function resolveCfpSlotForGame(dynasty, game) {
   const idMatch = typeof game.id === 'string' && game.id.match(/^(cfp(?:fr|qf|sf)\d|cfpnc)-\d+$/)
   if (idMatch && idMatch[1].startsWith(prefix)) return idMatch[1]
   if (prefix === 'cfpnc') return 'cfpnc'
-  if (game.bowlName) {
-    const byBowl = getSlotIdFromBowlName(game.bowlName)
+  const seeds = dynasty?.cfpSeedsByYear?.[game.year] ?? dynasty?.cfpSeedsByYear?.[String(game.year)] ?? []
+  // The playoff bowls rotate, so the usual bowl-to-slot list only holds for a
+  // season with no bowl assignments of its own. With them, the seeds decide.
+  const bowlConfig = dynasty?.cfpBowlConfigByYear?.[game.year]
+  if (game.bowlName && !(bowlConfig && seeds.length > 0)) {
+    const byBowl = bowlConfig
+      ? Object.keys(CFP_BRACKET_SLOTS).find(id => id.startsWith(prefix) && getBowlForSlot(id, bowlConfig) === game.bowlName)
+      : getSlotIdFromBowlName(game.bowlName)
     if (byBowl && byBowl.startsWith(prefix)) return byBowl
   }
 
-  const seeds = dynasty?.cfpSeedsByYear?.[game.year] ?? dynasty?.cfpSeedsByYear?.[String(game.year)] ?? []
   const seedOf = (tid) => {
     if (tid == null) return null
     const entry = seeds.find(s => s && s.tid != null && Number(s.tid) === Number(tid))
@@ -1032,6 +1083,25 @@ export function resolveCfpSlotForGame(dynasty, game) {
     }
   }
   return null
+}
+
+/**
+ * Where the saved record of a conference title game, bowl or playoff game sits
+ * in dynasty.games, or -1. By its teams, bowl or bracket slot, never by season
+ * alone: every conference has a title game, and there are dozens of bowls.
+ */
+export function findPostseasonGameIndex(dynasty, game) {
+  const type = detectGameType(game)
+  const slot = resolveCfpSlotForGame(dynasty, game)
+  const sameTeams = (g) =>
+    (sameTid(g.team1Tid, game.team1Tid) && sameTid(g.team2Tid, game.team2Tid)) ||
+    (sameTid(g.team1Tid, game.team2Tid) && sameTid(g.team2Tid, game.team1Tid))
+  return (dynasty?.games || []).findIndex(g =>
+    g && Number(g.year) === Number(game.year) && detectGameType(g) === type && (
+      sameTeams(g) ||
+      (type === GAME_TYPES.BOWL && !!game.bowlName && g.bowlName === game.bowlName) ||
+      (slot != null && resolveCfpSlotForGame(dynasty, g) === slot)
+    ))
 }
 
 /**
@@ -2245,10 +2315,23 @@ export function buildByTeamYearUpdates(structureName, dynasty, tidOrAbbr, year, 
 }
 
 /**
+ * The record typed for a team's season (Edit Team with "Update automatically"
+ * off), or null. Older versions kept calculated records in the same place; those
+ * carry conference numbers, which a typed one never has.
+ */
+export function getManualTeamRecord(dynasty, tid, year) {
+  const byYear = dynasty?.teams?.[tid]?.byYear
+  const record = (byYear?.[year] ?? byYear?.[String(year)])?.teamRecord
+  if (record?.wins == null || record.losses == null) return null
+  return record.manual || record.confWins === undefined ? record : null
+}
+
+/**
  * Get the team record (single source of truth)
  * Priority:
- * 1. Calculate from actual games (if team has games in games[])
- * 2. Fall back to stored records (from conference standings, useful when switching teams)
+ * 1. A record the user typed for the season
+ * 2. Calculate from actual games (if team has games in games[])
+ * 3. Fall back to stored records (from conference standings, useful when switching teams)
  * @param {Object} dynasty - Dynasty object
  * @param {number|string} tidOrAbbr - Team ID or abbreviation
  * @param {number} year - Year
@@ -2328,18 +2411,17 @@ export function getTeamRecord(dynasty, tidOrAbbr, year) {
   // computed from actual game rows); stored wins when it covers more
   // games. Calc with zero games and no stored record returns the
   // empty calc (downstream consumers expect 0-0 for unseen teams).
-  if (calcGames >= storedGames && calcGames > 0) {
-    return calculatedRecord
+  const useCalculated = !bestStored || (calcGames >= storedGames && calcGames > 0)
+  const { confWins, confLosses } = useCalculated ? calculatedRecord : bestStored
+
+  // A typed record is the user's own correction. One saved before `manual` was
+  // recorded may be a mid-season number the logged games have since passed.
+  const manual = getManualTeamRecord(dynasty, tid, year)
+  if (manual && (manual.manual || manual.wins + manual.losses >= calcGames)) {
+    return { wins: manual.wins, losses: manual.losses, confWins, confLosses }
   }
-  if (bestStored) {
-    return {
-      wins: bestStored.wins,
-      losses: bestStored.losses,
-      confWins: bestStored.confWins,
-      confLosses: bestStored.confLosses,
-    }
-  }
-  return calculatedRecord
+  if (useCalculated) return calculatedRecord
+  return { wins: bestStored.wins, losses: bestStored.losses, confWins, confLosses }
 }
 
 /**
@@ -2916,6 +2998,21 @@ export function applyGameRanksToTeams(dynasty, game) {
   if (t2 != null && r2 != null && !conflictsWithPoll(t2, r2)) writeRank(t2, game.year, weekKey, r2)
 
   return teamsCopy
+}
+
+/** The same as updateDynasty paths, for the ranks the save actually changes. */
+export function gameRankUpdates(dynasty, game) {
+  const week = rankSlotForGame(game)
+  const teams = applyGameRanksToTeams(dynasty, game)
+  const rankOf = (map, tid) => map?.[tid]?.byYear?.[game.year]?.rankByWeek?.[week]
+  const updates = {}
+  for (const tid of [game?.team1Tid, game?.team2Tid]) {
+    const rank = tid == null ? undefined : rankOf(teams, tid)
+    if (rank !== undefined && rank !== rankOf(dynasty?.teams, tid)) {
+      updates[`teams.${tid}.byYear.${game.year}.rankByWeek.${week}`] = rank
+    }
+  }
+  return updates
 }
 
 /**
@@ -3809,6 +3906,58 @@ export function buildRecordUpdatePayload(dynasty, tid, year) {
   Object.assign(updates, buildByTeamYearUpdates('teamCalculatedRecordByTeamYear', dynasty, tid, year, recordPayload))
 
   return updates
+}
+
+/**
+ * Saved-record updates for the teams whose games in `gone` (old game records)
+ * no longer stand in `nextGames`. The saved copy of a record outlives its game
+ * otherwise, and wins because it covers more games.
+ *
+ * A saved record with MORE games than were logged came from entered standings,
+ * for a team whose games aren't all in the app. It stays as it is.
+ */
+export function recordUpdatesForRemovedGames(dynasty, gone, nextGames) {
+  const next = { ...dynasty, games: nextGames }
+  const total = (r) => (r?.wins || 0) + (r?.losses || 0)
+  const teamSeasons = new Map()
+  for (const g of gone || []) {
+    for (const tid of [g?.team1Tid, g?.team2Tid]) {
+      if (tid != null && g.year != null) teamSeasons.set(`${tid}|${g.year}`, [Number(tid), Number(g.year)])
+    }
+  }
+  const updates = {}
+  for (const [tid, year] of teamSeasons.values()) {
+    const logged = total(calculateTeamRecordFromGames(dynasty, tid, year))
+    const isCopy = (saved) => total(saved) > 0 && total(saved) <= logged
+    if (isCopy(dynasty.teams?.[tid]?.byYear?.[year]?.record)) {
+      Object.assign(updates, buildRecordUpdatePayload(next, tid, year))
+    }
+    // Where older versions kept it (a typed record has no conference numbers).
+    const older = lookupByTeamYear(dynasty.teamRecordsByTeamYear, dynasty, tid, year)
+    if (older?.confWins !== undefined && !older.manual && isCopy(older)) {
+      const { wins, losses, confWins, confLosses } = calculateTeamRecordFromGames(next, tid, year)
+      Object.assign(updates, buildByTeamYearUpdates('teamRecordsByTeamYear', dynasty, tid, year, { wins, losses, confWins, confLosses }))
+    }
+  }
+  return updates
+}
+
+/**
+ * `games` without `removed`. A playoff game takes the winner it sent on with
+ * it, unless that next game has been played. Returns { games, changed }, the
+ * second being the next-round games that need saving.
+ */
+export function withoutGame(games, removed) {
+  const rest = (games || []).filter(g => String(g?.id) !== String(removed.id))
+  const nextSlot = CFP_BRACKET_SLOTS[removed.cfpSlot]?.feedsInto
+  const nextGame = nextSlot && rest.find(g => g?.cfpSlot === nextSlot && Number(g.year) === Number(removed.year))
+  if (!nextGame || hasScores(nextGame) || !hasScores(removed)) return { games: rest, changed: [] }
+  const lead = Number(removed.team1Score) - Number(removed.team2Score)
+  const winner = lead === 0 ? null : lead > 0 ? removed.team1Tid : removed.team2Tid
+  const side = ['team1Tid', 'team2Tid'].find(key => sameTid(nextGame[key], winner))
+  if (!side) return { games: rest, changed: [] }
+  const changed = [{ ...nextGame, [side]: null }]
+  return { games: upsertGames(rest, changed), changed }
 }
 
 /**
@@ -8281,10 +8430,18 @@ export function DynastyProvider({ children }) {
     return getDynastyGames(dynasty)
   }
 
-  // After a targeted cloud write: put the written games into the latest state.
-  const patchSavedGames = (dynastyId, savedGames) => {
+  // After a targeted cloud write: put the written games (and any other `fields`
+  // written with them) into the latest state. Never write a dynasty read before
+  // the save back whole: that undoes everything else the save stored.
+  const patchSavedGames = (dynastyId, savedGames, { removedIds = [], fields = {} } = {}) => {
+    const removed = new Set(removedIds.map(String))
     const patch = (d) => (d && String(d.id) === String(dynastyId)
-      ? { ...d, games: upsertGames(d.games, savedGames), lastModified: Date.now() }
+      ? {
+          ...d,
+          ...fields,
+          games: upsertGames((d.games || []).filter(g => !removed.has(String(g?.id))), savedGames),
+          lastModified: Date.now(),
+        }
       : d)
     setDynasties(prev => prev.map(patch))
     setCurrentDynasty(patch)
@@ -13835,7 +13992,7 @@ export function DynastyProvider({ children }) {
 
     // Check if game already exists
     // PRIORITY 1: Match by ID (most reliable, especially for CFP games with multiple per year)
-    // PRIORITY 2: Match by type+year (fallback for games without explicit ID)
+    // PRIORITY 2: Match by season, type and teams (or bracket slot)
     let existingGameIndex = -1
     let foundById = false // Track if we found the game by ID (to prevent ID override)
 
@@ -13848,58 +14005,9 @@ export function DynastyProvider({ children }) {
       }
     }
 
-    // If not found by ID, fall back to type+year matching
-    // Special handling for CC games, bowl games, and CFP games
     if (existingGameIndex === -1) {
-      if (cleanGameData.isConferenceChampionship) {
-        existingGameIndex = dynasty.games?.findIndex(
-          g => g.isConferenceChampionship && Number(g.year) === Number(cleanGameData.year)
-        )
-      } else if (cleanGameData.isBowlGame) {
-        existingGameIndex = dynasty.games?.findIndex(
-          g => g.isBowlGame && Number(g.year) === Number(cleanGameData.year)
-        )
-      } else if (cleanGameData.isCFPFirstRound) {
-        // For CFP First Round, also match by cfpSlot or seed pair
-        existingGameIndex = dynasty.games?.findIndex(
-          g => g.isCFPFirstRound && Number(g.year) === Number(cleanGameData.year) &&
-               (g.cfpSlot === cleanGameData.cfpSlot ||
-                (g.seed1 === cleanGameData.seed1 && g.seed2 === cleanGameData.seed2))
-        )
-        // Fallback: any first round game for this year if no slot match
-        if (existingGameIndex === -1) {
-          existingGameIndex = dynasty.games?.findIndex(
-            g => g.isCFPFirstRound && Number(g.year) === Number(cleanGameData.year)
-          )
-        }
-      } else if (cleanGameData.isCFPQuarterfinal) {
-        // For CFP QF, match by cfpSlot or bowlName (4 QF games per year)
-        existingGameIndex = dynasty.games?.findIndex(
-          g => g.isCFPQuarterfinal && Number(g.year) === Number(cleanGameData.year) &&
-               (g.cfpSlot === cleanGameData.cfpSlot || g.bowlName === cleanGameData.bowlName)
-        )
-        // Fallback: any QF game for this year if no slot match
-        if (existingGameIndex === -1) {
-          existingGameIndex = dynasty.games?.findIndex(
-            g => g.isCFPQuarterfinal && Number(g.year) === Number(cleanGameData.year)
-          )
-        }
-      } else if (cleanGameData.isCFPSemifinal) {
-        // For CFP SF, match by cfpSlot or bowlName (2 SF games per year)
-        existingGameIndex = dynasty.games?.findIndex(
-          g => g.isCFPSemifinal && Number(g.year) === Number(cleanGameData.year) &&
-               (g.cfpSlot === cleanGameData.cfpSlot || g.bowlName === cleanGameData.bowlName)
-        )
-        // Fallback: any SF game for this year if no slot match
-        if (existingGameIndex === -1) {
-          existingGameIndex = dynasty.games?.findIndex(
-            g => g.isCFPSemifinal && Number(g.year) === Number(cleanGameData.year)
-          )
-        }
-      } else if (cleanGameData.isCFPChampionship) {
-        existingGameIndex = dynasty.games?.findIndex(
-          g => g.isCFPChampionship && Number(g.year) === Number(cleanGameData.year)
-        )
+      if (cleanGameData.gameType !== GAME_TYPES.REGULAR) {
+        existingGameIndex = findPostseasonGameIndex(dynasty, cleanGameData)
       } else {
         // Regular games: match by year + week + team-pair (either order).
         // Without a team-pair check, multiple non-user games in the same week
@@ -14115,9 +14223,8 @@ export function DynastyProvider({ children }) {
     // Sync per-team-per-week ranks. User games store entering rank
     // directly; CPU games' stored rank is the EA-screenshot post-game
     // rank, which equals each team's entering-next-week rank.
-    if (typeof game.team1Rank === 'number' || typeof game.team2Rank === 'number') {
-      updates.teams = applyGameRanksToTeams(dynasty, game)
-    }
+    const rankUpdates = gameRankUpdates(dynasty, game)
+    Object.assign(updates, rankUpdates)
 
     // Determine if we need to process box score stats
     const hasBoxScoreToProcess = cleanGameData.boxScore && !isCPUGame
@@ -14188,17 +14295,9 @@ export function DynastyProvider({ children }) {
         await settleOrProceed(saveGameToSubcollection(dynastyId, game), 10000, `addGame(${dynastyId})`)
         lastGamesUpdateTimestampRef.current = Date.now()
         console.log(`[addGame] Single game saved successfully: ${game.id}`)
+        if (Object.keys(rankUpdates).length > 0) await updateDynasty(dynastyId, rankUpdates)
 
-        // Update local React state
-        const updatedDynasty = { ...dynasty, games: updatedGames, lastModified: Date.now() }
-
-        setDynasties(prev => prev.map(d =>
-          String(d.id) === String(dynastyId) ? updatedDynasty : d
-        ))
-
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        patchSavedGames(dynastyId, [game])
 
         return game
       } catch (error) {
@@ -14233,24 +14332,12 @@ export function DynastyProvider({ children }) {
         lastGamesUpdateTimestampRef.current = Date.now()
         lastPlayersUpdateTimestampRef.current = Date.now()
 
-        // Update local React state with the FULL updated arrays so the
-        // UI reflects the new player stats immediately (the in-memory
-        // updatedPlayers has the unchanged-by-reference + the changed
+        if (Object.keys(rankUpdates).length > 0) await updateDynasty(dynastyId, rankUpdates)
+
+        // The FULL updated players array, so the UI reflects the new stats
+        // immediately (it has the unchanged-by-reference + the changed
         // mutations both).
-        const updatedDynasty = {
-          ...dynasty,
-          games: updatedGames,
-          players: updates.players,
-          lastModified: Date.now(),
-        }
-
-        setDynasties(prev => prev.map(d =>
-          String(d.id) === String(dynastyId) ? updatedDynasty : d
-        ))
-
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        patchSavedGames(dynastyId, [game], { fields: { players: updates.players } })
 
         return game
       } catch (error) {
@@ -14323,13 +14410,7 @@ export function DynastyProvider({ children }) {
       }
     }
 
-    // Per-team-per-week rank update from this game's stored ranks.
-    // Same EA-shift rule: user games' rank → rankByWeek[gameWeek];
-    // CPU games' rank → rankByWeek[gameWeek + 1].
-    let teamsUpdate = null
-    if (typeof gameData.team1Rank === 'number' || typeof gameData.team2Rank === 'number') {
-      teamsUpdate = applyGameRanksToTeams(dynasty, gameData)
-    }
+    const otherUpdates = { ...recordUpdates, ...gameRankUpdates(dynasty, gameData) }
 
     // OPTIMIZED PATH: Cloud storage - save all games in ONE batch + record updates
     if (isCloudStorage) {
@@ -14363,26 +14444,15 @@ export function DynastyProvider({ children }) {
 
         // Update dynasty document with ONLY record updates (not games array)
         // This is the key optimization - we don't rewrite all 261 games
-        const cloudUpdates = { ...recordUpdates }
-        if (teamsUpdate) cloudUpdates.teams = teamsUpdate
-        if (Object.keys(cloudUpdates).length > 0) {
-          console.log('[updateGame] Updating dynasty with record updates only:', Object.keys(cloudUpdates))
-          await updateDynasty(dynastyId, cloudUpdates, { skipGamesSubcollection: true })
+        if (Object.keys(otherUpdates).length > 0) {
+          console.log('[updateGame] Updating dynasty with record updates only:', Object.keys(otherUpdates))
+          await updateDynasty(dynastyId, otherUpdates, { skipGamesSubcollection: true })
         }
 
         // Re-stamp now that writes are durable.
         lastGamesUpdateTimestampRef.current = Date.now()
 
-        // Update local React state
-        const updatedDynasty = { ...dynasty, games: updatedGames, lastModified: Date.now() }
-
-        setDynasties(prev => prev.map(d =>
-          String(d.id) === String(dynastyId) ? updatedDynasty : d
-        ))
-
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        patchSavedGames(dynastyId, gamesToSave)
 
         console.log(`[updateGame] SUCCESS: Saved ${gamesToSave.length} game(s) in 1 batch with ${Object.keys(recordUpdates).length} record fields`)
         return gameData
@@ -14408,11 +14478,10 @@ export function DynastyProvider({ children }) {
           if (fullPropGame) fallbackGames.push(fullPropGame)
         }
         await settleOrProceed(saveWeeklyGamesChanges(dynastyId, fallbackGames, []), 10000, `updateGame:fallback(${dynastyId})`)
-        const cloudUpdates = { ...recordUpdates }
-        if (teamsUpdate) cloudUpdates.teams = teamsUpdate
-        if (Object.keys(cloudUpdates).length > 0) {
-          await updateDynasty(dynastyId, cloudUpdates, { skipGamesSubcollection: true })
+        if (Object.keys(otherUpdates).length > 0) {
+          await updateDynasty(dynastyId, otherUpdates, { skipGamesSubcollection: true })
         }
+        patchSavedGames(dynastyId, fallbackGames)
       } catch (retryError) {
         console.error('[updateGame] Cloud fallback also failed:', retryError)
         throw retryError
@@ -14420,9 +14489,7 @@ export function DynastyProvider({ children }) {
     } else {
       // Local storage: full-array batch update (safe for IndexedDB, no orphan risk)
       console.log(`[updateGame] Local storage: batch update via updateDynasty`)
-      const batchUpdates = { games: updatedGames, ...recordUpdates }
-      if (teamsUpdate) batchUpdates.teams = teamsUpdate
-      await updateDynasty(dynastyId, batchUpdates)
+      await updateDynasty(dynastyId, { games: updatedGames, ...otherUpdates })
     }
 
     return gameData
@@ -14636,7 +14703,8 @@ export function DynastyProvider({ children }) {
     const target = games.find(g => String(g.id) === String(gameId))
     if (!target) throw new Error(`deleteGame: game ${gameId} not found`)
 
-    const updatedGames = games.filter(g => String(g.id) !== String(gameId))
+    const { games: updatedGames, changed: nextRoundGames } = withoutGame(games, target)
+    const recordUpdates = recordUpdatesForRemovedGames(dynasty, [target], updatedGames)
 
     const isCloud = dynasty.storageType === 'cloud'
 
@@ -14651,6 +14719,7 @@ export function DynastyProvider({ children }) {
         lastGamesUpdateDynastyIdRef.current = dynastyId
 
         await deleteGameFromSubcollection(dynastyId, gameId)
+        await saveWeeklyGamesChanges(dynastyId, nextRoundGames, [])
 
         // Local state — optimistic and immediate. Same shape the
         // addGame fast path uses.
@@ -14665,9 +14734,10 @@ export function DynastyProvider({ children }) {
         console.error('[deleteGame] Fast-path delete failed, falling back to full updateDynasty:', err)
         await updateDynasty(dynastyId, { games: updatedGames })
       }
+      if (Object.keys(recordUpdates).length > 0) await updateDynasty(dynastyId, recordUpdates)
     } else {
       // Local-storage path: write through updateDynasty.
-      await updateDynasty(dynastyId, { games: updatedGames })
+      await updateDynasty(dynastyId, { games: updatedGames, ...recordUpdates })
     }
 
     const playersBefore = dynasty.players || []
@@ -14720,11 +14790,7 @@ export function DynastyProvider({ children }) {
 
         await settleOrProceed(saveGameToSubcollection(dynastyId, updatedGame), 10000, `patchGameFields(${dynastyId})`)
 
-        const updatedDynasty = { ...dynasty, games: updatedGames, lastModified: Date.now() }
-        setDynasties(prev => prev.map(d => String(d.id) === String(dynastyId) ? updatedDynasty : d))
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        patchSavedGames(dynastyId, [updatedGame])
         return updatedGame
       } catch (error) {
         console.error('[patchGameFields] Single-game write failed, falling back to batch:', error)
@@ -14826,6 +14892,10 @@ export function DynastyProvider({ children }) {
     const dynasty = await findDynastyById(dynastyId)
     if (!dynasty) return
 
+    const deletedIds = new Set(gameIdsToDelete.map(String))
+    const recordUpdates = recordUpdatesForRemovedGames(
+      dynasty, (dynasty.games || []).filter(g => deletedIds.has(String(g?.id))), localGamesArray)
+
     const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
     const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
 
@@ -14838,15 +14908,12 @@ export function DynastyProvider({ children }) {
 
         await settleOrProceed(saveWeeklyGamesChanges(dynastyId, gamesToSet, gameIdsToDelete), 10000, `saveGameSetChanges(${dynastyId})`)
 
-        if (extraUpdates && Object.keys(extraUpdates).length > 0) {
-          await updateDynasty(dynastyId, extraUpdates, { skipGamesSubcollection: true })
+        const otherUpdates = { ...extraUpdates, ...recordUpdates }
+        if (Object.keys(otherUpdates).length > 0) {
+          await updateDynasty(dynastyId, otherUpdates, { skipGamesSubcollection: true })
         }
 
-        const updatedDynasty = { ...dynasty, ...extraUpdates, games: localGamesArray, lastModified: Date.now() }
-        setDynasties(prev => prev.map(d => String(d.id) === String(dynastyId) ? updatedDynasty : d))
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        patchSavedGames(dynastyId, gamesToSet, { removedIds: gameIdsToDelete, fields: extraUpdates })
         lastGamesUpdateTimestampRef.current = Date.now()
         return
       } catch (error) {
@@ -14855,7 +14922,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Local-storage / fallback: full updateDynasty.
-    await updateDynasty(dynastyId, { games: localGamesArray, ...extraUpdates })
+    await updateDynasty(dynastyId, { games: localGamesArray, ...extraUpdates, ...recordUpdates })
   }
 
   // Save a week's worth of CPU/league-wide regular-season game records.
@@ -14892,34 +14959,31 @@ export function DynastyProvider({ children }) {
       if (!g.team1Tid || !g.team2Tid) continue
       const lo = Math.min(Number(g.team1Tid), Number(g.team2Tid))
       const hi = Math.max(Number(g.team1Tid), Number(g.team2Tid))
-      existingByPair.set(`${lo}-${hi}`, g)
+      // Saved twice: the finished one is the one to keep.
+      const other = existingByPair.get(`${lo}-${hi}`)
+      if (!isGamePlayed(other) || isGamePlayed(g)) existingByPair.set(`${lo}-${hi}`, g)
     }
 
     const isUserGameWithScores = (g) => {
       if (!g) return false
       if (Number(g.team1Tid) !== userTid && Number(g.team2Tid) !== userTid) return false
-      return typeof g.team1Score === 'number' && typeof g.team2Score === 'number'
+      // A scheduled game is stored 0-0, so numbers alone don't mean a score.
+      return isGamePlayed(g) && g.team1Score != null && g.team2Score != null
     }
 
     // Custom conferences for isConferenceGame inference
     const customConferences = getCustomConferencesForYear(dynasty, yearNum)
 
-    // Detect conference-championship matchups already on file. The
-    // dedicated CC entry flow is the source of truth for those games —
-    // an import that would clobber them with a "regular" gameType row
-    // breaks every page that filters by isConferenceChampionship. We
-    // index by sorted tid pair scoped to the year (CCs aren't tied to
-    // a specific week in the dynasty data) so the same pair anywhere
-    // in the year wins over the import.
-    const existingCCByPair = new Map()
+    // Conference title games already on file, by sorted tid pair. They come from
+    // their own entry flow and are the source of truth: an import must not turn
+    // one into a "regular" game, or save its result a second time as one.
+    const isTitleGame = (g) => !!g?.isConferenceChampionship || g?.gameType === GAME_TYPES.CONFERENCE_CHAMPIONSHIP
+    const titleGameByPair = new Map()
     for (const g of existingGames) {
-      if (!g) continue
-      if (Number(g.year) !== yearNum) continue
-      if (!g.isConferenceChampionship && g.gameType !== GAME_TYPES.CONFERENCE_CHAMPIONSHIP) continue
-      if (!g.team1Tid || !g.team2Tid) continue
+      if (!isTitleGame(g) || Number(g.year) !== yearNum || !g.team1Tid || !g.team2Tid) continue
       const lo = Math.min(Number(g.team1Tid), Number(g.team2Tid))
       const hi = Math.max(Number(g.team1Tid), Number(g.team2Tid))
-      existingCCByPair.set(`${lo}-${hi}`, g)
+      titleGameByPair.set(`${lo}-${hi}`, g)
     }
 
     // Conference championship games come EXCLUSIVELY through the
@@ -14935,14 +14999,18 @@ export function DynastyProvider({ children }) {
 
     // Walk parsed rows, build a Map keyed by sorted-tid pair so duplicates collapse
     const newByPair = new Map()
-    // Poll ranks pasted on the user's OWN game row. The user's game is entered
-    // via its own flow, so we skip creating/replacing it below — but the ranks
-    // on that row are still part of the CURRENT poll the screenshot shows.
-    // Captured here so the rank pass writes them to rankByWeek[currentWeek] too;
-    // without this the user's team rank is silently dropped and the user's team
-    // goes missing from the Top 25 after a weekly-scores save.
-    const userGameRankRows = []
+    // Matchups in this paste whose saved game stays exactly as it is: the user's
+    // OWN finished game (it has its own entry flow), title games, rows without
+    // scores. The poll ranks on those rows are still part of the CURRENT poll the
+    // screenshot shows, so the rank pass writes them to rankByWeek[currentWeek];
+    // without this the user's team goes missing from the Top 25 after a save.
+    const keptPairs = new Set()
+    const keptRankRows = []
     const validPollRank = (r) => (typeof r === 'number' && r >= 1 && r <= 25) ? r : null
+    const keepSavedGame = (key, row) => {
+      keptPairs.add(key)
+      keptRankRows.push({ homeTid: Number(row.homeTid), awayTid: Number(row.awayTid), homeRank: validPollRank(row.homeRank), awayRank: validPollRank(row.awayRank) })
+    }
     for (const row of weeklyGames) {
       const homeTid = Number(row.homeTid)
       const awayTid = Number(row.awayTid)
@@ -14952,17 +15020,23 @@ export function DynastyProvider({ children }) {
       // matchups exist before they're played. Rows where only one side parsed
       // stay skipped (malformed).
       const isScheduleRow = row.homeScore == null && row.awayScore == null
-      if (!isScheduleRow && (typeof row.homeScore !== 'number' || typeof row.awayScore !== 'number')) continue
-
       const lo = Math.min(homeTid, awayTid)
       const hi = Math.max(homeTid, awayTid)
       const key = `${lo}-${hi}`
+      const existing = existingByPair.get(key)
+      if (!isScheduleRow && (typeof row.homeScore !== 'number' || typeof row.awayScore !== 'number')) {
+        keepSavedGame(key, row)
+        continue
+      }
 
       if (isScheduleRow) {
         // Additive only: never touch a matchup that already has ANY game on
         // file (played or scheduled) — the schedule paste fills gaps, it
         // doesn't rewrite games.
-        if (existingByPair.get(key) || existingCCByPair.has(key)) continue
+        if (existing || titleGameByPair.has(key)) {
+          keepSavedGame(key, row)
+          continue
+        }
         const schedHomeAbbr = getAbbrFromTid(dynasty.teams, homeTid) || row.homeTeam
         const schedAwayAbbr = getAbbrFromTid(dynasty.teams, awayTid) || row.awayTeam
         const schedHomeConf = schedHomeAbbr ? getTeamConference(schedHomeAbbr, customConferences) : null
@@ -14993,34 +15067,43 @@ export function DynastyProvider({ children }) {
 
       // Preserve user-team games that already have scores — but keep the poll
       // ranks pasted on that row so the rank pass can still record them.
-      const existing = existingByPair.get(key)
       if (isUserGameWithScores(existing)) {
-        userGameRankRows.push({ homeTid, awayTid, homeRank: validPollRank(row.homeRank), awayRank: validPollRank(row.awayRank) })
+        keepSavedGame(key, row)
         continue
       }
 
-      // Use HOME as team1 so home/away orientation is preserved
-      const team1Tid = homeTid
-      const team2Tid = awayTid
-      const team1Score = row.homeScore
-      const team2Score = row.awayScore
-      const homeTeamTid = row.neutral ? null : homeTid
+      // HOME is team1, unless the saved game has the teams the other way round:
+      // its quarter scores and team details are stored by side, not by team.
+      const reversed = Number(existing?.team1Tid) === awayTid
+      const [team1Tid, team2Tid] = reversed ? [awayTid, homeTid] : [homeTid, awayTid]
+      const [team1Score, team2Score] = reversed ? [row.awayScore, row.homeScore] : [row.homeScore, row.awayScore]
+      // The user's own scheduled game stays theirs: same site, same source.
+      const isOwnGame = !!existing && (homeTid === userTid || awayTid === userTid)
+      const homeTeamTid = isOwnGame && existing.homeTeamTid !== undefined
+        ? existing.homeTeamTid
+        : row.neutral ? null : homeTid
       const winnerTid = team1Score === team2Score
         ? null
         : (team1Score > team2Score ? team1Tid : team2Tid)
 
       // Infer conference matchup so confWins/confLosses update too
-      const homeAbbr = getAbbrFromTid(dynasty.teams, team1Tid) || row.homeTeam
-      const awayAbbr = getAbbrFromTid(dynasty.teams, team2Tid) || row.awayTeam
+      const homeAbbr = getAbbrFromTid(dynasty.teams, homeTid) || row.homeTeam
+      const awayAbbr = getAbbrFromTid(dynasty.teams, awayTid) || row.awayTeam
       const homeConf = homeAbbr ? getTeamConference(homeAbbr, customConferences) : null
       const awayConf = awayAbbr ? getTeamConference(awayAbbr, customConferences) : null
       const isConferenceGame = !!(homeConf && awayConf && homeConf === awayConf)
 
-      // If a conference championship game already exists for this
-      // matchup (entered through the dedicated CC flow), skip the
-      // weekly-scores row entirely — the existing record is the
-      // source of truth and gets updated via that flow, not this one.
-      if (existingCCByPair.has(key)) continue
+      // Skip a row that is the pair's title game: one filed under this week
+      // number, or the same result again. Two teams that met for the title can
+      // also have played in this week, and that game is saved as usual.
+      const titleGame = titleGameByPair.get(key)
+      const titleScore = (tid) => Number(Number(titleGame.team1Tid) === tid ? titleGame.team1Score : titleGame.team2Score)
+      const isTitleResult = !existing && titleGame &&
+        titleScore(homeTid) === row.homeScore && titleScore(awayTid) === row.awayScore
+      if (isTitleGame(existing) || isTitleResult) {
+        keepSavedGame(key, row)
+        continue
+      }
 
       // Otherwise, promote rows that match the CC signature so they
       // land with the correct gameType and isConferenceChampionship
@@ -15028,7 +15111,7 @@ export function DynastyProvider({ children }) {
       // downstream pages (CC History, CFP auto-bid logic, etc.).
       const isConfChampImport = isConferenceChampionshipCandidate(homeConf, awayConf, row.neutral, lo, hi)
 
-      // Ranks: column A = home (team1), column D = away (team2).
+      // Ranks: column A = home, column D = away.
       // These represent each team's rank for the user's CURRENT
       // dynasty week — that's what CFB26 shows in the schedule
       // view at all times, regardless of which past week the user
@@ -15042,24 +15125,13 @@ export function DynastyProvider({ children }) {
       const homeCurrentWeekRank = (typeof homeRankRaw === 'number' && homeRankRaw >= 1 && homeRankRaw <= 25) ? homeRankRaw : null
       const awayCurrentWeekRank = (typeof awayRankRaw === 'number' && awayRankRaw >= 1 && awayRankRaw <= 25) ? awayRankRaw : null
 
+      // Older games also carry the result as text, which the new score replaces.
+      const { winner: _winner, result: _result, teamScore: _teamScore, opponentScore: _opponentScore, ...savedDetails } = existing || {}
+
       newByPair.set(key, {
-        // PRESERVE user-added data attached to the prior record for this
-        // matchup. The weekly-scores save rebuilds the game object from the
-        // parsed sheet; without this, re-entering a week's scores wiped
-        // everything a user had layered onto these games — photo tags,
-        // uploaded photos, the score graphic, the box score, the AI recap.
-        // Spread these FIRST so the fresh score/rank/tid fields below win.
-        ...(existing ? {
-          ...(existing.photoTags ? { photoTags: existing.photoTags } : {}),
-          ...(Array.isArray(existing.photos) && existing.photos.length ? { photos: existing.photos } : {}),
-          ...(existing.scoreGraphic ? { scoreGraphic: existing.scoreGraphic } : {}),
-          ...(existing.scoreGraphics ? { scoreGraphics: existing.scoreGraphics } : {}),
-          ...(existing.scoreGraphicShown ? { scoreGraphicShown: existing.scoreGraphicShown } : {}),
-          ...(existing.boxScore ? { boxScore: existing.boxScore } : {}),
-          ...(existing.aiRecap ? { aiRecap: existing.aiRecap } : {}),
-          ...(existing.gameNote ? { gameNote: existing.gameNote } : {}),
-          ...(Array.isArray(existing.links) && existing.links.length ? { links: existing.links } : {}),
-        } : {}),
+        // Everything else saved on this game (box score, quarters, notes,
+        // photos, recap) stays; the paste only has the fields below.
+        ...savedDetails,
         id: existing?.id || idForGame(homeTid, awayTid),
         year: yearNum,
         week: weekNum,
@@ -15068,19 +15140,19 @@ export function DynastyProvider({ children }) {
         team2Tid,
         team1Score,
         team2Score,
-        team1Rank: null, // filled below from rankByWeek[weekNum]
-        team2Rank: null,
+        team1Rank: existing?.team1Rank ?? null, // filled below from rankByWeek[weekNum]
+        team2Rank: existing?.team2Rank ?? null,
         homeTeamTid,
         winnerTid,
         isConferenceGame,
         ...(isConfChampImport ? { isConferenceChampionship: true, conference: homeConf } : {}),
         isPlayed: true,
-        source: 'weekly-scores',
+        ...(isOwnGame ? {} : { source: 'weekly-scores' }),
         // Stash the user-entered current-week ranks so the rank
         // pass below can write them to rankByWeek[currentWeek].
         // Stripped from the saved record before it lands.
-        _team1CurrentWeekRank: homeCurrentWeekRank,
-        _team2CurrentWeekRank: awayCurrentWeekRank,
+        _team1CurrentWeekRank: reversed ? awayCurrentWeekRank : homeCurrentWeekRank,
+        _team2CurrentWeekRank: reversed ? homeCurrentWeekRank : awayCurrentWeekRank,
         createdAt: existing?.createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       })
@@ -15134,10 +15206,13 @@ export function DynastyProvider({ children }) {
       if (!g) return false
       if (Number(g.year) !== yearNum || Number(g.week) !== weekNum) return true
       if (!g.team1Tid || !g.team2Tid) return true
-      // Always keep user-team games (they have their own entry path)
-      if (Number(g.team1Tid) === userTid || Number(g.team2Tid) === userTid) return true
       const lo = Math.min(Number(g.team1Tid), Number(g.team2Tid))
       const hi = Math.max(Number(g.team1Tid), Number(g.team2Tid))
+      const inNewSet = newByPair.has(`${lo}-${hi}`)
+      if (keptPairs.has(`${lo}-${hi}`) && !inNewSet) return true
+      // Keep user-team games (they have their own entry path) unless this
+      // paste brought the score of one that had none.
+      if (!inNewSet && (Number(g.team1Tid) === userTid || Number(g.team2Tid) === userTid)) return true
       // Drop only previously-weekly-scores entries that aren't in the new set;
       // and drop ones in the new set so the new version takes their place
       if (g.source === 'weekly-scores') {
@@ -15145,7 +15220,6 @@ export function DynastyProvider({ children }) {
         return false
       }
       // Keep non-weekly entries (e.g. shells from schedule flow)
-      const inNewSet = newByPair.has(`${lo}-${hi}`)
       if (inNewSet && g.id) droppedWeeklyIds.push(g.id)
       return !inNewSet
     })
@@ -15195,11 +15269,8 @@ export function DynastyProvider({ children }) {
         enterRank(g.team1Tid, g._team1CurrentWeekRank)
         enterRank(g.team2Tid, g._team2CurrentWeekRank)
       }
-      // (1a-user) The user's own game is excluded from newGamesArr (it has its
-      // own entry flow), but its row's poll ranks still belong in the current
-      // poll — otherwise the user's team is missing from the Top 25 after a
-      // weekly-scores save (this is the "my team's rank spot went blank" bug).
-      for (const r of userGameRankRows) {
+      // (1a-kept) Rows whose saved game stayed as it is.
+      for (const r of keptRankRows) {
         enterRank(r.homeTid, r.homeRank)
         enterRank(r.awayTid, r.awayRank)
       }
@@ -15249,12 +15320,16 @@ export function DynastyProvider({ children }) {
     // which we already wrote to rankByWeek[currentWeek] in step (1).
     // For the Wk N game record we want the historical entering-Wk N rank
     // — that was set on the prior save when the user was in dynasty Wk N.
+    // With no poll stored for that week, the game keeps the ranks it had.
+    const hasPoll = (weekNum === currentWeek && enteredRanks.size > 0) ||
+      getRankPollIndex({ teams: teamsCopy }, yearNum).full.has(weekNum)
+    const rankAtGame = (tid, saved) => readRankByWeek(tid, weekNum) ?? (hasPoll ? null : saved)
     const rankedGamesArr = newGamesArr.map(g => {
       const { _team1CurrentWeekRank: _t1, _team2CurrentWeekRank: _t2, ...rest } = g
       return {
         ...rest,
-        team1Rank: readRankByWeek(g.team1Tid, weekNum),
-        team2Rank: readRankByWeek(g.team2Tid, weekNum),
+        team1Rank: rankAtGame(g.team1Tid, g.team1Rank),
+        team2Rank: rankAtGame(g.team2Tid, g.team2Rank),
       }
     })
 
@@ -15299,9 +15374,9 @@ export function DynastyProvider({ children }) {
         lastGamesUpdateDynastyIdRef.current = dynastyId
 
         // Step 1: targeted batch write for the changed games.
-        // newGamesArr = inserts/replaces this save produced.
+        // rankedGamesArr = inserts/replaces this save produced.
         // droppedWeeklyIds = stale rows being replaced or removed.
-        await settleOrProceed(saveWeeklyGamesChanges(dynastyId, newGamesArr, droppedWeeklyIds), 10000, `saveWeeklyScores(${dynastyId})`)
+        await settleOrProceed(saveWeeklyGamesChanges(dynastyId, rankedGamesArr, droppedWeeklyIds), 10000, `saveWeeklyScores(${dynastyId})`)
 
         // Step 2: persist non-games fields via updateDynasty with
         // skipGamesSubcollection=true so the slow full-rewrite is
@@ -15336,23 +15411,8 @@ export function DynastyProvider({ children }) {
           weeklyScoresEntered: updatedTracker,
         }, { skipGamesSubcollection: true })
 
-        // Step 3: sync local React state with the full updatedGames
-        // array we already computed.
-        const updatedDynasty = {
-          ...dynasty,
-          games: updatedGames,
-          teams: teamsCopy,
-          weeklyScoresEntered: updatedTracker,
-          lastModified: Date.now(),
-        }
-
-        setDynasties(prev => prev.map(d =>
-          String(d.id) === String(dynastyId) ? updatedDynasty : d
-        ))
-
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        // Step 3: put the games into local React state (step 2 did the rest).
+        patchSavedGames(dynastyId, rankedGamesArr, { removedIds: droppedWeeklyIds })
 
         lastGamesUpdateTimestampRef.current = Date.now()
         return newGamesArr
@@ -15370,19 +15430,7 @@ export function DynastyProvider({ children }) {
             teams: teamsCopy,
             weeklyScoresEntered: updatedTracker,
           }, { skipGamesSubcollection: true })
-          const updatedDynasty = {
-            ...dynasty,
-            games: updatedGames,
-            teams: teamsCopy,
-            weeklyScoresEntered: updatedTracker,
-            lastModified: Date.now(),
-          }
-          setDynasties(prev => prev.map(d =>
-            String(d.id) === String(dynastyId) ? updatedDynasty : d
-          ))
-          if (String(currentDynasty?.id) === String(dynastyId)) {
-            setCurrentDynasty(updatedDynasty)
-          }
+          patchSavedGames(dynastyId, rankedGamesArr, { removedIds: droppedWeeklyIds })
           return newGamesArr
         } catch (retryError) {
           console.error('[saveWeeklyScores] Cloud retry also failed:', retryError)
@@ -15639,19 +15687,23 @@ export function DynastyProvider({ children }) {
 
       const gameId = existingShell?.id || (slotId ? getCFPGameId(slotId, year) : `cfp-${roundType}-${year}-${Date.now()}`)
 
+      // Keep the order of the teams on a game that already has them: its quarter
+      // scores and team details are stored by side, not by team.
+      const reversed = sameTid(existingShell?.team1Tid, team2Tid) && sameTid(existingShell?.team2Tid, team1Tid)
+
       // UNIFIED FORMAT: Use tid-based fields only
       const unifiedGame = {
         id: gameId,
         year: Number(year),
         gameType: roundType,
-        team1Tid,
-        team2Tid,
-        team1Score,
-        team2Score,
+        team1Tid: reversed ? team2Tid : team1Tid,
+        team2Tid: reversed ? team1Tid : team2Tid,
+        team1Score: reversed ? team2Score : team1Score,
+        team2Score: reversed ? team1Score : team2Score,
         homeTeamTid: null, // CFP games are neutral site
         winnerTid,
-        seed1: gameData.seed1,
-        seed2: gameData.seed2,
+        seed1: reversed ? gameData.seed2 : gameData.seed1,
+        seed2: reversed ? gameData.seed1 : gameData.seed2,
         bowlName: gameData.bowlName,
         cfpSlot: slotId, // For shell system
         cfpRound: roundType === GAME_TYPES.CFP_FIRST_ROUND ? 'first_round' :
@@ -18450,6 +18502,9 @@ export function DynastyProvider({ children }) {
     // than only ever appending new records.
     const diff = computeScheduleDiff(dynasty, schedule, tid, year)
     const allGames = applyScheduleDiff(dynasty.games || [], diff)
+    const replacedIds = new Set([...diff.toRemove, ...diff.toUpdate].map(x => x.gameId))
+    const recordUpdates = recordUpdatesForRemovedGames(
+      dynasty, (dynasty.games || []).filter(g => replacedIds.has(g.id)), allGames)
 
     // Use updatedSchedule (with gameIds + opponentTid + isBye) instead of raw schedule
     const scheduleToSave = diff.updatedSchedule
@@ -18540,7 +18595,7 @@ export function DynastyProvider({ children }) {
       }
     }
 
-    await updateDynasty(dynastyId, scheduleUpdates)
+    await updateDynasty(dynastyId, { ...scheduleUpdates, ...recordUpdates })
   }
 
   const saveRoster = async (dynastyId, players, options = {}) => {
@@ -19219,7 +19274,7 @@ export function DynastyProvider({ children }) {
     if (info.clearRecord === true || (info.wins !== undefined && info.losses !== undefined)) {
       const existingRecords = dynasty.teamRecordsByTeamYear || {}
       const teamRecords = existingRecords[teamAbbr] || {}
-      const recordData = info.clearRecord === true ? null : { wins: info.wins, losses: info.losses }
+      const recordData = info.clearRecord === true ? null : { wins: info.wins, losses: info.losses, manual: true }
 
       if (useLocalStorage) {
         // NEW tid-based byYear structure
@@ -19249,7 +19304,8 @@ export function DynastyProvider({ children }) {
           [teamAbbr]: {
             ...teamRecords,
             [year]: recordData
-          }
+          },
+          ...(tid ? { [tid]: { ...(existingRecords[tid] || {}), [year]: recordData } } : {})
         }
       } else {
         // Firestore dot notation. Dual-write tid + abbr keys (rename-safe).

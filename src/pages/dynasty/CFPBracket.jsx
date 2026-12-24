@@ -8,6 +8,7 @@ import { getTeamLogo, stripMascotFromName } from '../../data/teams'
 import { teamAbbreviations } from '../../data/teamAbbreviations'
 import { TEAMS, resolveTid, getCurrentTeamAbbr, getGameTeamInfo } from '../../data/teamRegistry'
 import { getBowlLogo } from '../../data/bowlGames'
+import { findSlotGameIndex, resolveSlotSides, seedsFromBracketGames } from '../../utils/cfpBracketEdit'
 import { getCFPGameId, DEFAULT_BOWL_CONFIG, getBowlForSlot, getBowlForSeed, CFP_NY6_BOWLS } from '../../data/cfpConstants'
 import { InlineYearSelect } from '../../components/ui'
 import GameEntryModal from '../../components/GameEntryModal'
@@ -295,81 +296,14 @@ function CFPBracket() {
   // somehow but the bracket structure didn't), reconstruct the seed
   // list from the games' cfpSlot / team1Tid / team2Tid pairs.
   //
-  // First-round games hold seeds 5-12 directly (cfpSlot encodes the
-  // seed pair: cfpfr1 = 8 vs 9, cfpfr2 = 5 vs 12, cfpfr3 = 7 vs 10,
-  // cfpfr4 = 6 vs 11 — see DEFAULT_BOWL_CONFIG / CFP_BRACKET_FLOW).
-  // Quarterfinals hold the bye seeds (1-4) in the team1Tid slot.
-  //
   // This recovers visibility for past-year brackets in the case
   // where cfpSeedsByYear got wiped but the user's CFP game shells
   // are still on file. The user can then re-save the seeds via the
   // dedicated CFP entry flow if they want them stamped properly.
-  const reconstructedSeeds = useMemo(() => {
-    if (storedSeeds.length > 0) return null  // no need
-    const cfpGames = (currentDynasty.games || []).filter(g => {
-      if (!g) return false
-      if (Number(g.year) !== Number(displayYear)) return false
-      const t = detectGameType(g)
-      return t === GAME_TYPES.CFP_FIRST_ROUND
-        || t === GAME_TYPES.CFP_QUARTERFINAL
-        || t === GAME_TYPES.CFP_SEMIFINAL
-        || t === GAME_TYPES.CFP_CHAMPIONSHIP
-    })
-    if (cfpGames.length === 0) return null
-
-    // First round: cfpSlot encodes the seed pair.
-    const FIRST_ROUND_SEED_PAIRS = {
-      cfpfr1: { home: 8, away: 9 },
-      cfpfr2: { home: 5, away: 12 },
-      cfpfr3: { home: 7, away: 10 },
-      cfpfr4: { home: 6, away: 11 },
-    }
-    // Quarterfinals: cfpSlot identifies which bye seed (1-4) is
-    // team1. The away team is the first-round winner that fed in.
-    const QF_BYE_SEEDS = { cfpqf1: 1, cfpqf2: 4, cfpqf3: 3, cfpqf4: 2 }
-
-    const seedMap = new Map() // seed → { tid, team }
-    const setSeed = (seed, tid, abbr) => {
-      if (seed == null || (tid == null && !abbr)) return
-      if (!seedMap.has(seed)) {
-        seedMap.set(seed, {
-          seed,
-          tid: tid != null ? Number(tid) : null,
-          team: abbr || null,
-        })
-      }
-    }
-    for (const g of cfpGames) {
-      const slot = g.cfpSlot || ''
-      const t1Tid = g.team1Tid != null ? Number(g.team1Tid) : null
-      const t2Tid = g.team2Tid != null ? Number(g.team2Tid) : null
-      if (FIRST_ROUND_SEED_PAIRS[slot]) {
-        // First round — both teams are the seeds the slot encodes.
-        const pair = FIRST_ROUND_SEED_PAIRS[slot]
-        // homeTeamTid (or team1Tid as fallback) is the higher seed
-        // (lower number). Map by which side matches homeTeamTid.
-        const homeTid = g.homeTeamTid != null ? Number(g.homeTeamTid) : t1Tid
-        if (homeTid === t1Tid) {
-          setSeed(pair.home, t1Tid, g.team1)
-          setSeed(pair.away, t2Tid, g.team2)
-        } else if (homeTid === t2Tid) {
-          setSeed(pair.home, t2Tid, g.team2)
-          setSeed(pair.away, t1Tid, g.team1)
-        } else {
-          // No reliable home identifier — use team1 as home by convention.
-          setSeed(pair.home, t1Tid, g.team1)
-          setSeed(pair.away, t2Tid, g.team2)
-        }
-      } else if (QF_BYE_SEEDS[slot]) {
-        const byeSeed = QF_BYE_SEEDS[slot]
-        // team1 is the bye-seed team in QF games per the bracket
-        // construction convention.
-        setSeed(byeSeed, t1Tid, g.team1)
-      }
-    }
-    if (seedMap.size === 0) return null
-    return [...seedMap.values()].sort((a, b) => a.seed - b.seed)
-  }, [storedSeeds.length, currentDynasty.games, displayYear])
+  const reconstructedSeeds = useMemo(
+    () => (storedSeeds.length > 0 ? null : seedsFromBracketGames(currentDynasty.games, displayYear)),
+    [storedSeeds.length, currentDynasty.games, displayYear]
+  )
 
   // Final cfpSeeds list — prefer stored seeds, fall back to the
   // reconstruction from games if stored is empty but games exist.
@@ -886,6 +820,7 @@ function CFPBracket() {
   //   1. draft override — the user's explicit pick in this edit session
   //   2. the slot's OWN stored game team (stored order: team1 = top slot)
   //   3. auto-advance winner / seed default — ONLY for genuinely empty sides
+  // See resolveSlotSides.
   //
   // Preferring the stored game over auto-advance is critical: users log
   // playoff games directly and out of order, so a Semifinal/Championship can
@@ -902,44 +837,38 @@ function CFPBracket() {
       const s = existingScoreForTid(slotExistingGame(slot), tid)
       return (s === undefined || s === null) ? '' : s
     }
-    const winnerTidOf = (slot) => {
+    // What a scored slot sends to the next round: its winner (`team`) and the
+    // team it knocked out (`out`).
+    const feedFrom = (slot) => {
       const r = R[slot]
       if (!r || r.top.tid == null || r.bottom.tid == null) return null
       if (r.top.score === '' || r.bottom.score === '') return null
       const n1 = Number(r.top.score), n2 = Number(r.bottom.score)
       if (!Number.isFinite(n1) || !Number.isFinite(n2) || n1 === n2) return null
-      return n1 > n2 ? r.top.tid : r.bottom.tid
+      return n1 > n2 ? { team: r.top.tid, out: r.bottom.tid } : { team: r.bottom.tid, out: r.top.tid }
     }
-    // field is 'team1Tid' (top) or 'team2Tid' (bottom). Stored team wins over
-    // the fallback so recorded participants are never dropped.
-    const resolveSide = (slot, field, fallbackTid) => {
-      const d = dget(slot, field)
-      if (d !== undefined) return d
-      const g = slotExistingGame(slot)
-      const stored = g && g[field] != null ? Number(g[field]) : null
-      if (stored != null) return stored
-      return fallbackTid ?? null
-    }
-    const build = (slot, topFallback, botFallback) => {
-      const topTid = resolveSide(slot, 'team1Tid', topFallback)
-      const botTid = resolveSide(slot, 'team2Tid', botFallback)
+    const seedFeed = (seed) => ({ team: getTidBySeed(seed) })
+    const build = (slot, topFeed, bottomFeed) => {
+      const [topTid, botTid] = resolveSlotSides(
+        slotExistingGame(slot), [topFeed, bottomFeed], [dget(slot, 'team1Tid'), dget(slot, 'team2Tid')],
+      )
       R[slot] = {
-        top: { tid: topTid ?? null, score: sideScore(slot, topTid, 'team1Score') },
-        bottom: { tid: botTid ?? null, score: sideScore(slot, botTid, 'team2Score') },
+        top: { tid: topTid, score: sideScore(slot, topTid, 'team1Score') },
+        bottom: { tid: botTid, score: sideScore(slot, botTid, 'team2Score') },
       }
     }
     for (const slot of ['cfpfr1', 'cfpfr2', 'cfpfr3', 'cfpfr4']) {
       const p = FR_SEED_SIDES[slot]
-      build(slot, getTidBySeed(p.top), getTidBySeed(p.bottom))
+      build(slot, seedFeed(p.top), seedFeed(p.bottom))
     }
     for (const slot of ['cfpqf1', 'cfpqf2', 'cfpqf3', 'cfpqf4']) {
-      build(slot, winnerTidOf(QF_FEED_FR[slot]), getTidBySeed(QF_BYE_SEED[slot]))
+      build(slot, feedFrom(QF_FEED_FR[slot]), seedFeed(QF_BYE_SEED[slot]))
     }
     for (const slot of ['cfpsf1', 'cfpsf2']) {
       const f = SF_FEED_QF[slot]
-      build(slot, winnerTidOf(f.top), winnerTidOf(f.bottom))
+      build(slot, feedFrom(f.top), feedFrom(f.bottom))
     }
-    build('cfpnc', winnerTidOf('cfpsf1'), winnerTidOf('cfpsf2'))
+    build('cfpnc', feedFrom('cfpsf1'), feedFrom('cfpsf2'))
     return R
   }
   const resolvedBracket = resolveBracket()
@@ -1020,7 +949,10 @@ function CFPBracket() {
 
         const cls = slotClass(slot)
         const gameId = getCFPGameId(slot, displayYear)
-        const idx = existingGames.findIndex(g => g && (g.cfpSlot === slot || g.id === gameId))
+        const idx = findSlotGameIndex(existingGames, slot, displayYear)
+        // Projected teams are only a preview: save a slot of theirs once the
+        // user has filled something in there.
+        if (showProjection && idx < 0 && !draft[slot]) continue
         const base = idx >= 0 ? existingGames[idx] : {}
         const seed1 = getSeedByTid(t1)
         const seed2 = getSeedByTid(t2)
