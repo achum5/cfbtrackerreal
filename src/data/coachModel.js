@@ -356,6 +356,27 @@ export function applyCoachingStaffNames(teams, tid, year, names) {
   }
 }
 
+/**
+ * Rename a coach everywhere his name is kept: his own record, and the staff
+ * names of the seasons that still show the old one. Returns the updates to save.
+ */
+export function renameCoach(dynasty, cid, name) {
+  const coach = getCoaches(dynasty)[cid]
+  let teams = dynasty.teams
+  if (name && coach.name) {
+    for (const [year, record] of Object.entries(coach.byYear || {})) {
+      const field = ROLE_TO_NAME_FIELD[record?.role]
+      if (field && teams?.[record.teamTid]?.byYear?.[year]?.coachingStaff?.[field] === coach.name) {
+        teams = applyCoachingStaffNames(teams, record.teamTid, year, { [field]: name })
+      }
+    }
+  }
+  return {
+    coaches: upsertCoach(getCoaches(dynasty), { ...coach, name }),
+    ...(teams !== dynasty.teams ? { teams } : {}),
+  }
+}
+
 const normName = (n) => (n || '').trim().toLowerCase()
 
 // Forward-sync the OC/DC names a user just entered on a team-year's coaching

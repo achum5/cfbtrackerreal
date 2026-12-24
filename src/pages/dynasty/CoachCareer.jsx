@@ -22,7 +22,7 @@ import {
   ROLE_COMMISH,
   ROLE_COCOMMISH,
 } from '../../data/leagueModel'
-import { getCoaches, getCoachesControlledBy, synthOwnerCoachFromCoachTeamByYear } from '../../data/coachModel'
+import { getCoaches, getCoachesControlledBy, renameCoach, synthOwnerCoachFromCoachTeamByYear } from '../../data/coachModel'
 import ImageUpload from '../../components/ImageUpload'
 import { proxyImageUrl, resolvePortraitUrl } from '../../utils/imageProxy'
 import { mapCoachPortraitUrl } from '../../data/cfb27SaveImport'
@@ -788,11 +788,9 @@ export default function CoachCareer() {
   }
 
   const openNameModal = () => {
-    // Pre-fill with your real synced in-game name as a starting point when
-    // you've never set a manual label — same fallback used for the display
-    // name itself, so the edit box isn't just an empty field under a name
-    // that's clearly already known.
-    setNameDraft(getMemberLabel(currentDynasty, effectiveSelectedUid) || inGameCoachName || '')
+    // Pre-fill with the name the page shows, so the edit box isn't an empty
+    // field under a name that's clearly already known.
+    setNameDraft(selectedCoach?.name || getMemberLabel(currentDynasty, effectiveSelectedUid) || inGameCoachName || '')
     setShowNameModal(true)
   }
 
@@ -800,8 +798,15 @@ export default function CoachCareer() {
     if (savingName) return
     setSavingName(true)
     try {
-      const next = setMemberLabelValue(currentDynasty, effectiveSelectedUid, nameDraft)
-      await updateDynasty(currentDynasty.id, { memberLabels: next })
+      const name = nameDraft.trim()
+      // An owner's coach rebuilt from the season records has no saved coach yet.
+      const saved = getCoaches(currentDynasty)[effectiveSelectedCid]
+      const updates = saved ? renameCoach(currentDynasty, saved.cid, name) : {}
+      // The league label names the person, so it follows only their one coach.
+      if (getCoachesControlledBy(currentDynasty, effectiveSelectedUid).length <= 1) {
+        updates.memberLabels = setMemberLabelValue(currentDynasty, effectiveSelectedUid, name)
+      }
+      await updateDynasty(currentDynasty.id, updates)
       setShowNameModal(false)
     } catch (err) {
       console.error('Failed to save coach name', err)
@@ -1612,9 +1617,8 @@ export default function CoachCareer() {
         </div>
       </Modal>
 
-      {/* Coach name editor — sets dynasty.memberLabels[uid] (leagueModel.js),
-          the same "your display name" store used everywhere else a member's
-          name shows up. */}
+      {/* Coach name editor — the coach's own name, plus the member label used
+          everywhere else that person's name shows up. */}
       <Modal
         isOpen={showNameModal}
         onClose={() => setShowNameModal(false)}
