@@ -19,7 +19,6 @@ import {
   setMemberLabelValue,
   canManageMembers,
   getRole,
-  ROLE_COMMISH,
   ROLE_COCOMMISH,
 } from '../../data/leagueModel'
 import { getCoaches, getCoachesControlledBy, renameCoach, synthOwnerCoachFromCoachTeamByYear } from '../../data/coachModel'
@@ -52,14 +51,10 @@ const displayCoachPhotoUrl = (url, width) =>
   (url && url.includes('/cfb27-portraits/')) ? resolvePortraitUrl(url) : proxyImageUrl(url, width)
 import { isPcAutoDynasty } from '../../editions'
 import {
-  PageHero,
   EmptyState,
   Modal,
   Badge,
-  Stat,
   TeamLogo,
-  SectionHeader,
-  ScoreRow,
   GameResultRow,
 } from '../../components/ui'
 

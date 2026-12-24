@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from 'react'
-import { Link, useParams, useNavigate } from 'react-router-dom'
+import { useParams, useNavigate } from 'react-router-dom'
 import { isOpenTarget } from '../../utils/recruitingTargets'
 import { useDynasty, getCustomConferencesForYear, getTeamConferenceForDynasty } from '../../context/DynastyContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
@@ -20,7 +20,6 @@ import {
   Card,
   Button,
   EmptyState,
-  Tabs,
   InlineYearSelect,
 } from '../../components/ui'
 import withDynasty from '../../components/withDynasty'

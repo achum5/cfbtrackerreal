@@ -6,7 +6,7 @@ import { createPortal } from 'react-dom'
 import { Link, useParams, useNavigate, useLocation, useSearchParams } from 'react-router-dom'
 import { getTeamLogo, getTeamLogoByTid, getMascotName as getMascotNameFromTeams, stripMascotFromName } from '../../data/teams'
 import { teamAbbreviations } from '../../data/teamAbbreviations'
-import { TEAMS, resolveTid, getCurrentTeamAbbr, getGameTeamInfo, getColorsFromTid } from '../../data/teamRegistry'
+import { TEAMS, getCurrentTeamAbbr, getGameTeamInfo, getColorsFromTid } from '../../data/teamRegistry'
 import { getTeamColors } from '../../data/teamColors'
 import { composeTitle } from '../../utils/pageTitle'
 import { useDynasty, getUserGamePerspective, GAME_TYPES, getRecordAsOfGame, getTeamRatingsForYear, getCustomConferencesForYear, getTeamRankForWeek, isPlayerOnRoster, rankSlotForGame } from '../../context/DynastyContext'
@@ -27,7 +27,7 @@ import { getTeamConference } from '../../data/conferenceTeams'
 import { getContrastTextColor } from '../../utils/colorUtils'
 import { parseCFPGameId, getCFPRoundInfo, getCFPSlotDisplayName, getBowlForSlot, DEFAULT_BOWL_CONFIG } from '../../data/cfpConstants'
 import { STAT_TABS, STAT_TAB_ORDER } from '../../data/boxScoreConstants'
-import { canonicalBoxScore, getPlayerStatsForTid, getTeamStatsForTid, listPlayerStatsTids, hasAnyPlayerStats, hasAnyTeamStats, PLAYER_STAT_KEYS } from '../../utils/boxScoreHelpers'
+import { canonicalBoxScore, getPlayerStatsForTid, getTeamStatsForTid, hasAnyPlayerStats, hasAnyTeamStats } from '../../utils/boxScoreHelpers'
 import ScoringHighlightsModal from '../../components/ScoringHighlightsModal'
 import InlineScoringHighlights from '../../components/InlineScoringHighlights'
 import FormattedRecap from '../../components/FormattedRecap'
@@ -38,19 +38,9 @@ import { DEFAULT_SOCIAL_PLATFORM, getEffectiveCharacters } from '../../data/soci
 import { sortPlaysChronologically, collapsePatRowsIntoTDs, resolveScoringTeamTids, buildScorerTidResolver } from '../../utils/scoringPlayOrder'
 import { weekNumberLabel } from '../../utils/weekLabel'
 import {
-  PageHero,
-  Card,
   Button,
-  Badge,
-  Tabs,
-  ScoreRow,
-  Stat,
   EmptyState,
   LoadingState,
-  SectionHeader,
-  DataTable,
-  Modal,
-  Skeleton,
 } from '../../components/ui'
 
 // Map abbreviations to mascot names for logo lookup

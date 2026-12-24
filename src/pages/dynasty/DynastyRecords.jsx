@@ -9,7 +9,6 @@ import { getAbbrFromTeamName, getAbbrFromTid, getTidFromAbbr, getTeam } from '..
 import {
   PageHero,
   Card,
-  Badge,
   EmptyState,
   Tabs,
   Modal,

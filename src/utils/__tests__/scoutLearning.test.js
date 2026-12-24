@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { computeScoutScore, SCOUT_WEIGHTS } from '../scoutGrade'
-import { initialOvr, harvestScoutObservations, buildScoutCalibration, scoutCalibration } from '../scoutLearning'
+import { initialOvr, harvestScoutObservations, scoutCalibration } from '../scoutLearning'
 
 // Build a scouted+enrolled player whose initial OVR is (raw grade + delta).
 const enrolled = (o, delta = 0) => {

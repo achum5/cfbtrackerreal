@@ -10,7 +10,7 @@ import { canonicalizeRecommits, absorbRecommitDuplicates, recommitCycles, recomm
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { useTeamColors } from '../../hooks/useTeamColors'
 import { getContrastTextColor } from '../../utils/colorUtils'
-import { TEAMS, getTidFromAbbr } from '../../data/teamRegistry'
+import { TEAMS } from '../../data/teamRegistry'
 import { getTeamLogoByTid, getMascotName } from '../../data/teams'
 import { useToast } from '../../components/ui/Toast'
 import { Button, Card, EmptyState } from '../../components/ui'

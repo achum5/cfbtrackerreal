@@ -2,15 +2,12 @@ import { createContext, useContext, useState, useEffect, useRef } from 'react'
 import { useAuth } from './AuthContext'
 import { useToast } from '../components/ui/Toast'
 import {
-  getUserDynasties,
   subscribeToDynasties,
   subscribeToSharedDynasties,
   createDynasty as createDynastyInFirestore,
   updateDynasty as updateDynastyInFirestore,
-  deleteDynasty as deleteDynastyFromFirestore,
   deleteDynastyWithSubcollections,
   leaveDynasty as leaveDynastyInFirestore,
-  migrateLocalStorageData,
   getDynastyFromServer,
   // Subcollection functions
   getPlayersSubcollection,
@@ -94,7 +91,6 @@ import { runMigrations } from '../migrations'
 import { nextFreePid } from '../api/pids'
 import { rollOverRosterAtYearFlip, appendAutoGraduatedToLeavingStores, removeAutoGraduatedFromLeavingStores, advanceSeasonPlayers, revertRosterYearFlip } from '../api/seasonRollover'
 import { LAST_REGULAR_SEASON_WEEK } from '../utils/seasonCalendar'
-import { hasExhaustedEligibility } from '../utils/graduatingSeniors'
 import { isPendingRecruit } from '../utils/recruitStatus'
 import { indexedDBStorage, storageService } from '../services/storage'
 import { doc, updateDoc } from 'firebase/firestore'
@@ -106,30 +102,20 @@ import {
   TEAMS,
   initializeDynastyTeams,
   setTeambuilderTeam,
-  getTeam,
   getTidFromAbbr,
   getTidFromTeamName,
   getAbbrFromTeamName,
-  getTeamYear,
-  setTeamYear,
-  getTeamYearField,
-  setTeamYearField,
   migrateDynastyToTidStructure,
   getAbbrFromTid,
-  getNameFromTid,
   getCurrentTeamTid,
   getCurrentTeamAbbr,
   getOriginalTeamAbbr,
   // New user team system
   getUserTeamTid,
-  getPendingUserTeamTid,
-  setUserTeam,
   setPendingUserTeam,
   clearPendingUserTeam,
   applyPendingUserTeam,
   withOwnTeamFlag,
-  hasPendingJob,
-  getPendingJobInfo,
   addCareerEntry,
   isFCSPlaceholderAbbr,
   isFCSPlaceholderTid,
@@ -157,8 +143,8 @@ import { CFB27_NIL_BUDGETS } from '../data/cfb27NilBudgets'
 import { normalizeAwardName, COACH_AWARD_KEYS } from '../utils/playerHeal'
 import { hasScores, isDoubledSlot, resolveSlotSides } from '../utils/cfpBracketEdit'
 import { getFirstRoundSlotId, getSlotIdFromBowlName, getCFPGameId, CFP_BRACKET_SLOTS, DEFAULT_BOWL_CONFIG, getBowlForSlot, CFP_BRACKET_FLOW, getBracketFlowConfig } from '../data/cfpConstants'
-import { migrateDynastyToEditors, needsEditorsMigration, getMemberTeams, snapshotAllMembersForYear, getCoachNameForUid, canManageMembers, getMemberPhoto, setMemberPhotoValue, claimDynasty } from '../data/leagueModel'
-import { migrateDynastyToCoaches, makeCoach, deriveMemberTeamsIndex, getCoaches, getCoachesControlledBy, getCurrentTeamsForControlledCoaches, getActiveCoachForTeam, setCoachSeason, carryForwardControlledCoaches, applyStaffMovesToCoaches, syncCoordinatorCoachesForTeamYear, assignCoachToRole, deriveCoachingStaffNames, reconcileOwnerCoachWithSeasonRecord, coachWithNewJob } from '../data/coachModel'
+import { migrateDynastyToEditors, needsEditorsMigration, getMemberTeams, snapshotAllMembersForYear, getCoachNameForUid, canManageMembers, claimDynasty } from '../data/leagueModel'
+import { migrateDynastyToCoaches, makeCoach, deriveMemberTeamsIndex, getCoaches, getCoachesControlledBy, getCurrentTeamsForControlledCoaches, carryForwardControlledCoaches, applyStaffMovesToCoaches, syncCoordinatorCoachesForTeamYear, assignCoachToRole, deriveCoachingStaffNames, reconcileOwnerCoachWithSeasonRecord, coachWithNewJob } from '../data/coachModel'
 import { migrateTeamNameParts } from '../data/teams'
 import { isSameWeek, isSameYear } from '../utils/compareUtils'
 import { shapeTargetForDatabase } from '../utils/recruitAttributes'

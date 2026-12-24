@@ -4,7 +4,6 @@ import { useDynasty, getGamesByType, GAME_TYPES } from '../context/DynastyContex
 import { TEAMS, getGameTeamInfo, getTeamNameLabel, getTeamNameOptions, getTeamNameAliases } from '../data/teamRegistry'
 import { getTidFromTeamText } from '../data/teams'
 import { useToast } from './ui/Toast'
-import { DEFAULT_BOWL_CONFIG } from '../data/cfpConstants'
 import SheetModalHeader from './ui/SheetModalHeader'
 import LocalDataEntry from './ui/LocalDataEntry'
 import { buildAIPrompt } from '../utils/aiPrompt'

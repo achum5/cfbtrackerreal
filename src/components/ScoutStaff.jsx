@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { getAllStaffDataForDynasty, createStaffAccessor } from './staffDB';
+import { getAllStaffDataForDynasty } from './staffDB';
 import { uploadImage } from '../utils/imageUpload';
 import FrontPage from './ScoutStaffFrontPage';
 import PlayerDatabase from './PlayerDatabase';

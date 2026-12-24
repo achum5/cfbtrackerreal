@@ -1,5 +1,5 @@
 // Box Score Stats Tab Configurations
-import { TEAMS, getTidFromAbbr } from './teamRegistry'
+import { getTidFromAbbr } from './teamRegistry'
 
 export const STAT_TABS = {
   passing: {

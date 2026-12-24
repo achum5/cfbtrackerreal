@@ -1,4 +1,3 @@
-import { useEffect } from 'react'
 import { createPortal } from 'react-dom'
 import { getContrastTextColor } from '../utils/colorUtils'
 

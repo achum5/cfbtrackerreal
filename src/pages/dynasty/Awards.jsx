@@ -9,7 +9,7 @@ import { getTeamLogo, getMascotName as getMascotNameFromTeams, stripMascotFromNa
 import { getTeamColors } from '../../data/teamColors'
 import { readableTextOn } from '../../utils/colorUtils'
 import { AWARD_IMAGES } from '../../data/awardImages'
-import { TEAMS, resolveTid, getCurrentTeamAbbr, getTidFromAbbr } from '../../data/teamRegistry'
+import { TEAMS, resolveTid, getTidFromAbbr } from '../../data/teamRegistry'
 import AwardsModal from '../../components/AwardsModal'
 import { normalizePlayerName as normalizePlayerNameUtil } from '../../utils/playerMatching'
 import { preserveHeismanVideo, stripVideoUrl, normalizeVideoUrl, withHeismanVideoUrl } from '../../utils/heismanVideo'

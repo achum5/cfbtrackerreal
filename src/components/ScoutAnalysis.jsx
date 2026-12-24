@@ -6,10 +6,9 @@ import {
   useSensor, useSensors, pointerWithin, useDroppable, useDraggable,
 } from '@dnd-kit/core';
 import { createStaffAccessor } from './staffDB';
-import RecruitingPlanRow from './RecruitingPlanRow';
 import GemBustIcon from './GemBustIcon';
 import { PROFILES, POSITIONS } from './ThresholdLookup';
-import { archetypeBaseScore, normalizeArch, computeScore } from './archetypeWeights';
+import { normalizeArch, computeScore } from './archetypeWeights';
 import { recruitingPosLabel } from '../utils/recruitAttributes';
 import { isPlayerOnRoster, useDynasty } from '../context/DynastyContext';
 import { buildRevealedPool } from '../utils/devTraitLearning';

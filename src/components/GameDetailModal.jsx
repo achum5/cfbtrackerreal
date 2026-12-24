@@ -7,7 +7,6 @@ import { useDynasty, getUserGamePerspective, getRecordAsOfGame, getTeamConferenc
 import { TEAMS, resolveTid, getGameTeamInfo, getAbbrFromTeamName } from '../data/teamRegistry'
 import { getBowlLogo } from '../data/bowlLogos'
 import { getConferenceLogo } from '../data/conferenceLogos'
-import { getTeamConference } from '../data/conferenceTeams'
 
 export default function GameDetailModal({ isOpen, onClose, game, userTeam, teamColors, onEdit }) {
   const { currentDynasty } = useDynasty()

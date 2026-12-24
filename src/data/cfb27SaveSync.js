@@ -53,7 +53,6 @@ import {
   isConfTitleRow,
   mapSeasonInfo,
   mapPosition,
-  mapClass,
   mapHeight,
   mapWeight,
   mapState,

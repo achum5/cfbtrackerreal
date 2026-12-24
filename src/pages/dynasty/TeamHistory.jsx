@@ -1,6 +1,5 @@
 import { useState } from 'react'
-import { Link } from 'react-router-dom'
-import { useDynasty, getUserGamePerspective, GAME_TYPES } from '../../context/DynastyContext'
+import { useDynasty, getUserGamePerspective } from '../../context/DynastyContext'
 import { getGameTeamInfo, getCurrentTeamName } from '../../data/teamRegistry'
 import { getTeamLogo, getMascotName } from '../../data/teams'
 import { weekSortKey } from '../../utils/compareUtils'
@@ -10,7 +9,6 @@ import {
   Card,
   EmptyState,
   Modal,
-  Badge,
   Stat,
   SectionHeader,
   GameResultRow,

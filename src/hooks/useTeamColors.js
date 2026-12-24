@@ -1,6 +1,6 @@
 import { useEffect, useMemo } from 'react'
 import { getTeamColors } from '../data/teamColors'
-import { getCurrentTeamTid, getColorsFromTid, TEAMS } from '../data/teamRegistry'
+import { getCurrentTeamTid, getColorsFromTid } from '../data/teamRegistry'
 import { getContrastTextColor } from '../utils/colorUtils'
 
 /**

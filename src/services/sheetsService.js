@@ -1,7 +1,7 @@
 // Note: Firebase auth import removed - we use OAuth tokens from localStorage directly
 import { normalizeLeavingReason, LEAVING_REASONS as CANONICAL_LEAVING_REASONS } from '../utils/leavingReason'
 // This allows Google Sheets to work with free tier (IndexedDB) users who have signed in with Google
-import { teamAbbreviations, getTeamAbbreviationsList, getSelectableTeamsList, getSchedulableTeamsList } from '../data/teamAbbreviations'
+import { getSelectableTeamsList, getSchedulableTeamsList } from '../data/teamAbbreviations'
 import { getAbbrFromTeamName, getTidFromAbbr, getAbbrFromTid, TEAMS as DEFAULT_TEAMS, getTeamNameOptions } from '../data/teamRegistry'
 import { getTidFromTeamText } from '../data/teams'
 import { awardKey } from '../utils/awardRows'

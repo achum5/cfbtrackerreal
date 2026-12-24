@@ -18,13 +18,11 @@ import { getCoachNameForUid } from '../data/leagueModel'
 import {
   getCoach,
   getCoaches,
-  getCoachesControlledBy,
   setCoachSeason,
   removeCoachSeason,
   applyControlledCoachTeam,
   deriveMemberTeamsIndex,
   COACH_ROLES,
-  COACH_ROLE_LABELS,
 } from '../data/coachModel'
 
 export default function MemberTimelineEditor({ isOpen, onClose, cid }) {

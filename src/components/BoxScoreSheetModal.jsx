@@ -37,7 +37,7 @@ import SheetModalFooter from './ui/SheetModalFooter'
 import { getCurrentTeamAbbr, getAbbrFromTeamName, getOriginalTeamAbbr, getTidFromAbbr } from '../data/teamRegistry'
 import { getModalColors } from '../utils/colorUtils'
 import { buildAIPrompt } from '../utils/aiPrompt'
-import { getPlayerStatsForTid, getTeamStatsForTid, getPlayerStatsSheetIdForTid, canonicalBoxScore, setScoringSummary } from '../utils/boxScoreHelpers'
+import { getPlayerStatsForTid, getTeamStatsForTid, canonicalBoxScore, setScoringSummary } from '../utils/boxScoreHelpers'
 import { AI_UNIFIED_TAB, computeUnifiedTabLayout, SCORING_SUMMARY } from '../data/boxScoreConstants'
 import SheetLoadingHint from './SheetLoadingHint'
 

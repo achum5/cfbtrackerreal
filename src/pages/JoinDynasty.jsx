@@ -29,7 +29,6 @@ import {
 } from '../services/dynastyService'
 import {
   isInviteValid,
-  addEditor,
   ROLE_COCOMMISH,
   addCoCommish,
 } from '../data/leagueModel'

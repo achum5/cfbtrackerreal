@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useDynasty, getUserGamePerspective } from '../../context/DynastyContext'
+import { useDynasty } from '../../context/DynastyContext'
 import { PageHero, Card, EmptyState, SectionHeader, TitleWithYear } from '../../components/ui'
 
 export default function Stats() {

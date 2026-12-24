@@ -21,7 +21,6 @@ import {
 } from '../services/sheetsService'
 import { buildAIPrompt } from '../utils/aiPrompt'
 import { ALL_ARCHETYPES, archetypePromptBlock } from '../data/rosterOptions'
-import { normalizePlayerName } from '../utils/playerMatching'
 import { buildAttributesStructure } from '../utils/attributeEntry'
 import { arePlayerAttributesEnabled } from '../editions'
 import AttributePasteGrid from './AttributePasteGrid'

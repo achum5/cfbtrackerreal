@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { parseRecruitingRow, parseRecruitingRows, normalizeRecruitRows, ATTR_COL_START, PID_COL } from '../recruitSheetParse'
-import { attributeNamesFor, mapAttributeColumns, ATTRIBUTE_COLUMNS } from '../recruitAttributes'
+import { attributeNamesFor, mapAttributeColumns } from '../recruitAttributes'
 
 // A legacy A–O row (15 cells), mirroring the old reader's expected input.
 const legacyRow = [

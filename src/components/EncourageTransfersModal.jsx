@@ -11,7 +11,6 @@ import SheetManualEntry from './ui/SheetManualEntry'
 import SheetModalFooter from './ui/SheetModalFooter'
 import AuthErrorModal from './AuthErrorModal'
 import { useAuthErrorHandler } from '../hooks/useAuthErrorHandler'
-import SheetToolbar from './SheetToolbar'
 import { getModalColors } from '../utils/colorUtils'
 import {
   createEncourageTransfersSheet,

@@ -20,7 +20,7 @@ import { useDynasty } from '../../context/DynastyContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { useToast } from '../../components/ui/Toast'
 import { useConfirm } from '../../components/ui/ConfirmDialog'
-import { PageHero, Card, Button, Badge, EmptyState, TeamLogo } from '../../components/ui'
+import { PageHero, Card, Button, EmptyState } from '../../components/ui'
 import { getTeamLogoByTid } from '../../data/teams'
 import { getContrastTextColor } from '../../utils/colorUtils'
 
@@ -28,7 +28,6 @@ import { getContrastTextColor } from '../../utils/colorUtils'
 // soft vertical darken, layered over the team's primary color.
 const TEAM_SHEEN =
   'linear-gradient(120deg, rgba(255,255,255,0.14) 0%, rgba(255,255,255,0) 44%), linear-gradient(180deg, rgba(0,0,0,0.04) 0%, rgba(0,0,0,0.42) 100%)'
-import { getCoachStints } from '../../data/coachStats'
 import {
   createInviteDoc,
   deleteInviteDoc,
@@ -36,9 +35,6 @@ import {
   addEditorAtomic,
   removeMemberAtomic,
   setCoCommishAtomic,
-  setMemberTeamsAtomic,
-  addLocalCoachAtomic,
-  removeLocalCoachAtomic,
   leaveDynasty as leaveDynastyAtomic,
 } from '../../services/dynastyService'
 import {
@@ -47,32 +43,14 @@ import {
   canManageMembers,
   canManageCoCommishes,
   canActOnUser,
-  maxTeamsForRole,
-  addEditor,
-  removeEditor,
-  addCoCommish,
-  removeCoCommish,
   getMemberLabel,
   setMemberLabelValue,
-  getMemberTeams,
-  addMemberTeam,
-  removeMemberTeam,
-  setMemberTeam,
-  dropMemberMetadata,
   buildCommishTransfer,
-  stampHistoryForYear,
-  getCoachNameForUid,
   createInviteToken,
   isInviteValid,
   buildInviteUrl,
   getCoachingStaffForUid,
   setCoachingStaffForUid,
-  getLocalCoachIds,
-  getLocalCoachOwner,
-  isLocalCoachId,
-  createLocalCoachId,
-  addLocalCoachToMap,
-  removeLocalCoachFromMap,
   ROLE_COMMISH,
   ROLE_COCOMMISH,
   ROLE_MEMBER,

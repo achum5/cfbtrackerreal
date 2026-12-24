@@ -12,7 +12,7 @@
  */
 
 import { useMemo, useState, useEffect } from 'react'
-import { Select, Input, Textarea } from '../ui'
+import { Select, Textarea } from '../ui'
 import { TEAMS } from '../../data/teamRegistry'
 import { getMascotName } from '../../data/teams'
 

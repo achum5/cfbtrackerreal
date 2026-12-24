@@ -28,12 +28,10 @@
 import {
   collection,
   doc,
-  getDoc,
   getDocFromServer,
   getDocs,
   getDocsFromCache,
   getDocsFromServer,
-  setDoc,
   updateDoc,
   writeBatch,
   deleteField,

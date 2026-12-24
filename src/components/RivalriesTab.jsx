@@ -3,7 +3,6 @@ import { createPortal } from 'react-dom'
 import { getContrastTextColor } from '../utils/colorUtils'
 import { getTeamLogoByTid } from '../data/teams'
 import { getTeamBrandProfile } from '../data/teamBrandProfiles'
-import { getNameFromTid } from '../data/teamRegistry'
 import { getAbbrFromTid } from '../data/teamRegistry'
 import ImageUpload from './ImageUpload'
 import {

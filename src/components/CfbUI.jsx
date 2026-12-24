@@ -1,4 +1,3 @@
-import { useRef, useState, useEffect, useLayoutEffect } from 'react'
 import { getContrastTextColor } from '../utils/colorUtils'
 
 // Shared "CFB 27" broadcast-style UI primitives used across the team page

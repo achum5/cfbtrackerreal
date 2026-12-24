@@ -4,7 +4,7 @@ import { useDynasty, getPlayersNeedingClassConfirmation, getUserGamePerspective,
 import { useAuth } from '../context/AuthContext'
 import { useCurrentTeamColors } from '../hooks/useTeamColors'
 import { getTeamLogoByTid } from '../data/teams'
-import { TEAMS, getCurrentTeamAbbr, getCurrentTeamTid, getCurrentTeamName } from '../data/teamRegistry'
+import { TEAMS, getCurrentTeamTid, getCurrentTeamName } from '../data/teamRegistry'
 import { warmScoutScoresForDynasty } from '../utils/scoutScore'
 import ClassAdvancementModal from './ClassAdvancementModal'
 import CloudSyncBanner from './CloudSyncBanner'
