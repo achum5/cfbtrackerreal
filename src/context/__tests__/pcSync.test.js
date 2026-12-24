@@ -145,4 +145,19 @@ describe.each(OFFSEASON_YEAR)('the season just played, with the offseason save o
     expect(d.leagueDraftResultsByYear[year].map(r => r.playerName)).toEqual(['Top Pick', 'Second Rounder'])
     expect(d.leagueDraftResultsByYear[year][0].team).toBe(nflTeam)
   })
+
+  it("files the offseason poll as that season's Final Poll and touches no week", async () => {
+    const poll = (from) => Object.fromEntries(Array.from({ length: 20 }, (_, i) => [i + from, i + 1]))
+    const teams = pcDynasty().teams
+    teams[USER].byYear = { 2026: { rankByWeek: { 3: 12 } } }
+    const { sync } = open({ teams, currentPhase: 'postseason', currentWeek: 4 })
+    let d = await sync(saveAt([year, 'offseason', 3], { teamRankings: poll(0), cfpRankings: poll(0) }))
+    expect(d.teams[USER].byYear[2026].rankByWeek).toEqual({ 3: 12, 105: 1 })
+    expect(d.teams[USER].byYear[2026].cfpRankByWeek).toBeUndefined()
+
+    d = await sync(saveAt([2027, 'preseason'], { teamRankings: poll(0) }))
+    d = await sync(saveAt([2027, 'regular', 3], { teamRankings: poll(3) }))
+    const first = Object.entries(d.teams).filter(([, t]) => t.byYear?.[2027]?.rankByWeek?.[3] === 1)
+    expect(first.map(([tid]) => Number(tid))).toEqual([TID[3]])
+  })
 })

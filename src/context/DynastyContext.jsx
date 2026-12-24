@@ -11268,6 +11268,7 @@ export function DynastyProvider({ children }) {
       targetPhase: seasonAdvance?.phase ?? null,
       targetWeek: seasonAdvance?.week ?? null,
       trackerYear,
+      currentTeams: dynasty.teams,
     })
 
     // Training Results (offseason week 7) needs a "before training camp"

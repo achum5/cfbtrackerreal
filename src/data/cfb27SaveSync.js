@@ -1815,18 +1815,36 @@ function mapDepthCharts(rawDepthCharts, rawTeamIdMap, pidByAssetName, pidByPlaye
   return out
 }
 
-// Merge one team's new entering-week rank into its existing rankByWeek map,
-// also stamping the app's dedicated "Final Poll" slot (105) when this sync
-// is confirmed to be the season's real final poll — see the isFinalPollSync
-// call site's header comment in buildSyncPlan for why. Pulled out as its
-// own pure function so this specific merge behavior is unit-testable
-// without a full buildSyncPlan fixture.
-export function buildRankByWeekPatch(existingRankByWeek, week, rank, isFinalPollSync) {
-  return {
-    ...(existingRankByWeek || {}),
-    [week]: rank,
-    ...(isFinalPollSync ? { 105: rank } : {}),
+// The app's Final Poll slot (RANK_SLOT.FINAL in DynastyContext).
+const FINAL_POLL_SLOT = 105
+
+/**
+ * `teams` with one whole poll written into `field` (rankByWeek or
+ * cfpRankByWeek) at `slot`. A team the poll leaves out loses the number it held
+ * there: an explicit null, because a missing key keeps the old value on cloud.
+ *
+ * @param {object} teams
+ * @param {object} currentTeams - teams as the app shows them, to see who holds a
+ *   number (the cloud's own teams document carries no polls)
+ * @param {{tid:number, rank:number}[]} entries
+ */
+export function applyPoll(teams, currentTeams, field, year, slot, entries) {
+  if (!entries.length) return teams
+  const ranks = new Map(entries.map((e) => [String(e.tid), e.rank]))
+  const next = { ...teams }
+  for (const [tidKey, team] of Object.entries(teams)) {
+    const held = currentTeams?.[tidKey]?.byYear?.[year]?.[field]?.[slot]
+    if (!team || (!ranks.has(tidKey) && typeof held !== 'number')) continue
+    const yearData = team.byYear?.[year] || {}
+    next[tidKey] = {
+      ...team,
+      byYear: {
+        ...team.byYear,
+        [year]: { ...yearData, [field]: { ...yearData[field], [slot]: ranks.get(tidKey) ?? null } },
+      },
+    }
   }
+  return next
 }
 
 // Fallback for the rare save state where NO Coach row has IsUserControlled
@@ -2039,6 +2057,16 @@ export function buildHonorListsUpdate(raw, keys, mapEntry) {
   }
 }
 
+/**
+ * @param {object} dynasty - with currentYear already set to the save's year
+ * @param {object} parsed
+ * @param {object} [options]
+ * @param {string} [options.targetPhase] - the save's phase and week, as the app numbers them
+ * @param {number} [options.targetWeek]
+ * @param {number} [options.trackerYear] - the dynasty's year before this sync
+ * @param {object} [options.currentTeams] - teams as the app shows them; `dynasty.teams`
+ *   can be the cloud's bare copy, without polls, schedules or commitments
+ */
 export function buildSyncPlan(dynasty, parsed, options = {}) {
   const year = Number(dynasty.currentYear)
   const userTid = Number(dynasty.currentTid)
@@ -2062,6 +2090,14 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // left. See the PC sync durability redesign (2026-08-28).
   const phase = mapSeasonInfo(parsed.season)?.phase
   const departuresPossible = phase === 'offseason'
+
+  // The season just played isn't always `year`, the save's own — parsed.games
+  // still carries its bowl/CFP games after the save has moved on to the next
+  // one. Stamping those with `year` duplicated them under the wrong season (a
+  // title counted in a season with no games played yet).
+  const postseasonYear = finishedSeasonYear({
+    saveYear: year, phase, trackerYear: options.trackerYear ?? year, trackerPhase: dynasty.currentPhase, games: dynasty.games,
+  })
 
   const rosterArrivalsPossible = computeRosterArrivalsPossible(existingPlayers, options)
 
@@ -2110,7 +2146,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // `week` itself is left alone since per-game data (schedule/box scores)
   // carries its own real week per entry and is never ambiguous this way.
   const pollWeek = phase === 'preseason' ? APP_PRESEASON_WEEK : week
-  const mergedTeams = { ...dynastyTeams }
+  let mergedTeams = { ...dynastyTeams }
   let teamsRatingsUpdated = 0
   let teamsCoachingUpdated = 0
   let recruitingClassesUpdated = 0
@@ -2298,32 +2334,16 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   }
 
   const rankings = mapPreseasonTop25(parsed.teamRankings, rawTeamIdMap, dynastyTeams) // {rank, team, tid}[]; name is generic despite the "preseason" framing
-  // Once the save itself reports 'offseason', the season is genuinely over
-  // and there is no next poll coming — parsed.teamRankings at this exact
-  // moment IS the season's real Final Top 25 (the same media poll shown on
-  // the save's own "End of Season Recap > Final Top 25" screen), not just
-  // this week's snapshot. Also stamped into the app's dedicated Final Poll
-  // slot (week 105 — see Rankings.jsx's weekLabel/hasFinalInRankByWeek) so
-  // it shows up as a real, selectable "Final Poll" entry there and lights
-  // up the Dashboard's Final Top 25 task, instead of being reachable only
-  // by manually finding whatever ordinary week number the save happened to
-  // report — which is where a PC dynasty's Final Top 25 was invisible
-  // before this, even though the sync had been capturing the data all
-  // along under a plain numbered week nothing recognized as "final."
-  const isFinalPollSync = phase === 'offseason'
-  for (const entry of rankings) {
-    const tidKey = String(entry.tid)
-    const team = mergedTeams[tidKey]
-    if (!team) continue
-    const yearData = team.byYear[year] || {}
-    mergedTeams[tidKey] = {
-      ...team,
-      byYear: {
-        ...team.byYear,
-        [year]: { ...yearData, rankByWeek: buildRankByWeekPatch(yearData.rankByWeek, pollWeek, entry.rank, isFinalPollSync) },
-      },
-    }
-  }
+  // Once the save itself reports 'offseason', no next poll is coming — this IS
+  // the finished season's Final Top 25 (the save's own "End of Season Recap >
+  // Final Top 25" screen), so it goes in that season's Final Poll slot, the
+  // one Rankings and the Dashboard look for. Not in a week slot: offseason
+  // weeks count from 0 again, and those belong to the regular season.
+  const currentTeams = options.currentTeams || dynastyTeams
+  const inOffseason = phase === 'offseason'
+  mergedTeams = inOffseason
+    ? applyPoll(mergedTeams, currentTeams, 'rankByWeek', postseasonYear, FINAL_POLL_SLOT, rankings)
+    : applyPoll(mergedTeams, currentTeams, 'rankByWeek', year, pollWeek, rankings)
 
   // Conference alignment — refreshed from the save's own Conference table
   // (parsed.conferences, the same authoritative source CreateDynasty.jsx
@@ -2364,19 +2384,8 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // Bracket screen seeds off THIS poll, not rankByWeek — stored under its
   // own cfpRankByWeek field so Rankings.jsx's Top 25 (which is legitimately
   // about the Media Poll) is never affected.
-  const cfpPollRankings = mapPreseasonTop25(parsed.cfpRankings, rawTeamIdMap, dynastyTeams)
-  for (const entry of cfpPollRankings) {
-    const tidKey = String(entry.tid)
-    const team = mergedTeams[tidKey]
-    if (!team) continue
-    const yearData = team.byYear[year] || {}
-    mergedTeams[tidKey] = {
-      ...team,
-      byYear: {
-        ...team.byYear,
-        [year]: { ...yearData, cfpRankByWeek: { ...(yearData.cfpRankByWeek || {}), [pollWeek]: entry.rank } },
-      },
-    }
+  if (!inOffseason) {
+    mergedTeams = applyPoll(mergedTeams, currentTeams, 'cfpRankByWeek', year, pollWeek, mapPreseasonTop25(parsed.cfpRankings, rawTeamIdMap, dynastyTeams))
   }
 
   // Schedule/scores for the user's own team — raw material for the caller's
@@ -2456,7 +2465,7 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // a per-week history table like PlayerAward), so this sync's snapshot
   // lands under the save's own current week; syncing week after week
   // naturally builds a week-by-week history in dynasty.heismanWatchByYear.
-  const heismanWatchUpdate = { [pollWeek]: (parsed.heismanWatch || []).map((h) => mapHeismanEntry(h, rawTeamIdMap)) }
+  const heismanWatchUpdate = inOffseason ? {} : { [pollWeek]: (parsed.heismanWatch || []).map((h) => mapHeismanEntry(h, rawTeamIdMap)) }
 
   // Rivalries — auto-seed/gap-fill dynasty.rivalries[] (a flat array, not
   // nested per-team-per-year like everything else above) with the user's
@@ -2527,13 +2536,6 @@ export function buildSyncPlan(dynasty, parsed, options = {}) {
   // bracket structure (see buildPostseasonGames/PLAYOFF_SLOT_TO_CFP_SLOT) —
   // no ranking-based guessing involved.
   //
-  // Year: NOT the outer `year`, the save's own — parsed.games still carries the
-  // just-finished season's bowl/CFP games after the save has moved on to the
-  // next one. Stamping those with `year` duplicated them under the wrong
-  // season (a title counted in a season with no games played yet).
-  const postseasonYear = finishedSeasonYear({
-    saveYear: year, phase, trackerYear: options.trackerYear ?? year, trackerPhase: dynasty.currentPhase, games: dynasty.games,
-  })
   const seasonOver = phase !== 'postseason' && phase !== 'conference_championship'
   const postseasonGames = buildPostseasonGames(parsed, rawTeamIdMap, dynastyTeams, dynasty.games || [], postseasonYear, { seasonOver })
 
