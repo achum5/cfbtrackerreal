@@ -16,6 +16,7 @@ import SheetModalFooter from './ui/SheetModalFooter'
 import {
   createRosterSheet,
   readRosterFromRosterSheet,
+  parseRosterRow,
   serializeRosterToTsv,
   deleteGoogleSheet,
   getSingleSheetEmbedUrl,
@@ -27,7 +28,8 @@ import { ATTRIBUTE_PROMPT_LEGEND } from '../utils/attributeEntry'
 import { POSITIONS, CLASSES, DEV_TRAITS, ALL_ARCHETYPES, HEIGHTS } from '../data/rosterOptions'
 import SheetLoadingHint from './SheetLoadingHint'
 import LocalDataEntry from './ui/LocalDataEntry'
-import { splitTsv } from '../utils/tsvParse'
+import { requireImportRows } from '../utils/importRows'
+import { rosterRowsFromGrid, saveRosterImport } from '../utils/rosterImport'
 import { normalizeRosterRows } from '../utils/rosterRealign'
 
 // Dropdown values for the roster grid's constrained columns.
@@ -76,7 +78,8 @@ export default function RosterEditModal({ isOpen, onClose, onSave, currentYear, 
   })
   const [highlightSave, setHighlightSave] = useState(false)
 
-  const rosterPlayers = useMemo(() => {
+  // The team and season whose roster this is, as saveRoster resolves them.
+  const rosterTeam = useMemo(() => {
     // Filter by TID (teambuilder-safe) and pass currentDynasty so the
     // legacy abbr fallback inside isPlayerOnRoster resolves teambuilder-
     // renamed teams. Previously this passed an abbr string with no
@@ -91,10 +94,17 @@ export default function RosterEditModal({ isOpen, onClose, onSave, currentYear, 
     const teamAbbrForRoster = teamAbbr ||
       currentDynasty?.teams?.[currentDynasty?.currentTid]?.abbr ||
       currentDynasty?.teamName
-    const all = currentDynasty?.players || []
-    return all
-      .filter(p => isPlayerOnRoster(p, teamTid ?? teamAbbrForRoster, currentYear, currentDynasty))
-  }, [currentDynasty?.players, currentDynasty?.teams, currentDynasty?.currentTid, currentDynasty?.teamName, teamAbbr, currentYear, currentDynasty])
+    return {
+      teamTid,
+      teamAbbr: teamAbbrForRoster,
+      year: currentYear,
+      onRoster: (p) => isPlayerOnRoster(p, teamTid ?? teamAbbrForRoster, currentYear, currentDynasty),
+    }
+  }, [teamAbbr, currentYear, currentDynasty])
+  const rosterPlayers = useMemo(
+    () => (currentDynasty?.players || []).filter(rosterTeam.onRoster),
+    [currentDynasty?.players, rosterTeam],
+  )
 
   // Minimal shape for the AI prompt's roster block.
   const userRoster = useMemo(
@@ -115,6 +125,7 @@ export default function RosterEditModal({ isOpen, onClose, onSave, currentYear, 
     () => serializeRosterToTsv(rosterPlayers, { year: currentYear, includeAttributes: attributesEnabled }),
     [rosterPlayers, currentYear, attributesEnabled],
   )
+  const rosterPids = useMemo(() => rosterPlayers.map((p) => p.pid), [rosterPlayers])
   const attrColRange = attributesEnabled ? 'A–O' : 'A–N'
   const attrColCount = attributesEnabled ? 15 : 14
   const attrTabChars = attributesEnabled ? 14 : 13
@@ -366,14 +377,20 @@ FINAL CHECK before you send
     }
   }, [isOpen])
 
-  // Local paste import: the AI emits the full 14-column roster, one player per
-  // line — exactly the columns the parser reads as row[0..13]. Each line is
-  // self-identified by player name, so no pre-filled columns and no
-  // normalization. Routes through the same onSave the sheet sync uses.
-  const handleLocalImport = async (text) => {
-    const roster = await readRosterFromRosterSheet(null, { rows: splitTsv(text) })
-    await onSave(roster)
-    onClose()
+  // Players the import leaves out stay unless the user says to remove them; a
+  // row deleted from the pre-filled grid already said so.
+  const saveImport = (rows, removedPids = []) => saveRosterImport({
+    rows,
+    removedPids,
+    players: currentDynasty?.players || [],
+    team: rosterTeam,
+    confirm,
+    onSave,
+  })
+
+  const handleLocalImport = async (text, meta) => {
+    const rows = requireImportRows(rosterRowsFromGrid(meta.rows, parseRosterRow))
+    if (await saveImport(rows, meta.removed.map((r) => r.key))) onClose()
   }
 
   const handleSyncFromSheet = async () => {
@@ -382,8 +399,7 @@ FINAL CHECK before you send
     setSyncing(true)
     try {
       const roster = await readRosterFromRosterSheet(sheetId)
-      await onSave(roster)
-      onClose()
+      if (await saveImport(requireImportRows(roster))) onClose()
     } catch (error) {
       console.error(error)
       if (!auth.handleError(error)) {
@@ -400,7 +416,7 @@ FINAL CHECK before you send
     setDeletingSheet(true)
     try {
       const roster = await readRosterFromRosterSheet(sheetId)
-      await onSave(roster)
+      if (!(await saveImport(requireImportRows(roster)))) return
 
       await deleteGoogleSheet(sheetId)
       await updateDynasty(currentDynasty.id, { rosterEditSheetId: null })
@@ -505,6 +521,7 @@ FINAL CHECK before you send
             onCancel={handleClose}
             importLabel="Import Roster"
             initialText={initialRosterText}
+            initialKeys={rosterPids}
             imageColumn="Image"
             normalizeRows={normalizeRosterRows}
             columnOptions={ROSTER_COLUMN_OPTIONS}

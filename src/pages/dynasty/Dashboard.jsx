@@ -1254,9 +1254,8 @@ function Dashboard() {
     await saveSchedule(currentDynasty.id, schedule)
   }
 
-  const handleRosterSave = async (players) => {
-    // fullRoster: RosterEntryModal's flows emit the complete roster.
-    await saveRoster(currentDynasty.id, players, { fullRoster: true })
+  const handleRosterSave = async (players, { removePids = [] } = {}) => {
+    await saveRoster(currentDynasty.id, players, { removePids })
   }
 
   const handleTeamRatingsSave = async (ratings) => {

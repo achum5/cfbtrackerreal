@@ -15,6 +15,7 @@ import {
   normalizeDevTrait,
   normalizeArchetype,
   parseNilAmount as parseNil,
+  parseNumberCell,
 } from '../utils/playerFieldNormalize'
 import { conferenceTeams as CANONICAL_CONFERENCES, CONFERENCE_ALIASES, canonicalizeConferenceName } from '../data/conferenceTeams'
 import { normalizeHonorDesignation } from '../utils/allConferenceRealign'
@@ -1773,6 +1774,43 @@ export async function readScheduleFromScheduleSheet(spreadsheetId, dynastyTeams 
   }
 }
 
+// Normalize height to 6'1" format; null when blank.
+const normalizeRosterHeight = (raw) => {
+  const h = String(raw ?? '').trim().replace(/[\u2018\u2019\u2032]/g, "'").replace(/[\u201C\u201D\u2033]/g, '"')
+  if (!h) return null
+  const parts = h.match(/^(\d)['-](\d{1,2})"?$/) || h.match(/^(\d)(\d{1,2})$/)
+  return parts ? `${parts[1]}'${parts[2]}"` : h
+}
+
+// One roster row → player fields, or null for a header line or a row with no
+// name. A blank cell is null: the AI is told to leave out what it can't see, so
+// the save keeps what the player already has.
+export function parseRosterRow(row) {
+  const cell = (i) => String(row?.[i] ?? '').trim() || null
+  const firstName = cell(0) || ''
+  const lastName = cell(1) || ''
+  if (!firstName && !lastName) return null
+  if (/^first\s*name$/i.test(firstName)) return null
+  return {
+    name: `${firstName} ${lastName}`.trim(),
+    firstName,                                  // A: First Name
+    lastName,                                   // B: Last Name
+    position: cell(2),                          // C: Position
+    year: cell(3),                              // D: Class
+    devTrait: cell(4),                          // E: Dev Trait
+    jerseyNumber: cell(5),                      // F: Jersey #
+    archetype: cell(6),                         // G: Archetype
+    overall: parseNumberCell(row[7]) || null,   // H: Overall
+    height: normalizeRosterHeight(row[8]),      // I: Height
+    weight: parseNumberCell(row[9]),            // J: Weight
+    hometown: cell(10),                         // K: Hometown
+    state: normalizeStateCode(row[11]) || null, // L: State (canonical code)
+    pictureUrl: cell(12),                       // M: Image URL
+    nil: parseNil(row[13]),                     // N: NIL (CFB 27+)
+    attributes: parseAttributes(row[14]),       // O: Attributes (single-cell, CFB 27)
+  }
+}
+
 // Read roster data from a Roster-only sheet
 export async function readRosterFromRosterSheet(spreadsheetId, opts = {}) {
   try {
@@ -1800,125 +1838,56 @@ export async function readRosterFromRosterSheet(spreadsheetId, opts = {}) {
       rows = data.values || []
     }
 
-    // Helper to normalize height to 6'1" format
-    const normalizeHeight = (heightStr) => {
-      if (!heightStr) return ''
-      let h = heightStr.toString().trim()
-      h = h.replace(/['']/g, "'").replace(/[""]/g, '"')
-      if (/^\d['′']\d{1,2}["″"]$/.test(h)) {
-        return h.replace(/['′']/g, "'").replace(/["″"]/g, '"')
-      }
-      const missingQuoteMatch = h.match(/^(\d)['′'](\d{1,2})$/)
-      if (missingQuoteMatch) return `${missingQuoteMatch[1]}'${missingQuoteMatch[2]}"`
-      const dashMatch = h.match(/^(\d)-(\d{1,2})$/)
-      if (dashMatch) return `${dashMatch[1]}'${dashMatch[2]}"`
-      if (/^\d{2,3}$/.test(h)) {
-        if (h.length === 2) return `${h[0]}'${h[1]}"`
-        if (h.length === 3) return `${h[0]}'${h.slice(1)}"`
-      }
-      return h
-    }
-
-    return rows
-      .filter(row => row[0]) // Has a first name (col A). Overall (col H) may be blank — it defaults to 0 below rather than dropping the player, because roster import REPLACES the roster, so a dropped row silently DELETES that player.
-      .map(row => ({
-        name: `${row[0] || ''} ${row[1] || ''}`.trim(),  // Combine first + last name
-        firstName: row[0] || '',                          // A: First Name
-        lastName: row[1] || '',                           // B: Last Name
-        position: row[2] || 'QB',                         // C: Position
-        year: row[3] || 'Fr',                             // D: Class
-        devTrait: row[4] || '',                           // E: Dev Trait (blank stays blank)
-        jerseyNumber: row[5] || '',                       // F: Jersey #
-        archetype: row[6] || '',                          // G: Archetype
-        overall: parseInt(row[7]) || 0,                   // H: Overall
-        height: normalizeHeight(row[8]),                  // I: Height
-        weight: row[9] ? parseInt(row[9]) : null,         // J: Weight
-        hometown: row[10] || '',                          // K: Hometown
-        state: normalizeStateCode(row[11]),               // L: State (canonical code)
-        pictureUrl: row[12] || '',                         // M: Image URL
-        nil: (row[13] != null && String(row[13]).trim() !== '') ? parseInt(row[13]) : null,  // N: NIL (CFB 27+)
-        attributes: parseAttributes(row[14])              // O: Attributes (single-cell, CFB 27)
-      }))
+    return rows.map(parseRosterRow).filter(Boolean)
   } catch (error) {
     console.error('Error reading roster:', error)
     throw error
   }
 }
 
-// Pre-fill roster data into a Roster-only sheet. `year` (optional) selects which
-// season's NIL to pre-fill into col N (CFB 27+); omitted → blank NIL column.
-// Serialize roster players to the local-paste TSV — the SAME column order the
-// Google sheet + readRosterFromRosterSheet use (First Name … NIL [, Attributes]).
-// Used to pre-fill the local grid so "Edit Roster" opens on the current roster
-// instead of a blank table. includeAttributes adds the 15th (col O) cell.
-export function serializeRosterToTsv(players, { year = null, includeAttributes = true } = {}) {
-  const splitName = (fullName) => {
-    if (!fullName) return { firstName: '', lastName: '' }
-    const parts = String(fullName).trim().split(/\s+/)
-    if (parts.length === 1) return { firstName: parts[0], lastName: '' }
-    return { firstName: parts[0], lastName: parts.slice(1).join(' ') }
-  }
-  const nilFor = (p) => (year != null ? (p.nilByYear?.[year] ?? p.nilByYear?.[String(year)] ?? '') : '')
-  const attrsFor = (p) => {
-    const byYear = (year != null && p.attributesByYear)
-      ? (p.attributesByYear[year] ?? p.attributesByYear[String(year)]) : null
-    return serializeAttributes(byYear || p.attributes || null)
-  }
-  return (players || []).map((p) => {
-    const { firstName, lastName } = p.firstName ? { firstName: p.firstName, lastName: p.lastName || '' } : splitName(p.name)
-    const row = [
-      firstName, lastName, p.position || '', p.year || '', p.devTrait || '',
-      p.jerseyNumber || '', p.archetype || '', p.overall || '', p.height || '',
-      p.weight || '', p.hometown || '', p.state || '', p.pictureUrl || '', nilFor(p),
-    ]
-    if (includeAttributes) row.push(attrsFor(p))
-    return row.map((v) => (v == null ? '' : String(v))).join('\t')
-  }).join('\n')
+// One player as a roster row, in the column order the grid, the Google Sheet and
+// parseRosterRow share (First Name … NIL, Attributes). `year` picks that
+// season's class, overall, dev trait and position, so an old season opens on
+// what he was then; what isn't on record for it stays blank.
+function rosterRowCells(p, year) {
+  const [first = '', ...rest] = p.firstName ? [p.firstName, p.lastName || ''] : String(p.name || '').trim().split(/\s+/)
+  const at = (map) => (year != null ? (map?.[year] ?? map?.[String(year)]) : null)
+  // The plain field describes his latest season; it only stands in when there
+  // are no per-season entries to say otherwise.
+  const inSeason = (map, flat) => at(map) ?? (Object.keys(map || {}).some((y) => Number(y) > Number(year)) ? null : flat)
+  return [
+    first,
+    rest.join(' '),
+    at(p.positionByYear) ?? p.position,
+    (year != null ? getPlayerClassForYear(p, year) : p.year),
+    inSeason(p.devTraitByYear, p.devTrait),
+    p.jerseyNumber,
+    p.archetype,
+    inSeason(p.overallByYear, p.overall) || '',
+    p.height,
+    p.weight || '',
+    p.hometown,
+    p.state,
+    p.pictureUrl,
+    at(p.nilByYear),
+    serializeAttributes(at(p.attributesByYear) || p.attributes || null),
+  ].map((v) => (v == null ? '' : String(v)))
 }
 
+// Serialize roster players to the local-paste TSV, so "Edit Roster" opens on
+// the current roster instead of a blank table. includeAttributes adds the 15th
+// (col O) cell.
+export function serializeRosterToTsv(players, { year = null, includeAttributes = true } = {}) {
+  return (players || []).map((p) => rosterRowCells(p, year).slice(0, includeAttributes ? 15 : 14).join('\t')).join('\n')
+}
+
+// Pre-fill roster data into a Roster-only sheet.
 export async function prefillRosterSheet(spreadsheetId, players, year = null) {
   try {
     // Get OAuth access token (works for both free and paid tiers)
     const accessToken = await getAccessToken()
 
-    // Helper to split name into first and last
-    const splitName = (fullName) => {
-      if (!fullName) return { firstName: '', lastName: '' }
-      const parts = fullName.trim().split(/\s+/)
-      if (parts.length === 1) return { firstName: parts[0], lastName: '' }
-      return { firstName: parts[0], lastName: parts.slice(1).join(' ') }
-    }
-
-    // Prepare roster data
-    // Columns: First Name | Last Name | Position | Class | Dev Trait | Jersey # | Archetype | Overall | Height | Weight | Hometown | State | Image URL | NIL | Attributes
-    const nilFor = (p) => (year != null ? (p.nilByYear?.[year] ?? p.nilByYear?.[String(year)] ?? '') : '')
-    // Attributes are stored per-season; pre-fill the selected season's map (or the
-    // flat recruit map as a fallback) as a single compact "AWR 88, SPD 90" cell.
-    const attrsFor = (p) => {
-      const byYear = (year != null && p.attributesByYear)
-        ? (p.attributesByYear[year] ?? p.attributesByYear[String(year)]) : null
-      return serializeAttributes(byYear || p.attributes || null)
-    }
-    const rosterValues = players.map(p => {
-      const { firstName, lastName } = p.firstName ? { firstName: p.firstName, lastName: p.lastName || '' } : splitName(p.name)
-      return [
-        firstName,
-        lastName,
-        p.position || '',
-        p.year || '',
-        p.devTrait || '',
-        p.jerseyNumber || '',
-        p.archetype || '',
-        p.overall || '',
-        p.height || '',
-        p.weight || '',
-        p.hometown || '',
-        p.state || '',
-        p.pictureUrl || '',
-        nilFor(p),
-        attrsFor(p)
-      ]
-    })
+    const rosterValues = players.map((p) => rosterRowCells(p, year))
 
     // Add 5 extra empty rows for adding new players
     const EXTRA_ROWS = 5
@@ -15353,8 +15322,8 @@ export function parseGameTeamStatsTsv(rows, { awayAbbr, homeAbbr, dynastyTeams =
     const camelKey = toCamelKey(TEAM_STATS_ROWS[i])
     const awayValue = (row[0] ?? '').toString().trim()
     const homeValue = (row[1] ?? '').toString().trim()
-    awayEntry[camelKey] = awayValue === '' ? null : (isNaN(Number(awayValue)) ? awayValue : Number(awayValue))
-    homeEntry[camelKey] = homeValue === '' ? null : (isNaN(Number(homeValue)) ? homeValue : Number(homeValue))
+    awayEntry[camelKey] = awayValue === '' ? null : (parseNumberCell(awayValue) ?? awayValue)
+    homeEntry[camelKey] = homeValue === '' ? null : (parseNumberCell(homeValue) ?? homeValue)
   }
 
   const teamStatsByTid = {}

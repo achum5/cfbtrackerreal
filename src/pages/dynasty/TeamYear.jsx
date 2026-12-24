@@ -2682,9 +2682,8 @@ export default function TeamYear() {
     }, { replace: true })
   }
 
-  const handleRosterSave = async (players) => {
-    // fullRoster — see Roster.jsx's matching comment.
-    await saveRoster(currentDynasty.id, players, { teamAbbr, year: selectedYear, fullRoster: true })
+  const handleRosterSave = async (players, { removePids = [] } = {}) => {
+    await saveRoster(currentDynasty.id, players, { teamAbbr, year: selectedYear, removePids })
     setShowRosterModal(false)
   }
 
