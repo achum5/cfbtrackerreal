@@ -44,4 +44,14 @@ describe('conference championships', () => {
     const g = d.games.find(x => [x.team1Tid, x.team2Tid].includes(TID[NAVY]))
     expect(g).toMatchObject({ gameType: 'regular', week: 15, isPlayed: true, team1Score: 17 })
   })
+
+  it('gives every title game its box score when the save numbers that week 15', async () => {
+    const stats = (tid) => ({ team_id: tid, source: 'offensive', first_name: 'Q', last_name: `B${tid}`, raw: { PASSATTEMPTS: 20, PASSYARDS: 200 } })
+    const { sync } = open({ currentPhase: 'conference_championship', currentWeek: 1 })
+    const d = await sync(saveAt([2026, 'bowl', 1], {
+      games: season, gameStats: { computedWeeks: [15], teamStatsByWeek: { 15: {} }, playerStatsByWeek: { 15: [0, 3, 4, 5].map(stats) } },
+    }))
+    const titles = d.games.filter(g => g.gameType === 'conference_championship')
+    expect(titles.map(g => g.boxScore?.byTid[g.team1Tid].passing[0].yards)).toEqual([200, 200])
+  })
 })

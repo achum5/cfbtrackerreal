@@ -1316,8 +1316,8 @@ export function buildWholeLeagueGames(parsed, rawTeamIdMap, dynastyTeams, existi
     // below is left untouched instead of getting overwritten with nothing.
     const weekWasComputed = !parsed.gameStats?.computedWeeks || parsed.gameStats.computedWeeks.includes(g.week)
     if (played && parsed.gameStats && weekWasComputed) {
-      const teamStatsRaw = parsed.gameStats.teamStatsByWeek?.[week] || {}
-      const playerStatsRaw = parsed.gameStats.playerStatsByWeek?.[week] || []
+      const teamStatsRaw = parsed.gameStats.teamStatsByWeek?.[g.week] || {}
+      const playerStatsRaw = parsed.gameStats.playerStatsByWeek?.[g.week] || []
       const byTid = {}
       const teamStatsByTid = {}
       for (const [rawTid, appTid] of [[g.homeTeamId, homeAppTid], [g.awayTeamId, awayAppTid]]) {
