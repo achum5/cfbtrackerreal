@@ -18,6 +18,8 @@ import { useToast } from '../components/ui/Toast'
 import { PAYWALL_ENABLED, PREMIUM_PRICE_PER_MO } from '../config/billing'
 import { confirmCheckout } from '../services/subscriptionService'
 import { getEditionConfig, getEditionKey } from '../editions'
+import { getSubcollectionServerCount } from '../services/dynastyService'
+import { findPossibleDuplicates } from '../utils/duplicateDynasties'
 
 // Resolve the tid THIS viewer controls in a dynasty. In a shared/online
 // league the dynasty-doc currentTid + teamName track the OWNER's team, so a
@@ -216,16 +218,10 @@ export default function Home() {
   const nonStarredDynasties = dynasties.filter(d => !d.favorite)
   const hasNonStarred = nonStarredDynasties.length > 0
 
-  const duplicateGroups = useMemo(() => {
-    const groups = {}
-    for (const d of dynasties) {
-      const key = `${d.teamName}||${d.startYear ?? ''}`
-      if (!groups[key]) groups[key] = []
-      groups[key].push(d)
-    }
-    return Object.values(groups).filter(g => g.length > 1)
-  }, [dynasties])
-  const totalDuplicatesToDelete = duplicateGroups.reduce((sum, g) => sum + g.length - 1, 0)
+  const [cloudGameCounts, setCloudGameCounts] = useState({})
+
+  const duplicateGroups = useMemo(() => findPossibleDuplicates(dynasties, user?.uid), [dynasties, user?.uid])
+  const possibleDuplicates = duplicateGroups.reduce((sum, g) => sum + g.length - 1, 0)
 
   // Effect 1: consume localStorage immediately when ?importCopy=true fires —
   // does NOT depend on createDynasty so the ref is always set and the payload
@@ -472,13 +468,27 @@ export default function Home() {
   }
 
   const openDuplicateCleanup = () => {
-    const toDelete = new Set()
-    for (const group of duplicateGroups) {
-      const sorted = [...group].sort((a, b) => (b.lastModified || 0) - (a.lastModified || 0))
-      sorted.slice(1).forEach(d => toDelete.add(d.id))
-    }
-    setDuplicateDeleteSelection(toDelete)
+    setDuplicateDeleteSelection(new Set())
     setShowDuplicateCleanup(true)
+    // A cloud dynasty's games aren't loaded until it is opened.
+    for (const d of duplicateGroups.flat()) {
+      if (d.storageType !== 'cloud') continue
+      getSubcollectionServerCount(d.id, 'games')
+        .then(count => setCloudGameCounts(prev => ({ ...prev, [d.id]: count })))
+        .catch(err => console.warn('Could not count games:', err?.code || err?.message))
+    }
+  }
+
+  const duplicateDetails = (d) => {
+    const loaded = (d.games || []).length
+    const counted = d.storageType === 'cloud' ? cloudGameCounts[d.id] : loaded
+    const games = counted == null ? null : Math.max(counted, loaded)
+    return [
+      `${d.startYear} to ${d.currentYear}`,
+      formatPhase(d.currentPhase),
+      games == null ? 'games not counted' : `${games} game${games === 1 ? '' : 's'}`,
+      d.storageType === 'cloud' ? 'Cloud' : 'This device',
+    ].filter(Boolean).join(' · ')
   }
 
   const toggleDuplicateSelection = (id) => {
@@ -729,13 +739,13 @@ export default function Home() {
                 >
                   URL
                 </button>
-                {totalDuplicatesToDelete > 0 && (
+                {possibleDuplicates > 0 && (
                   <button
                     type="button"
                     onClick={openDuplicateCleanup}
-                    className="btn-refined btn-refined--danger"
+                    className="btn-refined"
                   >
-                    {totalDuplicatesToDelete === 1 ? '1 duplicate' : `${totalDuplicatesToDelete} duplicates`} — Clean up
+                    {possibleDuplicates === 1 ? '1 possible duplicate' : `${possibleDuplicates} possible duplicates`} — Review
                   </button>
                 )}
                 {hasNonStarred && (
@@ -1186,17 +1196,15 @@ export default function Home() {
       <Modal
         isOpen={showDuplicateCleanup}
         onClose={() => !deletingDuplicates && setShowDuplicateCleanup(false)}
-        title="Remove Duplicate Dynasties"
+        title="Possible Duplicates"
         size="md"
       >
         <p className="mb-4 text-sm text-txt-secondary">
-          The <strong className="text-txt-primary">Primary</strong> copy (most recently modified) in each group is always kept. Uncheck any others you also want to keep.
+          These dynasties have the same team and start year. They may still be different playthroughs, so compare the seasons and games before you delete one. The most recently changed one is kept. Starred and shared dynasties are never listed here.
         </p>
         <div className="space-y-5 mb-4 max-h-80 overflow-y-auto pr-1">
           {duplicateGroups.map((group) => {
-            const sorted = [...group].sort((a, b) => (b.lastModified || 0) - (a.lastModified || 0))
-            const primary = sorted[0]
-            const rest = sorted.slice(1)
+            const [primary, ...rest] = group
             return (
               <div key={primary.id}>
                 <p className="text-xs font-semibold text-txt-tertiary uppercase tracking-wider mb-2">{primary.teamName}</p>
@@ -1204,10 +1212,10 @@ export default function Home() {
                   <div className="flex items-center gap-3 px-3 py-2.5 rounded-md" style={{ backgroundColor: 'var(--surface-3)' }}>
                     <span className="w-4 h-4 flex-shrink-0" />
                     <div className="flex-1 min-w-0 text-sm text-txt-secondary">
-                      {primary.currentYear}{primary.currentPhase ? ` · ${formatPhase(primary.currentPhase)}` : ''}
+                      {duplicateDetails(primary)}
                       {primary.lastModified && <span className="text-txt-tertiary ml-2 text-xs">{getRelativeTime(primary.lastModified)}</span>}
                     </div>
-                    <span className="text-xs font-medium px-2 py-0.5 rounded" style={{ backgroundColor: 'var(--surface-4)', color: 'var(--text-secondary)' }}>Primary</span>
+                    <span className="text-xs font-medium px-2 py-0.5 rounded" style={{ backgroundColor: 'var(--surface-4)', color: 'var(--text-secondary)' }}>Kept</span>
                   </div>
                   {rest.map((d) => {
                     const checked = duplicateDeleteSelection.has(d.id)
@@ -1225,7 +1233,7 @@ export default function Home() {
                           className="w-4 h-4 flex-shrink-0"
                         />
                         <div className="flex-1 min-w-0 text-sm text-txt-primary">
-                          {d.currentYear}{d.currentPhase ? ` · ${formatPhase(d.currentPhase)}` : ''}
+                          {duplicateDetails(d)}
                           {d.lastModified && <span className="text-txt-tertiary ml-2 text-xs">{getRelativeTime(d.lastModified)}</span>}
                         </div>
                         {checked && <span className="text-xs font-medium flex-shrink-0" style={{ color: 'var(--accent-error)' }}>Delete</span>}
