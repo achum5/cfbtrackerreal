@@ -81,12 +81,16 @@ const BATCH_SIZE = 450
 // write stream, and enough of them in flight at the same moment overflows
 // its queue — confirmed in production as "Write stream exhausted maximum
 // allowed queued writes" during a large sync, alongside read timeouts on
-// other subcollections competing for the same connection. Routing every
-// batch.commit() in this file through this limiter caps how many are
+// other subcollections competing for the same connection. Routing the batches
+// of every multi-batch job in this file through this limiter caps how many are
 // actually in flight AT ONCE, globally, regardless of how many independent
 // save functions are running concurrently — without changing what gets
-// written, its ordering guarantees within a single function, or slowing
-// down the common one-batch case at all.
+// written or its ordering guarantees within a single function.
+//
+// A save that is ONE batch never waits here. A commit only finishes when the
+// server answers, so without a connection three saves would fill the limiter
+// and later ones would exist in this page's memory alone. Handed to Firestore
+// they are on the device at once and sync after a restart too.
 const MAX_CONCURRENT_BATCH_COMMITS = 3
 let _activeBatchCommits = 0
 const _batchCommitQueue = []
@@ -98,7 +102,8 @@ function _drainBatchCommitQueue() {
   }
 }
 
-export function commitBatch(batch) {
+export function commitBatch(batch, { oneOfMany = false } = {}) {
+  if (!oneOfMany) return batch.commit()
   return new Promise((resolve, reject) => {
     const run = () => {
       _activeBatchCommits++
@@ -180,18 +185,18 @@ function chunkForFirestoreBatch(items, sizeOf, costOf = sizeOf) {
  * write; `extra(batch)` (e.g. the main-doc lastModified bump) rides on the LAST
  * piece so it still lands after every write it announces.
  */
-async function commitChunkAdaptive(chunk, addToBatch, extra = null) {
+async function commitChunkAdaptive(chunk, addToBatch, extra = null, oneOfMany = false) {
   const batch = writeBatch(db)
   for (const item of chunk) addToBatch(batch, item)
   if (extra) extra(batch)
   try {
-    await commitBatch(batch)
+    await commitBatch(batch, { oneOfMany })
   } catch (err) {
     if (!isTransactionTooBigError(err) || chunk.length < 2) throw err
     const mid = Math.ceil(chunk.length / 2)
     console.warn(`[commitChunkAdaptive] ${chunk.length}-write commit refused as too big — retrying as ${mid} + ${chunk.length - mid}`)
-    await commitChunkAdaptive(chunk.slice(0, mid), addToBatch, null)
-    await commitChunkAdaptive(chunk.slice(mid), addToBatch, extra)
+    await commitChunkAdaptive(chunk.slice(0, mid), addToBatch, null, true)
+    await commitChunkAdaptive(chunk.slice(mid), addToBatch, extra, true)
   }
 }
 
@@ -1138,13 +1143,17 @@ export async function savePlayersToSubcollection(dynastyId, players, options = {
 
     console.log(`[savePlayersToSubcollection] Saving ${playersToSave.length} players to dynasty ${dynastyId}${pidsToRemove.length ? ` (+${pidsToRemove.length} targeted removals)` : ''}`)
 
+    // Not awaited until the end: commits keep their order anyway, and without
+    // a connection the players below would never be handed to Firestore.
+    const removals = []
     if (pidsToRemove.length > 0) {
       for (let i = 0; i < pidsToRemove.length; i += BATCH_SIZE) {
         const batch = writeBatch(db)
         pidsToRemove.slice(i, i + BATCH_SIZE).forEach(id => {
           batch.delete(doc(db, DYNASTIES_COLLECTION, dynastyId, PLAYERS_SUBCOLLECTION, id))
         })
-        await commitBatch(batch)
+        removals.push(commitBatch(batch, { oneOfMany: pidsToRemove.length > BATCH_SIZE }))
+        removals.at(-1).catch(() => {})
       }
     }
 
@@ -1173,7 +1182,7 @@ export async function savePlayersToSubcollection(dynastyId, players, options = {
             orphanedIds.slice(i, i + BATCH_SIZE).forEach(id => {
               batch.delete(doc(db, DYNASTIES_COLLECTION, dynastyId, PLAYERS_SUBCOLLECTION, id))
             })
-            await commitBatch(batch)
+            await commitBatch(batch, { oneOfMany: orphanedIds.length > BATCH_SIZE })
           }
           await waitForPendingWrites(db)
         }
@@ -1185,7 +1194,7 @@ export async function savePlayersToSubcollection(dynastyId, players, options = {
           orphanedIds.slice(i, i + BATCH_SIZE).forEach(id => {
             batch.delete(doc(db, DYNASTIES_COLLECTION, dynastyId, PLAYERS_SUBCOLLECTION, id))
           })
-          await commitBatch(batch)
+          await commitBatch(batch, { oneOfMany: orphanedIds.length > BATCH_SIZE })
         }
         await waitForPendingWrites(db)
       }
@@ -1236,7 +1245,7 @@ export async function savePlayersToSubcollection(dynastyId, players, options = {
       const chunk = playerChunks[batchNum]
       await commitChunkAdaptive(chunk, (batch, p) => {
         batch.set(doc(db, DYNASTIES_COLLECTION, dynastyId, PLAYERS_SUBCOLLECTION, p.pid), p.data)
-      })
+      }, null, playerChunks.length > 1)
       playersSaved += chunk.length
       console.log(`[savePlayersToSubcollection] Batch ${batchNum + 1}/${playerChunks.length} committed locally (${chunk.length} players)`)
       // Report progress so the create UI can show a moving bar during a big seed.
@@ -1251,6 +1260,8 @@ export async function savePlayersToSubcollection(dynastyId, players, options = {
         await new Promise(resolve => setTimeout(resolve, delayMs))
       }
     }
+
+    await Promise.all(removals)
 
     console.log(`[savePlayersToSubcollection] All batches committed locally - waiting for server sync...`)
 
@@ -1403,7 +1414,7 @@ export async function saveRecruitingDatabaseSubcollection(dynastyId, players) {
       orphanedIds.slice(i, i + BATCH_SIZE).forEach(id => {
         batch.delete(doc(db, DYNASTIES_COLLECTION, dynastyId, RECRUITING_DATABASE_SUBCOLLECTION, id))
       })
-      await commitBatch(batch)
+      await commitBatch(batch, { oneOfMany: orphanedIds.length > BATCH_SIZE })
     }
 
     // Write only the changed/new recruits (batched, small delay between batches
@@ -1427,6 +1438,7 @@ export async function saveRecruitingDatabaseSubcollection(dynastyId, players) {
         // Bump the main doc's lastModified in the SAME batch as the last chunk
         // so other devices' dynasty listener notices the change.
         isLast ? (batch) => bumpDynastyLastModifiedInBatch(batch, dynastyId) : null,
+        recruitChunks.length > 1,
       )
       if (!isLast) {
         await new Promise(resolve => setTimeout(resolve, recruitChunks.length > 3 ? 300 : 200))
@@ -1737,6 +1749,7 @@ export async function saveGamesToSubcollection(dynastyId, games, options = {}) {
     // Targeted removals (diff-based saves): delete exactly the ids the
     // caller knows were removed — no full-collection orphan scan.
     const idsToRemove = Array.isArray(removeIds) ? removeIds.map(String).filter(Boolean) : []
+    const removals = [] // awaited at the end, see savePlayersToSubcollection
     if (idsToRemove.length > 0) {
       console.log(`[saveGamesToSubcollection] Removing ${idsToRemove.length} games by id (targeted)`)
       for (let i = 0; i < idsToRemove.length; i += BATCH_SIZE) {
@@ -1744,7 +1757,8 @@ export async function saveGamesToSubcollection(dynastyId, games, options = {}) {
         idsToRemove.slice(i, i + BATCH_SIZE).forEach(id => {
           batch.delete(doc(db, DYNASTIES_COLLECTION, dynastyId, GAMES_SUBCOLLECTION, id))
         })
-        await commitBatch(batch)
+        removals.push(commitBatch(batch, { oneOfMany: idsToRemove.length > BATCH_SIZE }))
+        removals.at(-1).catch(() => {})
       }
     }
 
@@ -1785,14 +1799,17 @@ export async function saveGamesToSubcollection(dynastyId, games, options = {}) {
               batch.delete(gameRef)
             }
 
-            await commitBatch(batch)
+            await commitBatch(batch, { oneOfMany: orphanedIds.length > BATCH_SIZE })
           }
         }
       }
     }
 
     // Save games (skip if empty)
-    if (gamesToSave.length === 0) return
+    if (gamesToSave.length === 0) {
+      await Promise.all(removals)
+      return
+    }
 
     // Surface duplicate ids — see the matching check in
     // savePlayersToSubcollection (same silent last-wins collapse).
@@ -1826,7 +1843,7 @@ export async function saveGamesToSubcollection(dynastyId, games, options = {}) {
       const chunk = gameChunks[batchNum]
       await commitChunkAdaptive(chunk, (batch, g) => {
         batch.set(doc(db, DYNASTIES_COLLECTION, dynastyId, GAMES_SUBCOLLECTION, g.id), g.data)
-      })
+      }, null, gameChunks.length > 1)
 
       // Add delay between batches to prevent "Write stream exhausted" error
       // — same protection savePlayersToSubcollection already has, and the
@@ -1839,6 +1856,7 @@ export async function saveGamesToSubcollection(dynastyId, games, options = {}) {
         await new Promise(resolve => setTimeout(resolve, delayMs))
       }
     }
+    await Promise.all(removals)
   } catch (error) {
     console.error('Error saving games to subcollection:', error)
     throw error
@@ -1927,7 +1945,7 @@ export async function saveTeamFutureSubcollection(dynastyId, teamFuture) {
       batch.set(doc(db, DYNASTIES_COLLECTION, dynastyId, TEAM_FUTURE_SUBCOLLECTION, String(tid)), sanitizeForFirestore(data))
     }
     bumpDynastyLastModifiedInBatch(batch, dynastyId)
-    await commitBatch(batch)
+    await commitBatch(batch, { oneOfMany: entries.length > BATCH_SIZE })
   }
 }
 
@@ -2053,6 +2071,7 @@ export async function saveRecruitingClassesSubcollection(dynastyId, recruitingCl
       chunks[batchNum],
       (batch, p) => batch.set(doc(db, DYNASTIES_COLLECTION, dynastyId, RECRUITING_CLASSES_SUBCOLLECTION, p.id), p.data),
       (batch) => bumpDynastyLastModifiedInBatch(batch, dynastyId),
+      chunks.length > 1,
     )
     if (batchNum + 1 < chunks.length) {
       const delayMs = chunks.length > 3 ? 300 : 200
@@ -2789,7 +2808,7 @@ async function deleteSubcollection(dynastyId, subcollectionName) {
       for (const docSnap of snapshot.docs.slice(i, i + BATCH_SIZE)) {
         batch.delete(docSnap.ref)
       }
-      batches.push(commitBatch(batch))
+      batches.push(commitBatch(batch, { oneOfMany: true }))
     }
     await Promise.all(batches)
   } catch (error) {

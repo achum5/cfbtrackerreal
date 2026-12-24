@@ -12633,6 +12633,11 @@ export function DynastyProvider({ children }) {
         // parallel fast path.
         const isCalendarWrite = ['currentYear', 'currentPhase', 'currentWeek']
           .some(k => k in mainDocUpdates)
+        // Without a connection those writes can't succeed yet, and waiting for
+        // them would keep the new week in this page's memory only. They are
+        // queued ahead of it, except a roster or games save, which can be many
+        // commits.
+        const isQueuedAhead = globalThis.navigator?.onLine === false && !wrotePlayersSubcollection && !wroteGamesSubcollection
         // Firestore answers a malformed payload with a bare `invalid-argument`
         // naming NOTHING. On a whole-league sync payload that's unactionable —
         // it cost days of back-and-forth once already. Audit only on failure
@@ -12654,7 +12659,7 @@ export function DynastyProvider({ children }) {
           }
           throw err
         })
-        if (isCalendarWrite && subcollectionPromises.length > 0) {
+        if (isCalendarWrite && subcollectionPromises.length > 0 && !isQueuedAhead) {
           writePromises.length = 0
           writePromises.push(
             withPayloadDiagnostics(
