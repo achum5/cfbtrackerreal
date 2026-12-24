@@ -3027,6 +3027,21 @@ export function applyGameRanksToTeams(dynasty, game) {
   return teamsCopy
 }
 
+/** The same as updateDynasty paths, for the ranks the save actually changes. */
+export function gameRankUpdates(dynasty, game) {
+  const week = rankSlotForGame(game)
+  const teams = applyGameRanksToTeams(dynasty, game)
+  const rankOf = (map, tid) => map?.[tid]?.byYear?.[game.year]?.rankByWeek?.[week]
+  const updates = {}
+  for (const tid of [game?.team1Tid, game?.team2Tid]) {
+    const rank = tid == null ? undefined : rankOf(teams, tid)
+    if (rank !== undefined && rank !== rankOf(dynasty?.teams, tid)) {
+      updates[`teams.${tid}.byYear.${game.year}.rankByWeek.${week}`] = rank
+    }
+  }
+  return updates
+}
+
 /**
  * Apply a Top 25 sheet sync-back diff to dynasty.teams. Diff shape
  * matches readTop25FromSheet's output:
@@ -3918,6 +3933,58 @@ export function buildRecordUpdatePayload(dynasty, tid, year) {
   Object.assign(updates, buildByTeamYearUpdates('teamCalculatedRecordByTeamYear', dynasty, tid, year, recordPayload))
 
   return updates
+}
+
+/**
+ * Saved-record updates for the teams whose games in `gone` (old game records)
+ * no longer stand in `nextGames`. The saved copy of a record outlives its game
+ * otherwise, and wins because it covers more games.
+ *
+ * A saved record with MORE games than were logged came from entered standings,
+ * for a team whose games aren't all in the app. It stays as it is.
+ */
+export function recordUpdatesForRemovedGames(dynasty, gone, nextGames) {
+  const next = { ...dynasty, games: nextGames }
+  const total = (r) => (r?.wins || 0) + (r?.losses || 0)
+  const teamSeasons = new Map()
+  for (const g of gone || []) {
+    for (const tid of [g?.team1Tid, g?.team2Tid]) {
+      if (tid != null && g.year != null) teamSeasons.set(`${tid}|${g.year}`, [Number(tid), Number(g.year)])
+    }
+  }
+  const updates = {}
+  for (const [tid, year] of teamSeasons.values()) {
+    const logged = total(calculateTeamRecordFromGames(dynasty, tid, year))
+    const isCopy = (saved) => total(saved) > 0 && total(saved) <= logged
+    if (isCopy(dynasty.teams?.[tid]?.byYear?.[year]?.record)) {
+      Object.assign(updates, buildRecordUpdatePayload(next, tid, year))
+    }
+    // Where older versions kept it (a typed record has no conference numbers).
+    const older = lookupByTeamYear(dynasty.teamRecordsByTeamYear, dynasty, tid, year)
+    if (older?.confWins !== undefined && !older.manual && isCopy(older)) {
+      const { wins, losses, confWins, confLosses } = calculateTeamRecordFromGames(next, tid, year)
+      Object.assign(updates, buildByTeamYearUpdates('teamRecordsByTeamYear', dynasty, tid, year, { wins, losses, confWins, confLosses }))
+    }
+  }
+  return updates
+}
+
+/**
+ * `games` without `removed`. A playoff game takes the winner it sent on with
+ * it, unless that next game has been played. Returns { games, changed }, the
+ * second being the next-round games that need saving.
+ */
+export function withoutGame(games, removed) {
+  const rest = (games || []).filter(g => String(g?.id) !== String(removed.id))
+  const nextSlot = CFP_BRACKET_SLOTS[removed.cfpSlot]?.feedsInto
+  const nextGame = nextSlot && rest.find(g => g?.cfpSlot === nextSlot && Number(g.year) === Number(removed.year))
+  if (!nextGame || hasScores(nextGame) || !hasScores(removed)) return { games: rest, changed: [] }
+  const lead = Number(removed.team1Score) - Number(removed.team2Score)
+  const winner = lead === 0 ? null : lead > 0 ? removed.team1Tid : removed.team2Tid
+  const side = ['team1Tid', 'team2Tid'].find(key => sameTid(nextGame[key], winner))
+  if (!side) return { games: rest, changed: [] }
+  const changed = [{ ...nextGame, [side]: null }]
+  return { games: upsertGames(rest, changed), changed }
 }
 
 /**
@@ -8368,10 +8435,18 @@ export function DynastyProvider({ children }) {
     return getDynastyGames(dynasty)
   }
 
-  // After a targeted cloud write: put the written games into the latest state.
-  const patchSavedGames = (dynastyId, savedGames) => {
+  // After a targeted cloud write: put the written games (and any other `fields`
+  // written with them) into the latest state. Never write a dynasty read before
+  // the save back whole: that undoes everything else the save stored.
+  const patchSavedGames = (dynastyId, savedGames, { removedIds = [], fields = {} } = {}) => {
+    const removed = new Set(removedIds.map(String))
     const patch = (d) => (d && String(d.id) === String(dynastyId)
-      ? { ...d, games: upsertGames(d.games, savedGames), lastModified: Date.now() }
+      ? {
+          ...d,
+          ...fields,
+          games: upsertGames((d.games || []).filter(g => !removed.has(String(g?.id))), savedGames),
+          lastModified: Date.now(),
+        }
       : d)
     setDynasties(prev => prev.map(patch))
     setCurrentDynasty(patch)
@@ -14086,9 +14161,8 @@ export function DynastyProvider({ children }) {
     // Sync per-team-per-week ranks. User games store entering rank
     // directly; CPU games' stored rank is the EA-screenshot post-game
     // rank, which equals each team's entering-next-week rank.
-    if (typeof game.team1Rank === 'number' || typeof game.team2Rank === 'number') {
-      updates.teams = applyGameRanksToTeams(dynasty, game)
-    }
+    const rankUpdates = gameRankUpdates(dynasty, game)
+    Object.assign(updates, rankUpdates)
 
     // Determine if we need to process box score stats
     const hasBoxScoreToProcess = cleanGameData.boxScore && !isCPUGame
@@ -14160,17 +14234,9 @@ export function DynastyProvider({ children }) {
         await settleOrProceed(saveGameToSubcollection(dynastyId, game), 10000, `addGame(${dynastyId})`)
         lastGamesUpdateTimestampRef.current = Date.now()
         console.log(`[addGame] Single game saved successfully: ${game.id}`)
+        if (Object.keys(rankUpdates).length > 0) await updateDynasty(dynastyId, rankUpdates)
 
-        // Update local React state
-        const updatedDynasty = { ...dynasty, games: updatedGames, lastModified: Date.now() }
-
-        setDynasties(prev => prev.map(d =>
-          String(d.id) === String(dynastyId) ? updatedDynasty : d
-        ))
-
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        patchSavedGames(dynastyId, [game])
 
         return game
       } catch (error) {
@@ -14205,24 +14271,12 @@ export function DynastyProvider({ children }) {
         lastGamesUpdateTimestampRef.current = Date.now()
         lastPlayersUpdateTimestampRef.current = Date.now()
 
-        // Update local React state with the FULL updated arrays so the
-        // UI reflects the new player stats immediately (the in-memory
-        // updatedPlayers has the unchanged-by-reference + the changed
+        if (Object.keys(rankUpdates).length > 0) await updateDynasty(dynastyId, rankUpdates)
+
+        // The FULL updated players array, so the UI reflects the new stats
+        // immediately (it has the unchanged-by-reference + the changed
         // mutations both).
-        const updatedDynasty = {
-          ...dynasty,
-          games: updatedGames,
-          players: updates.players,
-          lastModified: Date.now(),
-        }
-
-        setDynasties(prev => prev.map(d =>
-          String(d.id) === String(dynastyId) ? updatedDynasty : d
-        ))
-
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        patchSavedGames(dynastyId, [game], { fields: { players: updates.players } })
 
         return game
       } catch (error) {
@@ -14295,13 +14349,7 @@ export function DynastyProvider({ children }) {
       }
     }
 
-    // Per-team-per-week rank update from this game's stored ranks.
-    // Same EA-shift rule: user games' rank → rankByWeek[gameWeek];
-    // CPU games' rank → rankByWeek[gameWeek + 1].
-    let teamsUpdate = null
-    if (typeof gameData.team1Rank === 'number' || typeof gameData.team2Rank === 'number') {
-      teamsUpdate = applyGameRanksToTeams(dynasty, gameData)
-    }
+    const otherUpdates = { ...recordUpdates, ...gameRankUpdates(dynasty, gameData) }
 
     // OPTIMIZED PATH: Cloud storage - save all games in ONE batch + record updates
     if (isCloudStorage) {
@@ -14335,26 +14383,15 @@ export function DynastyProvider({ children }) {
 
         // Update dynasty document with ONLY record updates (not games array)
         // This is the key optimization - we don't rewrite all 261 games
-        const cloudUpdates = { ...recordUpdates }
-        if (teamsUpdate) cloudUpdates.teams = teamsUpdate
-        if (Object.keys(cloudUpdates).length > 0) {
-          console.log('[updateGame] Updating dynasty with record updates only:', Object.keys(cloudUpdates))
-          await updateDynasty(dynastyId, cloudUpdates, { skipGamesSubcollection: true })
+        if (Object.keys(otherUpdates).length > 0) {
+          console.log('[updateGame] Updating dynasty with record updates only:', Object.keys(otherUpdates))
+          await updateDynasty(dynastyId, otherUpdates, { skipGamesSubcollection: true })
         }
 
         // Re-stamp now that writes are durable.
         lastGamesUpdateTimestampRef.current = Date.now()
 
-        // Update local React state
-        const updatedDynasty = { ...dynasty, games: updatedGames, lastModified: Date.now() }
-
-        setDynasties(prev => prev.map(d =>
-          String(d.id) === String(dynastyId) ? updatedDynasty : d
-        ))
-
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        patchSavedGames(dynastyId, gamesToSave)
 
         console.log(`[updateGame] SUCCESS: Saved ${gamesToSave.length} game(s) in 1 batch with ${Object.keys(recordUpdates).length} record fields`)
         return gameData
@@ -14380,11 +14417,10 @@ export function DynastyProvider({ children }) {
           if (fullPropGame) fallbackGames.push(fullPropGame)
         }
         await settleOrProceed(saveWeeklyGamesChanges(dynastyId, fallbackGames, []), 10000, `updateGame:fallback(${dynastyId})`)
-        const cloudUpdates = { ...recordUpdates }
-        if (teamsUpdate) cloudUpdates.teams = teamsUpdate
-        if (Object.keys(cloudUpdates).length > 0) {
-          await updateDynasty(dynastyId, cloudUpdates, { skipGamesSubcollection: true })
+        if (Object.keys(otherUpdates).length > 0) {
+          await updateDynasty(dynastyId, otherUpdates, { skipGamesSubcollection: true })
         }
+        patchSavedGames(dynastyId, fallbackGames)
       } catch (retryError) {
         console.error('[updateGame] Cloud fallback also failed:', retryError)
         throw retryError
@@ -14392,9 +14428,7 @@ export function DynastyProvider({ children }) {
     } else {
       // Local storage: full-array batch update (safe for IndexedDB, no orphan risk)
       console.log(`[updateGame] Local storage: batch update via updateDynasty`)
-      const batchUpdates = { games: updatedGames, ...recordUpdates }
-      if (teamsUpdate) batchUpdates.teams = teamsUpdate
-      await updateDynasty(dynastyId, batchUpdates)
+      await updateDynasty(dynastyId, { games: updatedGames, ...otherUpdates })
     }
 
     return gameData
@@ -14608,7 +14642,8 @@ export function DynastyProvider({ children }) {
     const target = games.find(g => String(g.id) === String(gameId))
     if (!target) throw new Error(`deleteGame: game ${gameId} not found`)
 
-    const updatedGames = games.filter(g => String(g.id) !== String(gameId))
+    const { games: updatedGames, changed: nextRoundGames } = withoutGame(games, target)
+    const recordUpdates = recordUpdatesForRemovedGames(dynasty, [target], updatedGames)
     const yearOfGame = Number(target.year)
     const hadBoxScore = !!target.boxScore || !!target.statsContributed
 
@@ -14625,6 +14660,7 @@ export function DynastyProvider({ children }) {
         lastGamesUpdateDynastyIdRef.current = dynastyId
 
         await deleteGameFromSubcollection(dynastyId, gameId)
+        await saveWeeklyGamesChanges(dynastyId, nextRoundGames, [])
 
         // Local state — optimistic and immediate. Same shape the
         // addGame fast path uses.
@@ -14639,9 +14675,10 @@ export function DynastyProvider({ children }) {
         console.error('[deleteGame] Fast-path delete failed, falling back to full updateDynasty:', err)
         await updateDynasty(dynastyId, { games: updatedGames })
       }
+      if (Object.keys(recordUpdates).length > 0) await updateDynasty(dynastyId, recordUpdates)
     } else {
       // Local-storage path: write through updateDynasty.
-      await updateDynasty(dynastyId, { games: updatedGames })
+      await updateDynasty(dynastyId, { games: updatedGames, ...recordUpdates })
     }
 
     // Re-aggregate that year's player stats so season totals don't
@@ -14699,11 +14736,7 @@ export function DynastyProvider({ children }) {
 
         await settleOrProceed(saveGameToSubcollection(dynastyId, updatedGame), 10000, `patchGameFields(${dynastyId})`)
 
-        const updatedDynasty = { ...dynasty, games: updatedGames, lastModified: Date.now() }
-        setDynasties(prev => prev.map(d => String(d.id) === String(dynastyId) ? updatedDynasty : d))
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        patchSavedGames(dynastyId, [updatedGame])
         return updatedGame
       } catch (error) {
         console.error('[patchGameFields] Single-game write failed, falling back to batch:', error)
@@ -14805,6 +14838,10 @@ export function DynastyProvider({ children }) {
     const dynasty = await findDynastyById(dynastyId)
     if (!dynasty) return
 
+    const deletedIds = new Set(gameIdsToDelete.map(String))
+    const recordUpdates = recordUpdatesForRemovedGames(
+      dynasty, (dynasty.games || []).filter(g => deletedIds.has(String(g?.id))), localGamesArray)
+
     const looksLikeFirebaseId = typeof dynastyId === 'string' && dynastyId.length >= 20 && !/^\d+$/.test(dynastyId)
     const isCloudStorage = looksLikeFirebaseId || (dynasty.storageType === 'cloud' && user)
 
@@ -14817,15 +14854,12 @@ export function DynastyProvider({ children }) {
 
         await settleOrProceed(saveWeeklyGamesChanges(dynastyId, gamesToSet, gameIdsToDelete), 10000, `saveGameSetChanges(${dynastyId})`)
 
-        if (extraUpdates && Object.keys(extraUpdates).length > 0) {
-          await updateDynasty(dynastyId, extraUpdates, { skipGamesSubcollection: true })
+        const otherUpdates = { ...extraUpdates, ...recordUpdates }
+        if (Object.keys(otherUpdates).length > 0) {
+          await updateDynasty(dynastyId, otherUpdates, { skipGamesSubcollection: true })
         }
 
-        const updatedDynasty = { ...dynasty, ...extraUpdates, games: localGamesArray, lastModified: Date.now() }
-        setDynasties(prev => prev.map(d => String(d.id) === String(dynastyId) ? updatedDynasty : d))
-        if (String(currentDynasty?.id) === String(dynastyId)) {
-          setCurrentDynasty(updatedDynasty)
-        }
+        patchSavedGames(dynastyId, gamesToSet, { removedIds: gameIdsToDelete, fields: extraUpdates })
         lastGamesUpdateTimestampRef.current = Date.now()
         return
       } catch (error) {
@@ -14834,7 +14868,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Local-storage / fallback: full updateDynasty.
-    await updateDynasty(dynastyId, { games: localGamesArray, ...extraUpdates })
+    await updateDynasty(dynastyId, { games: localGamesArray, ...extraUpdates, ...recordUpdates })
   }
 
   // Save a week's worth of CPU/league-wide regular-season game records.
@@ -18499,6 +18533,9 @@ export function DynastyProvider({ children }) {
     // than only ever appending new records.
     const diff = computeScheduleDiff(dynasty, schedule, tid, year)
     const allGames = applyScheduleDiff(dynasty.games || [], diff)
+    const replacedIds = new Set([...diff.toRemove, ...diff.toUpdate].map(x => x.gameId))
+    const recordUpdates = recordUpdatesForRemovedGames(
+      dynasty, (dynasty.games || []).filter(g => replacedIds.has(g.id)), allGames)
 
     // Use updatedSchedule (with gameIds + opponentTid + isBye) instead of raw schedule
     const scheduleToSave = diff.updatedSchedule
@@ -18589,7 +18626,7 @@ export function DynastyProvider({ children }) {
       }
     }
 
-    await updateDynasty(dynastyId, scheduleUpdates)
+    await updateDynasty(dynastyId, { ...scheduleUpdates, ...recordUpdates })
   }
 
   const saveRoster = async (dynastyId, players, options = {}) => {
