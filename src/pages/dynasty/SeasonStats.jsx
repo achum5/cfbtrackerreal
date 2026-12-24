@@ -1,11 +1,12 @@
 import { useState, useMemo, useEffect } from 'react'
 import { Link, useParams, useNavigate } from 'react-router-dom'
-import { useDynasty, recalculateStatsFromBoxScores } from '../../context/DynastyContext'
+import { useDynasty, withSeasonStats } from '../../context/DynastyContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { getTeamLogoByTid } from '../../data/teams'
 import { getAbbrFromTid } from '../../data/teamRegistry'
 import { getPlayerTid } from '../../data/rosterModel'
 import { groupForPosition } from '../../data/positionGroups'
+import { passerRating } from '../../utils/passerRating'
 import { PageHero, Card, EmptyState, Select, Input } from '../../components/ui'
 import SortableStatsTable from '../../components/SortableStatsTable'
 
@@ -56,17 +57,6 @@ function rate(n, d) {
 }
 function pct(n, d) {
   return d > 0 ? (n / d) * 100 : 0
-}
-// Standard NCAA passer-efficiency formula — same one DynastyRecords.jsx
-// uses for its Passing leaderboard's Passer Rating column. There is no
-// ESPN-style QBR tracked anywhere in this app.
-function passerRating(cmp, att, yds, td, int) {
-  if (att <= 0) return 0
-  const a = Math.max(0, Math.min(((cmp / att) - 0.3) * 20, 2.375))
-  const b = Math.max(0, Math.min(((yds / att) - 3) * 0.25, 2.375))
-  const c = Math.max(0, Math.min((td / att) * 20, 2.375))
-  const d = Math.max(0, 2.375 - ((int / att) * 25))
-  return ((a + b + c + d) / 6) * 100
 }
 
 // Raw statsByYear[year][category] -> flat numeric row, field names
@@ -125,7 +115,7 @@ function statColumn(key, label, { format } = {}) {
       const v = r[key] ?? 0
       if (format === 'pct') return fmtPct(v)
       if (format === 'avg') return fmt1(v)
-      return Math.round(v).toLocaleString()
+      return v.toLocaleString(undefined, { maximumFractionDigits: 1 })
     },
   }
 }
@@ -212,17 +202,11 @@ export default function SeasonStats() {
 
   const teamsSource = currentDynasty?.teams || currentDynasty?.customTeams
 
-  // player.statsByYear is only recomputed from game.boxScore on a few
-  // narrow triggers (revert week, a manual Danger Zone "Sync Stats") — it
-  // is NOT refreshed automatically after every CFB27 "Sync from Save", so
-  // trusting it directly can show a stale partial-season total (e.g. an
-  // OL pancake count frozen from whenever it last ran). Recomputing it
-  // live from the actual box scores here — the same pure aggregator the
-  // app's own recovery paths use — guarantees this page always matches
-  // the real, current game-by-game data instead of a cached snapshot.
+  // Box scores and stored totals can each be ahead of the other, see
+  // withSeasonStats.
   const freshPlayers = useMemo(() => {
     if (!currentDynasty?.players || effectiveYear == null) return currentDynasty?.players || []
-    return recalculateStatsFromBoxScores(currentDynasty.players, currentDynasty.games || [], effectiveYear)
+    return withSeasonStats(currentDynasty.players, currentDynasty.games || [], effectiveYear)
   }, [currentDynasty?.players, currentDynasty?.games, effectiveYear])
 
   const rows = useMemo(() => {

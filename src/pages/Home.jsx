@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useMemo } from 'react'
-import { Link, useSearchParams, useNavigate } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useDynasty, getTeamConferenceForDynasty } from '../context/DynastyContext'
 import { useAuth } from '../context/AuthContext'
 import { getTeamLogo } from '../data/teams'
@@ -18,6 +18,9 @@ import { useToast } from '../components/ui/Toast'
 import { PAYWALL_ENABLED, PREMIUM_PRICE_PER_MO } from '../config/billing'
 import { confirmCheckout, isFreeGrant } from '../services/subscriptionService'
 import { getEditionConfig, getEditionKey } from '../editions'
+import { getSubcollectionServerCount } from '../services/dynastyService'
+import { findPossibleDuplicates } from '../utils/duplicateDynasties'
+import { takeDynastyCopy } from '../utils/dynastyCopy'
 
 // Resolve the tid THIS viewer controls in a dynasty. In a shared/online
 // league the dynasty-doc currentTid + teamName track the OWNER's team, so a
@@ -107,11 +110,10 @@ function getWeekPhaseDisplay(dynasty) {
 }
 
 export default function Home() {
-  const { dynasties, deleteDynasty, importDynasty, importDynastyFromUrl, exportDynasty, updateDynasty, createDynasty, migrateDynastyStorage, loading, cloudSyncing } = useDynasty()
+  const { dynasties, deleteDynasty, importDynasty, importDynastyFromUrl, importDynastyData, exportDynasty, updateDynasty, migrateDynastyStorage, loading, cloudSyncing } = useDynasty()
   const { user, isPremium, upgradeToPremium, manageSubscription, subscription } = useAuth()
   const { toast } = useToast()
   const [searchParams, setSearchParams] = useSearchParams()
-  const navigate = useNavigate()
   const [upgrading, setUpgrading] = useState(false)
   const [storageSwitchDynasty, setStorageSwitchDynasty] = useState(null)
 
@@ -216,62 +218,40 @@ export default function Home() {
   const nonStarredDynasties = dynasties.filter(d => !d.favorite)
   const hasNonStarred = nonStarredDynasties.length > 0
 
-  const duplicateGroups = useMemo(() => {
-    const groups = {}
-    for (const d of dynasties) {
-      const key = `${d.teamName}||${d.startYear ?? ''}`
-      if (!groups[key]) groups[key] = []
-      groups[key].push(d)
-    }
-    return Object.values(groups).filter(g => g.length > 1)
-  }, [dynasties])
-  const totalDuplicatesToDelete = duplicateGroups.reduce((sum, g) => sum + g.length - 1, 0)
+  const [cloudGameCounts, setCloudGameCounts] = useState({})
 
-  // Effect 1: consume localStorage immediately when ?importCopy=true fires —
-  // does NOT depend on createDynasty so the ref is always set and the payload
-  // always consumed before createDynasty is ready, preventing the old race
-  // where "if (!createDynasty) return" exited without latching the ref and
-  // the effect re-fired (and re-read localStorage) on the next render.
-  const importCopyRanRef = useRef(false)
-  const [pendingCopyData, setPendingCopyData] = useState(null)
+  const duplicateGroups = useMemo(() => findPossibleDuplicates(dynasties, user?.uid), [dynasties, user?.uid])
+  const possibleDuplicates = duplicateGroups.reduce((sum, g) => sum + g.length - 1, 0)
+
+  // "Copy Dynasty" on a share link lands here. Waits for the dynasties already
+  // on this device, so the copy is added to them.
   useEffect(() => {
-    if (searchParams.get('importCopy') !== 'true') return
-    if (importCopyRanRef.current) return
-    importCopyRanRef.current = true
-
-    const raw = localStorage.getItem('dynastyCopyData')
-    localStorage.removeItem('dynastyCopyData')
-    setSearchParams({}, { replace: true })
-    if (!raw) return
-    try {
-      setPendingCopyData(JSON.parse(raw))
-    } catch (err) {
-      console.error('Error parsing dynasty copy data:', err)
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchParams])
-
-  // Effect 2: create dynasty once both pending payload and createDynasty are ready.
-  useEffect(() => {
-    if (!pendingCopyData || !createDynasty) return
-    const data = pendingCopyData
-    setPendingCopyData(null)
-    createDynasty(data)
-      .then((newDynasty) => { if (newDynasty?.id) navigate(`/dynasty/${newDynasty.id}`) })
+    if (loading) return
+    const copy = takeDynastyCopy()
+    if (!copy) return
+    setImporting(true)
+    setImportProgress({ stage: 'starting', message: 'Copying dynasty...', progress: 0 })
+    importDynastyData(copy, setImportProgress)
+      .then(() => toast.success('Dynasty copied.'))
       .catch((error) => {
-        console.error('Error creating copied dynasty:', error)
-        toast.error('Failed to copy dynasty. Please try again.')
+        console.error('Error copying dynasty:', error)
+        toast.error(`Could not copy the dynasty. ${error?.message || 'Please try again.'}`)
+      })
+      .finally(() => {
+        setImporting(false)
+        setImportProgress(null)
       })
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingCopyData, createDynasty])
+  }, [loading])
 
   // A shared dynasty the current user does NOT own. For these, the trash
   // action LEAVES the league rather than deleting it — only the commish
   // (owner) can delete a dynasty (enforced by Firestore rules and the
   // deleteDynasty guard in DynastyContext). Label it honestly so a member
-  // doesn't think they're wiping the whole league.
+  // doesn't think they're wiping the whole league. Only cloud dynasties are
+  // shared: one on this device is deleted for good, whoever it came from.
   const isSharedMember = (dynasty) =>
-    !!user && !!dynasty?.userId && String(dynasty.userId) !== String(user.uid)
+    dynasty?.storageType === 'cloud' && !!user && !!dynasty?.userId && String(dynasty.userId) !== String(user.uid)
 
   const handleDeleteClick = (e, dynasty) => {
     e.preventDefault()
@@ -472,13 +452,27 @@ export default function Home() {
   }
 
   const openDuplicateCleanup = () => {
-    const toDelete = new Set()
-    for (const group of duplicateGroups) {
-      const sorted = [...group].sort((a, b) => (b.lastModified || 0) - (a.lastModified || 0))
-      sorted.slice(1).forEach(d => toDelete.add(d.id))
-    }
-    setDuplicateDeleteSelection(toDelete)
+    setDuplicateDeleteSelection(new Set())
     setShowDuplicateCleanup(true)
+    // A cloud dynasty's games aren't loaded until it is opened.
+    for (const d of duplicateGroups.flat()) {
+      if (d.storageType !== 'cloud') continue
+      getSubcollectionServerCount(d.id, 'games')
+        .then(count => setCloudGameCounts(prev => ({ ...prev, [d.id]: count })))
+        .catch(err => console.warn('Could not count games:', err?.code || err?.message))
+    }
+  }
+
+  const duplicateDetails = (d) => {
+    const loaded = (d.games || []).length
+    const counted = d.storageType === 'cloud' ? cloudGameCounts[d.id] : loaded
+    const games = counted == null ? null : Math.max(counted, loaded)
+    return [
+      `${d.startYear} to ${d.currentYear}`,
+      formatPhase(d.currentPhase),
+      games == null ? 'games not counted' : `${games} game${games === 1 ? '' : 's'}`,
+      d.storageType === 'cloud' ? 'Cloud' : 'This device',
+    ].filter(Boolean).join(' · ')
   }
 
   const toggleDuplicateSelection = (id) => {
@@ -729,13 +723,13 @@ export default function Home() {
                 >
                   URL
                 </button>
-                {totalDuplicatesToDelete > 0 && (
+                {possibleDuplicates > 0 && (
                   <button
                     type="button"
                     onClick={openDuplicateCleanup}
-                    className="btn-refined btn-refined--danger"
+                    className="btn-refined"
                   >
-                    {totalDuplicatesToDelete === 1 ? '1 duplicate' : `${totalDuplicatesToDelete} duplicates`} — Clean up
+                    {possibleDuplicates === 1 ? '1 possible duplicate' : `${possibleDuplicates} possible duplicates`} — Review
                   </button>
                 )}
                 {hasNonStarred && (
@@ -1186,17 +1180,15 @@ export default function Home() {
       <Modal
         isOpen={showDuplicateCleanup}
         onClose={() => !deletingDuplicates && setShowDuplicateCleanup(false)}
-        title="Remove Duplicate Dynasties"
+        title="Possible Duplicates"
         size="md"
       >
         <p className="mb-4 text-sm text-txt-secondary">
-          The <strong className="text-txt-primary">Primary</strong> copy (most recently modified) in each group is always kept. Uncheck any others you also want to keep.
+          These dynasties have the same team and start year. They may still be different playthroughs, so compare the seasons and games before you delete one. The most recently changed one is kept. Starred and shared dynasties are never listed here.
         </p>
         <div className="space-y-5 mb-4 max-h-80 overflow-y-auto pr-1">
           {duplicateGroups.map((group) => {
-            const sorted = [...group].sort((a, b) => (b.lastModified || 0) - (a.lastModified || 0))
-            const primary = sorted[0]
-            const rest = sorted.slice(1)
+            const [primary, ...rest] = group
             return (
               <div key={primary.id}>
                 <p className="text-xs font-semibold text-txt-tertiary uppercase tracking-wider mb-2">{primary.teamName}</p>
@@ -1204,10 +1196,10 @@ export default function Home() {
                   <div className="flex items-center gap-3 px-3 py-2.5 rounded-md" style={{ backgroundColor: 'var(--surface-3)' }}>
                     <span className="w-4 h-4 flex-shrink-0" />
                     <div className="flex-1 min-w-0 text-sm text-txt-secondary">
-                      {primary.currentYear}{primary.currentPhase ? ` · ${formatPhase(primary.currentPhase)}` : ''}
+                      {duplicateDetails(primary)}
                       {primary.lastModified && <span className="text-txt-tertiary ml-2 text-xs">{getRelativeTime(primary.lastModified)}</span>}
                     </div>
-                    <span className="text-xs font-medium px-2 py-0.5 rounded" style={{ backgroundColor: 'var(--surface-4)', color: 'var(--text-secondary)' }}>Primary</span>
+                    <span className="text-xs font-medium px-2 py-0.5 rounded" style={{ backgroundColor: 'var(--surface-4)', color: 'var(--text-secondary)' }}>Kept</span>
                   </div>
                   {rest.map((d) => {
                     const checked = duplicateDeleteSelection.has(d.id)
@@ -1225,7 +1217,7 @@ export default function Home() {
                           className="w-4 h-4 flex-shrink-0"
                         />
                         <div className="flex-1 min-w-0 text-sm text-txt-primary">
-                          {d.currentYear}{d.currentPhase ? ` · ${formatPhase(d.currentPhase)}` : ''}
+                          {duplicateDetails(d)}
                           {d.lastModified && <span className="text-txt-tertiary ml-2 text-xs">{getRelativeTime(d.lastModified)}</span>}
                         </div>
                         {checked && <span className="text-xs font-medium flex-shrink-0" style={{ color: 'var(--accent-error)' }}>Delete</span>}

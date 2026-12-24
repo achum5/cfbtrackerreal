@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { useDynasty, isPlayerOnRoster } from '../context/DynastyContext'
-import { getSavedPlayersLeaving } from '../api/playersLeaving'
+import { useDynasty, isPlayerOnRoster, getPlayersLeaving } from '../context/DynastyContext'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from './ui/Toast'
 import { useConfirm } from './ui/ConfirmDialog'
@@ -154,7 +153,8 @@ FINAL CHECK before you send
 
   // Pre-fill the local grid with the players-leaving list already saved for this
   // year so re-opening the modal shows prior entries instead of a blank grid.
-  // Column order mirrors the local parser (Player, Transfer Reason):
+  // Source: this team's saved list for currentYear (what handlePlayersLeavingSave
+  // persisted). Column order mirrors the local parser (Player, Transfer Reason):
   // serialize playerName + reason. Rows need both values to round-trip.
   // Then append every senior whose eligibility is exhausted (RS Sr, or Sr with
   // 5+ games — see utils/graduatingSeniors.js) that the saved list doesn't
@@ -164,7 +164,7 @@ FINAL CHECK before you send
   // editable before saving, so a genuine exception (medical year, etc.) can
   // still be removed.
   const initialText = useMemo(() => {
-    const saved = getSavedPlayersLeaving(currentDynasty, currentYear)
+    const saved = getPlayersLeaving(currentDynasty, getCurrentTeamTid(currentDynasty), currentYear)
       .filter(p => p.playerName && p.reason)
     const listed = new Set(saved.map(p => normalizePlayerName(p.playerName)))
     const autoGrads = pickAutoGraduatingSeniors(rosterPlayers, currentYear)

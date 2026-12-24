@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { buildPlayersLeavingSave, getSavedPlayersLeaving } from '../playersLeaving'
+import { buildPlayersLeavingSave } from '../playersLeaving'
 
 const UK = 109
 const dynasty = {
@@ -36,6 +36,18 @@ describe('buildPlayersLeavingSave', () => {
     expect(updates.players.find(p => p.pid === 3).movementByYear[2027]).toBeUndefined()
   })
 
+  it('leaves the departures of another team\'s list alone', () => {
+    const ECU = 28
+    const theirs = [{ pid: 3, playerName: 'Was Leaving', reason: 'Playing Time' }]
+    const d = {
+      ...dynasty,
+      teams: { ...dynasty.teams, [ECU]: { tid: ECU, abbr: 'ECU', byYear: { 2027: { playersLeaving: theirs } } } },
+      playersLeavingByTeamYear: { [ECU]: { 2027: theirs } },
+    }
+    const { updates } = buildPlayersLeavingSave(d, [{ playerName: 'Grad Senior', reason: 'Graduating' }])
+    expect(updates.players.find(p => p.pid === 3)).toBe(dynasty.players[2])
+  })
+
   it('reports rows that match no roster player and stores them with a null pid', () => {
     const { updates, unmatchedRows } = buildPlayersLeavingSave(dynasty, [{ playerName: 'Ghost Name', reason: 'Graduating' }])
     expect(unmatchedRows).toEqual(['Ghost Name'])
@@ -47,26 +59,6 @@ describe('buildPlayersLeavingSave', () => {
     expect(updates.playersLeavingByTeamYear.UK[2027]).toHaveLength(1)
     expect(updates.playersLeavingByTeamYear[UK][2027]).toHaveLength(1)
     expect(updates.teams[UK].byYear[2027].playersLeaving).toHaveLength(1)
-  })
-
-  it('keeps two controlled teams\' lists apart', () => {
-    const TWO = 20
-    const two = {
-      ...dynasty,
-      userId: 'u', coachTeamByYear: { 2027: { tid: UK } },
-      coaches: Object.fromEntries([TWO, UK].map(tid => [tid, { controlledBy: 'u', byYear: { 2027: { teamTid: tid } } }])),
-      teams: { ...dynasty.teams, [TWO]: { tid: TWO, abbr: 'TWO', name: 'Second Team', byYear: {} } },
-      players: [...dynasty.players, { pid: 5, name: 'Other Senior', team: TWO, movementByYear: {} }],
-    }
-    const first = { ...two, ...buildPlayersLeavingSave(two, [{ playerName: 'Grad Senior', reason: 'Graduating' }]).updates }
-    const viewingSecond = { ...first, currentTid: TWO }
-    expect(getSavedPlayersLeaving(first, 2027)).toHaveLength(1)
-    expect(getSavedPlayersLeaving(viewingSecond, 2027)).toEqual([])
-    const both = { ...viewingSecond, ...buildPlayersLeavingSave(viewingSecond, [{ playerName: 'Other Senior', reason: 'Graduating' }]).updates }
-    expect(both.players.find(p => p.pid === 1).movementByYear[2027]).toEqual({ type: 'departure', departure: 'graduated' })
-    expect(both.playersLeavingByYear[2027].map(r => r.pid).sort()).toEqual([1, 5])
-    expect(getSavedPlayersLeaving(both, 2027).map(r => r.pid)).toEqual([5])
-    expect(getSavedPlayersLeaving({ ...both, currentTid: UK }, 2027).map(r => r.pid)).toEqual([1])
   })
 
   it('does not mutate the input dynasty', () => {

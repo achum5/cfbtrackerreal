@@ -17,7 +17,7 @@ import { sideOfPosition } from '../../utils/outlookBoard'
 import { finePositionGroup } from '../../data/positionGroups'
 import { POSITION_FILTER_OPTIONS, matchesPositionFilter } from '../../utils/recruitFilters'
 import TeamPermissionBanner from '../../components/TeamPermissionBanner'
-import { partitionRecruitingRows, reconcileRecruitingRows, isOpenTarget, isMyTarget, resolveTargetCommitment, buildCommitmentRecord } from '../../utils/recruitingTargets'
+import { partitionRecruitingRows, reconcileRecruitingRows, isOpenTarget, isMyTarget, resolveTargetCommitment, takeBackCommitment, buildCommitmentRecord } from '../../utils/recruitingTargets'
 import { nextFreePid } from '../../api/pids'
 import { applyCommitRows } from '../../utils/applyCommitRows'
 import { playersArrivingForTeamYear, classOriginTid } from '../../utils/classArrivals'
@@ -86,7 +86,7 @@ const VIEW_MODE_OPTIONS = [
 ]
 
 export default function Recruiting() {
-  const { currentDynasty, updateDynasty, isViewOnly } = useDynasty()
+  const { currentDynasty, updateDynasty, deletePlayer, isViewOnly } = useDynasty()
   const { tid: tidParam, year: urlYear } = useParams()
   const navigate = useNavigate()
   const pathPrefix = usePathPrefix()
@@ -599,29 +599,38 @@ export default function Recruiting() {
     await updateDynasty(currentDynasty.id, updates, { changedPlayerPids: changedPids })
   }
 
-  // Remove a committed recruit that's stuck on the board (no decommit action
-  // existed before). Deletes the player from dynasty.players AND strips them
-  // from every commitments bucket in one write, so they leave both stores and
-  // the class score updates. `removeTarget` holds the pending recruit while the
-  // confirm dialog is open.
+  // Take back a commitment: strip it from every commitments bucket. The player
+  // record goes too only when it exists for nothing but this commitment.
+  // `removeTarget` holds the pending recruit while the confirm dialog is open.
   const [removeTarget, setRemoveTarget] = useState(null)
   const [removing, setRemoving] = useState(false)
-  const handleRemoveCommit = async (recruit, resolvedPid) => {
+  const playerByPid = (pid) => pid == null ? null : (currentDynasty?.players || []).find(p => String(p.pid) === String(pid))
+  const recordAfterRemoval = (recruit, pid) => takeBackCommitment(playerByPid(pid), {
+    tid: selectedTid, classYear: recruit.recruitYear, currentYear: currentDynasty?.currentYear,
+  })
+  const removeNote = (() => {
+    if (!removeTarget) return ''
+    const after = recordAfterRemoval(removeTarget.recruit, removeTarget.pid)
+    if (after === 'delete' || !playerByPid(removeTarget.pid)) return 'This takes them off your board and out of your class score.'
+    if (after) return "This takes them out of your class and off next season's roster. Their earlier seasons stay."
+    return 'Their player record stays, and they still show in this class if their team history says they joined with it.'
+  })()
+  const handleRemoveCommit = async (recruit, pid) => {
     if (isViewOnly || !currentDynasty || !recruit) return
     setRemoving(true)
     try {
-      const pid = resolvedPid || recruit.pid || null
-      const players = currentDynasty.players || []
-      const changedPlayerPids = []
-      const updates = {}
-      if (pid != null) {
-        updates.players = players.filter(p => String(p.pid) !== String(pid))
-        changedPlayerPids.push(pid)
+      const updates = buildRecruitingCommitmentRemoval(currentDynasty, {
+        tid: selectedTid, teamAbbr, year: recruit.recruitYear, pid, name: recruit.name,
+      })
+      const options = {}
+      const after = recordAfterRemoval(recruit, pid)
+      if (after === 'delete') {
+        await deletePlayer(currentDynasty.id, playerByPid(pid).pid)
+      } else if (after) {
+        updates.players = currentDynasty.players.map(p => p.pid === after.pid ? after : p)
+        options.changedPlayerPids = [after.pid]
       }
-      Object.assign(updates, buildRecruitingCommitmentRemoval(currentDynasty, {
-        tid: selectedTid, teamAbbr, year: selectedYear, pid, name: recruit.name,
-      }))
-      await updateDynasty(currentDynasty.id, updates, { changedPlayerPids })
+      await updateDynasty(currentDynasty.id, updates, options)
     } finally {
       setRemoving(false)
       setRemoveTarget(null)
@@ -1759,9 +1768,12 @@ export default function Recruiting() {
                 // Opens the confirm dialog below. Deliberately NOT gated on
                 // linkPid: a commitment entered by hand may have no player
                 // record at all, and those are exactly the ones a user needs
-                // to take back off the board. handleRemoveCommit strips the
-                // commitments buckets by name when there's no pid to delete.
-                onRemove={!isViewOnly ? () => setRemoveTarget({ recruit, pid: linkPid || null }) : null}
+                // to take back off the board. A card that is only here because
+                // of the team history of a player who already enrolled has no
+                // commitment to take back.
+                onRemove={!isViewOnly && (recruit.commitmentWeek != null || recordAfterRemoval(recruit, linkPid))
+                  ? () => setRemoveTarget({ recruit, pid: linkPid || null })
+                  : null}
               />
             )
 
@@ -1872,7 +1884,7 @@ export default function Recruiting() {
       >
         <div className="space-y-4">
           <p className="text-sm text-txt-secondary">
-            Remove <span className="font-semibold text-txt-primary">{removeTarget?.recruit?.name}</span> from your commitments? This takes them off your board and out of your class score. This cannot be undone.
+            Remove <span className="font-semibold text-txt-primary">{removeTarget?.recruit?.name}</span> from your commitments? {removeNote} This cannot be undone.
           </p>
           <div className="flex justify-end gap-2">
             <Button variant="secondary" onClick={() => setRemoveTarget(null)} disabled={removing}>Cancel</Button>

@@ -4,7 +4,7 @@ import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { resolvePortraitUrl } from '../../utils/imageProxy'
 import { useDynasty, getPlayerBoxScoreTotals } from '../../context/DynastyContext'
 import { getEditionConfig } from '../../editions'
-import { resolveTargetCommitment, isTargetPlayer } from '../../utils/recruitingTargets'
+import { resolveTargetCommitment, isTargetPlayer, hasTargetEnrolled } from '../../utils/recruitingTargets'
 import { materializeTransferOrigin } from '../../utils/previousSchool'
 import { canonicalizeRecommits, absorbRecommitDuplicates, recommitCycles, recommitRecruitProfile } from '../../utils/portalRecommit'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
@@ -19,6 +19,7 @@ import PlayerCards from '../../components/PlayerCards'
 import { getPlayerCards } from '../../utils/playerCards'
 import { uploadImage } from '../../utils/imageUpload'
 import { healPlayer, PLAYER_HEAL_VERSION } from '../../utils/playerHeal'
+import { statsToBoxes, parseBox, applyBoxEdits } from '../../utils/playerStatsForm'
 import { ATTRIBUTE_COLUMNS, ATTRIBUTE_ABBR, attributeNamesFor, ratingsGroups, displayLabel } from '../../utils/recruitAttributes'
 import { PORTAL_REASONS } from '../../utils/leavingReason'
 
@@ -216,192 +217,6 @@ const AWARD_OPTIONS = [
   { value: 'shaunAlexander',    label: 'Shaun Alexander Award',     tier: 'award' },
 ]
 
-// Convert nested stats structure to flat form fields
-const nestedStatsToFlat = (yearStats) => {
-  if (!yearStats) return {}
-  const passing = yearStats.passing || {}
-  const rushing = yearStats.rushing || {}
-  const receiving = yearStats.receiving || {}
-  const defense = yearStats.defense || {}
-  const kicking = yearStats.kicking || {}
-  const punting = yearStats.punting || {}
-  const kickReturn = yearStats.kickReturn || {}
-  const puntReturn = yearStats.puntReturn || {}
-  const blocking = yearStats.blocking || {}
-
-  return {
-    // Passing
-    passComp: passing.cmp ?? passing.comp ?? '',
-    passAtt: passing.att ?? '',
-    passYds: passing.yds ?? '',
-    passTD: passing.td ?? '',
-    passInt: passing.int ?? '',
-    passLong: passing.lng ?? passing.long ?? '',
-    sacked: passing.sacks ?? passing.sacked ?? '',
-    // Rushing
-    rushAtt: rushing.car ?? rushing.att ?? rushing.carries ?? '',
-    rushYds: rushing.yds ?? '',
-    rushTD: rushing.td ?? '',
-    rushLong: rushing.lng ?? rushing.long ?? '',
-    fumbles: rushing.fum ?? rushing.fumbles ?? '',
-    // Receiving
-    receptions: receiving.rec ?? receiving.receptions ?? '',
-    recYds: receiving.yds ?? '',
-    recTD: receiving.td ?? '',
-    recLong: receiving.lng ?? receiving.long ?? '',
-    drops: receiving.drops ?? '',
-    // Defense - combine soloTkl + astTkl for display
-    tackles: (defense.soloTkl || 0) + (defense.astTkl || 0) || defense.tackles || defense.tkl || '',
-    tfl: defense.tfl ?? '',
-    sacks: defense.sacks ?? '',
-    ints: defense.int ?? defense.ints ?? '',
-    pd: defense.pd ?? defense.passDeflections ?? '',
-    ff: defense.ff ?? defense.forcedFumbles ?? '',
-    fr: defense.fr ?? defense.fumbleRecoveries ?? '',
-    defTD: defense.td ?? defense.defTD ?? '',
-    // Kicking
-    fgm: kicking.fgm ?? '',
-    fga: kicking.fga ?? '',
-    fgLong: kicking.lng ?? kicking.long ?? '',
-    xpm: kicking.xpm ?? '',
-    xpa: kicking.xpa ?? '',
-    // Punting
-    punts: punting.punts ?? '',
-    puntYds: punting.yds ?? '',
-    puntLong: punting.lng ?? punting.long ?? '',
-    puntIn20: punting.in20 ?? '',
-    touchbacks: punting.tb ?? punting.touchbacks ?? '',
-    // Kick Return
-    krRet: kickReturn.ret ?? '',
-    krYds: kickReturn.yds ?? '',
-    krTD: kickReturn.td ?? '',
-    krLong: kickReturn.lng ?? kickReturn.long ?? '',
-    // Punt Return
-    prRet: puntReturn.ret ?? '',
-    prYds: puntReturn.yds ?? '',
-    prTD: puntReturn.td ?? '',
-    prLong: puntReturn.lng ?? puntReturn.long ?? '',
-    // Blocking
-    pancakes: blocking.pancakes ?? '',
-    sacksAllowed: blocking.sacksAllowed ?? '',
-    // General
-    gamesPlayed: yearStats.gamesPlayed ?? yearStats.games ?? '',
-    snapsPlayed: yearStats.snapsPlayed ?? yearStats.snaps ?? '',
-  }
-}
-
-// Convert flat form fields back to nested stats structure.
-// existingYearStats lets us preserve the solo/ast tackle breakdown when the
-// combined tackle input is unchanged — the form only exposes a single combined
-// number, so a blind write would zero out astTkl on every defender save.
-const flatStatsToNested = (flatStats, existingYearStats = {}) => {
-  if (!flatStats) return {}
-
-  const num = (v) => (v !== '' && v !== null && v !== undefined) ? parseInt(v) : undefined
-  // numF: allows half-credit decimals (e.g. "1.5") for stats like defensive sacks/TFL.
-  // Rounded to one decimal place to avoid float drift.
-  const numF = (v) => {
-    if (v === '' || v === null || v === undefined) return undefined
-    const n = parseFloat(v)
-    if (isNaN(n)) return undefined
-    return Math.round(n * 10) / 10
-  }
-
-  const result = {}
-
-  // Only include categories that have at least one value
-  const passing = {}
-  if (flatStats.passComp !== '') passing.cmp = num(flatStats.passComp)
-  if (flatStats.passAtt !== '') passing.att = num(flatStats.passAtt)
-  if (flatStats.passYds !== '') passing.yds = num(flatStats.passYds)
-  if (flatStats.passTD !== '') passing.td = num(flatStats.passTD)
-  if (flatStats.passInt !== '') passing.int = num(flatStats.passInt)
-  if (flatStats.passLong !== '') passing.lng = num(flatStats.passLong)
-  if (flatStats.sacked !== '') passing.sacks = num(flatStats.sacked)
-  if (Object.keys(passing).length > 0) result.passing = passing
-
-  const rushing = {}
-  if (flatStats.rushAtt !== '') rushing.car = num(flatStats.rushAtt)
-  if (flatStats.rushYds !== '') rushing.yds = num(flatStats.rushYds)
-  if (flatStats.rushTD !== '') rushing.td = num(flatStats.rushTD)
-  if (flatStats.rushLong !== '') rushing.lng = num(flatStats.rushLong)
-  if (flatStats.fumbles !== '') rushing.fum = num(flatStats.fumbles)
-  if (Object.keys(rushing).length > 0) result.rushing = rushing
-
-  const receiving = {}
-  if (flatStats.receptions !== '') receiving.rec = num(flatStats.receptions)
-  if (flatStats.recYds !== '') receiving.yds = num(flatStats.recYds)
-  if (flatStats.recTD !== '') receiving.td = num(flatStats.recTD)
-  if (flatStats.recLong !== '') receiving.lng = num(flatStats.recLong)
-  if (flatStats.drops !== '') receiving.drops = num(flatStats.drops)
-  if (Object.keys(receiving).length > 0) result.receiving = receiving
-
-  const defense = {}
-  const existingDefense = existingYearStats.defense || {}
-  if (flatStats.tackles !== '') {
-    const newTotal = num(flatStats.tackles)
-    const existingSolo = existingDefense.soloTkl || 0
-    const existingAst = existingDefense.astTkl || 0
-    const existingTotal = existingSolo + existingAst
-    if (newTotal === existingTotal && existingTotal > 0) {
-      defense.soloTkl = existingSolo
-      defense.astTkl = existingAst
-    } else {
-      defense.soloTkl = newTotal
-      defense.astTkl = 0
-    }
-  }
-  if (flatStats.tfl !== '') defense.tfl = numF(flatStats.tfl)
-  if (flatStats.sacks !== '') defense.sacks = numF(flatStats.sacks)
-  if (flatStats.ints !== '') defense.int = num(flatStats.ints)
-  if (flatStats.pd !== '') defense.pd = num(flatStats.pd)
-  if (flatStats.ff !== '') defense.ff = num(flatStats.ff)
-  if (flatStats.fr !== '') defense.fr = num(flatStats.fr)
-  if (flatStats.defTD !== '') defense.td = num(flatStats.defTD)
-  if (Object.keys(defense).length > 0) result.defense = defense
-
-  const kicking = {}
-  if (flatStats.fgm !== '') kicking.fgm = num(flatStats.fgm)
-  if (flatStats.fga !== '') kicking.fga = num(flatStats.fga)
-  if (flatStats.fgLong !== '') kicking.lng = num(flatStats.fgLong)
-  if (flatStats.xpm !== '') kicking.xpm = num(flatStats.xpm)
-  if (flatStats.xpa !== '') kicking.xpa = num(flatStats.xpa)
-  if (Object.keys(kicking).length > 0) result.kicking = kicking
-
-  const punting = {}
-  if (flatStats.punts !== '') punting.punts = num(flatStats.punts)
-  if (flatStats.puntYds !== '') punting.yds = num(flatStats.puntYds)
-  if (flatStats.puntLong !== '') punting.lng = num(flatStats.puntLong)
-  if (flatStats.puntIn20 !== '') punting.in20 = num(flatStats.puntIn20)
-  if (flatStats.touchbacks !== '') punting.tb = num(flatStats.touchbacks)
-  if (Object.keys(punting).length > 0) result.punting = punting
-
-  const kickReturn = {}
-  if (flatStats.krRet !== '') kickReturn.ret = num(flatStats.krRet)
-  if (flatStats.krYds !== '') kickReturn.yds = num(flatStats.krYds)
-  if (flatStats.krTD !== '') kickReturn.td = num(flatStats.krTD)
-  if (flatStats.krLong !== '') kickReturn.lng = num(flatStats.krLong)
-  if (Object.keys(kickReturn).length > 0) result.kickReturn = kickReturn
-
-  const puntReturn = {}
-  if (flatStats.prRet !== '') puntReturn.ret = num(flatStats.prRet)
-  if (flatStats.prYds !== '') puntReturn.yds = num(flatStats.prYds)
-  if (flatStats.prTD !== '') puntReturn.td = num(flatStats.prTD)
-  if (flatStats.prLong !== '') puntReturn.lng = num(flatStats.prLong)
-  if (Object.keys(puntReturn).length > 0) result.puntReturn = puntReturn
-
-  const blocking = {}
-  if (flatStats.pancakes !== '') blocking.pancakes = num(flatStats.pancakes)
-  if (flatStats.sacksAllowed !== '') blocking.sacksAllowed = num(flatStats.sacksAllowed)
-  if (Object.keys(blocking).length > 0) result.blocking = blocking
-
-  // General stats at top level
-  if (flatStats.gamesPlayed !== '') result.gamesPlayed = num(flatStats.gamesPlayed)
-  if (flatStats.snapsPlayed !== '') result.snapsPlayed = num(flatStats.snapsPlayed)
-
-  return result
-}
-
 export default function PlayerEdit() {
   const { id: dynastyId, pid } = useParams()
   const navigate = useNavigate()
@@ -520,11 +335,23 @@ export default function PlayerEdit() {
   }, [dynasty, player])
 
   // Get box score totals for sync comparison
+  const statsYear = selectedStatsYear || dynasty?.currentYear
   const boxScoreTotals = useMemo(() => {
     if (!player?.name || !dynasty) return null
-    const year = selectedStatsYear || dynasty.currentYear
-    return getPlayerBoxScoreTotals(player.name, dynasty.games || [], year)
-  }, [player, dynasty, selectedStatsYear])
+    return getPlayerBoxScoreTotals(player.name, dynasty.games || [], statsYear, player.teamsByYear?.[statsYear])
+  }, [player, dynasty, statsYear])
+
+  // The selected season's boxes: what is saved, with this visit's edits on top.
+  // Edits are kept per season so switching seasons never drops them.
+  const savedStats = (year) => player?.statsByYear?.[year]
+    || (Number(year) === Number(dynasty?.currentYear) && !Object.keys(player?.statsByYear || {}).length ? player?.stats : null)
+    || {}
+  const stats = { ...statsToBoxes(savedStats(statsYear)), ...formData.statEdits?.[statsYear] }
+  const editStats = (values) => setFormData(prev => ({
+    ...prev,
+    statEdits: { ...prev.statEdits, [statsYear]: { ...prev.statEdits?.[statsYear], ...values } },
+  }))
+  const editStat = (key, text) => editStats({ [key]: parseBox(key, text) })
 
   // Derive current overall from overallByYear (source of truth)
   const currentOverall = useMemo(() => {
@@ -565,9 +392,6 @@ export default function PlayerEdit() {
         statsYear = yearsWithStats.includes(currentYear) ? currentYear : yearsWithStats[0]
       }
     }
-
-    // Check both number and string keys for stats
-    const yearStats = player.statsByYear?.[statsYear] || player.statsByYear?.[String(statsYear)] || player.stats || {}
 
     setFormData({
       // Basic Info
@@ -633,7 +457,7 @@ export default function PlayerEdit() {
       // Normalize overallByYear keys to numbers, fall back to player.overall for current year
       overallByYear: (() => {
         const normalized = Object.entries(player.overallByYear || {}).reduce((acc, [k, v]) => {
-          acc[parseInt(k)] = v
+          acc[parseInt(k)] = v || ''
           return acc
         }, {})
         // Only inject player.overall for currentYear if the player is actually on a roster that year
@@ -693,8 +517,8 @@ export default function PlayerEdit() {
       // edits don't mutate the source record before save.
       attributes: { ...(player.attributes || {}) },
 
-      // Stats for current year (converted from nested to flat)
-      stats: nestedStatsToFlat(yearStats),
+      // Stat boxes the user changed, by season
+      statEdits: {},
 
       // Notes
       notes: player.notes || '',
@@ -1057,51 +881,28 @@ export default function PlayerEdit() {
     // status, and enrollment stay consistent — open = no enrollment, committed =
     // a freshman at the chosen team next season. (The class-score store isn't
     // synced from here; use Resolve Targets to commit a target to your own team.)
-    if (isTargetPlayer(player)) {
+    // Once enrolled they are a roster player: re-applying the commitment would
+    // mark them a recruit again, so only an actual change to it is applied.
+    const enrolled = hasTargetEnrolled(player, dynasty)
+    const tid = (formData.commitmentTid == null || formData.commitmentTid === '') ? null : Number(formData.commitmentTid)
+    if (enrolled) updatedPlayer.isRecruit = false
+    if (isTargetPlayer(player) && (!enrolled || tid !== Number(player.commitmentTid))) {
       const classYear = Number(player.targetYear) || Number(dynasty?.currentYear)
-      const tid = (formData.commitmentTid == null || formData.commitmentTid === '') ? null : Number(formData.commitmentTid)
       const resolved = resolveTargetCommitment(updatedPlayer, { commitmentTid: tid, classYear, weekKey: player.commitWeekKey })
       updatedPlayer.commitmentTid = resolved.commitmentTid
       updatedPlayer.commitWeekKey = resolved.commitWeekKey
       updatedPlayer.team = resolved.team
       updatedPlayer.teamsByYear = resolved.teamsByYear
-      updatedPlayer.isRecruit = resolved.isRecruit
+      updatedPlayer.isRecruit = resolved.isRecruit && !enrolled
       updatedPlayer.recruitYear = resolved.recruitYear
       updatedPlayer.targetYear = resolved.targetYear
       updatedPlayer.isTarget = true
     }
 
-    // Update stats for selected year (convert flat form fields back to nested structure).
-    // Field-level merge within each emitted category: the form only exposes a
-    // subset of fields per category (e.g. rushing shows car/yds/td/lng/fum but
-    // NOT twentyPlus/brokenTackles/yAC, which come from box-score aggregation).
-    // A blind category-level replace would zero out those advanced stats every
-    // time the user saved the player — the bug that left "20+" stuck at 0.
-    // Categories the form didn't touch at all stay untouched.
-    const statsYear = selectedStatsYear || dynasty?.currentYear
-    if (statsYear) {
-      const existingYearStats = player.statsByYear?.[statsYear] || {}
-      const emittedCategories = flatStatsToNested(formData.stats, existingYearStats)
-      const mergedCategories = {}
-      // gamesPlayed and snapsPlayed are top-level NUMBER fields on the
-      // year stats record, not category objects. Spreading a number
-      // into an object via `{ ...existing, ...fields }` evaluates to
-      // `{}` (the empty-object React #31 trigger that crashed the
-      // CJ Carr profile). Pass numeric leaves through verbatim and
-      // only do the field-level merge for actual category objects.
-      for (const [cat, fields] of Object.entries(emittedCategories)) {
-        if (fields == null || typeof fields !== 'object' || Array.isArray(fields)) {
-          mergedCategories[cat] = fields
-        } else {
-          mergedCategories[cat] = { ...(existingYearStats[cat] || {}), ...fields }
-        }
-      }
+    for (const [year, edits] of Object.entries(formData.statEdits || {})) {
       updatedPlayer.statsByYear = {
-        ...player.statsByYear,
-        [statsYear]: {
-          ...existingYearStats,
-          ...mergedCategories,
-        }
+        ...(updatedPlayer.statsByYear || {}),
+        [year]: applyBoxEdits(savedStats(year), edits),
       }
     }
 
@@ -1125,6 +926,7 @@ export default function PlayerEdit() {
       navigate(navigateTo || `${pathPrefix}/player/${pid}`)
     } catch (error) {
       console.error('Error saving player:', error)
+      toast.error('This player could not be saved. Please try again.')
     } finally {
       setSaving(false)
     }
@@ -2598,77 +2400,13 @@ export default function PlayerEdit() {
                   <button
                     type="button"
                     onClick={() => {
-                      const yearToSync = selectedStatsYear || dynasty?.currentYear
-
-                      // Get box score totals for this player
-                      const totals = getPlayerBoxScoreTotals(player.name, dynasty?.games || [], yearToSync)
-
-                      if (!totals) {
-                        toast.error('No box score data found for this player in ' + yearToSync)
+                      if (!boxScoreTotals) {
+                        toast.error(`No box score data found for this player in ${statsYear}`)
                         return
                       }
-
-                      // Map internal format to form field format
-                      const newStats = {
-                        gamesPlayed: totals.gamesPlayed || 0,
-                        // Passing
-                        passComp: totals.passing?.cmp || '',
-                        passAtt: totals.passing?.att || '',
-                        passYds: totals.passing?.yds || '',
-                        passTD: totals.passing?.td || '',
-                        passInt: totals.passing?.int || '',
-                        passLong: totals.passing?.lng || '',
-                        sacked: totals.passing?.sacks || '',
-                        // Rushing
-                        rushAtt: totals.rushing?.car || '',
-                        rushYds: totals.rushing?.yds || '',
-                        rushTD: totals.rushing?.td || '',
-                        rushLong: totals.rushing?.lng || '',
-                        fumbles: totals.rushing?.fum || '',
-                        // Receiving
-                        receptions: totals.receiving?.rec || '',
-                        recYds: totals.receiving?.yds || '',
-                        recTD: totals.receiving?.td || '',
-                        recLong: totals.receiving?.lng || '',
-                        drops: totals.receiving?.drops || '',
-                        // Defense - tackles = soloTkl + astTkl
-                        tackles: (totals.defense?.soloTkl || 0) + (totals.defense?.astTkl || 0) || '',
-                        tfl: totals.defense?.tfl || '',
-                        sacks: totals.defense?.sacks || '',
-                        ints: totals.defense?.int || '',
-                        pd: totals.defense?.pd || '',
-                        ff: totals.defense?.ff || '',
-                        fr: totals.defense?.fr || '',
-                        defTD: totals.defense?.td || '',
-                        // Kicking
-                        fgm: totals.kicking?.fgm || '',
-                        fga: totals.kicking?.fga || '',
-                        fgLong: totals.kicking?.lng || '',
-                        xpm: totals.kicking?.xpm || '',
-                        xpa: totals.kicking?.xpa || '',
-                        // Punting
-                        punts: totals.punting?.punts || '',
-                        puntYds: totals.punting?.yds || '',
-                        puntLong: totals.punting?.lng || '',
-                        puntIn20: totals.punting?.in20 || '',
-                        touchbacks: totals.punting?.tb || '',
-                        // Kick Return
-                        krRet: totals.kickReturn?.ret || '',
-                        krYds: totals.kickReturn?.yds || '',
-                        krTD: totals.kickReturn?.td || '',
-                        krLong: totals.kickReturn?.lng || '',
-                        // Punt Return
-                        prRet: totals.puntReturn?.ret || '',
-                        prYds: totals.puntReturn?.yds || '',
-                        prTD: totals.puntReturn?.td || '',
-                        prLong: totals.puntReturn?.lng || '',
-                        // Blocking
-                        pancakes: totals.blocking?.pancakes || '',
-                        sacksAllowed: totals.blocking?.sacksAllowed || '',
-                      }
-
-                      setFormData(prev => ({ ...prev, stats: newStats }))
-                      toast.error(`Synced stats from ${totals.gamesPlayed} games for ${yearToSync}`)
+                      const totals = Object.entries(statsToBoxes(boxScoreTotals)).filter(([, value]) => value !== '')
+                      editStats(Object.fromEntries(totals))
+                      toast.success(`Filled in ${statsYear} stats from the box scores. Save to keep them.`)
                     }}
                     className="px-3 py-1.5 rounded-lg text-sm font-medium border border-surface-5 text-txt-primary hover:bg-surface-2 flex items-center gap-1.5"
                   >
@@ -2679,12 +2417,7 @@ export default function PlayerEdit() {
                   </button>
                   <select
                     value={selectedStatsYear || ''}
-                    onChange={(e) => {
-                      const year = parseInt(e.target.value)
-                      setSelectedStatsYear(year)
-                      const yearStats = player.statsByYear?.[year] || {}
-                      setFormData(prev => ({ ...prev, stats: nestedStatsToFlat(yearStats) }))
-                    }}
+                    onChange={(e) => setSelectedStatsYear(parseInt(e.target.value))}
                     className="px-3 py-1.5 rounded-lg text-sm font-semibold border border-surface-4 focus:outline-none focus:ring-2 focus:ring-[var(--surface-5)] bg-surface-2 text-txt-primary"
                   >
                     {availableYears.map(year => (
@@ -2727,11 +2460,8 @@ export default function PlayerEdit() {
                           <label className="block text-xs text-txt-muted mb-1">{stat.label}</label>
                           <input
                             type="number"
-                            value={formData.stats?.[stat.key] || ''}
-                            onChange={(e) => setFormData(prev => ({
-                              ...prev,
-                              stats: { ...prev.stats, [stat.key]: e.target.value ? parseInt(e.target.value) : '' }
-                            }))}
+                            value={stats[stat.key]}
+                            onChange={(e) => editStat(stat.key, e.target.value)}
                             className="w-full px-2 py-2 text-sm rounded-md border border-surface-4 bg-surface-2 focus:border-surface-5 focus:outline-none text-center text-txt-primary"
                           />
                         </div>
@@ -2756,11 +2486,8 @@ export default function PlayerEdit() {
                           <label className="block text-xs text-txt-muted mb-1">{stat.label}</label>
                           <input
                             type="number"
-                            value={formData.stats?.[stat.key] || ''}
-                            onChange={(e) => setFormData(prev => ({
-                              ...prev,
-                              stats: { ...prev.stats, [stat.key]: e.target.value ? parseInt(e.target.value) : '' }
-                            }))}
+                            value={stats[stat.key]}
+                            onChange={(e) => editStat(stat.key, e.target.value)}
                             className="w-full px-2 py-2 text-sm rounded-md border border-surface-4 bg-surface-2 focus:border-surface-5 focus:outline-none text-center text-txt-primary"
                           />
                         </div>
@@ -2785,11 +2512,8 @@ export default function PlayerEdit() {
                           <label className="block text-xs text-txt-muted mb-1">{stat.label}</label>
                           <input
                             type="number"
-                            value={formData.stats?.[stat.key] || ''}
-                            onChange={(e) => setFormData(prev => ({
-                              ...prev,
-                              stats: { ...prev.stats, [stat.key]: e.target.value ? parseInt(e.target.value) : '' }
-                            }))}
+                            value={stats[stat.key]}
+                            onChange={(e) => editStat(stat.key, e.target.value)}
                             className="w-full px-2 py-2 text-sm rounded-md border border-surface-4 bg-surface-2 focus:border-surface-5 focus:outline-none text-center text-txt-primary"
                           />
                         </div>
@@ -2818,18 +2542,8 @@ export default function PlayerEdit() {
                           <input
                             type="number"
                             step={stat.allowHalf ? '0.5' : '1'}
-                            value={formData.stats?.[stat.key] ?? ''}
-                            onChange={(e) => setFormData(prev => ({
-                              ...prev,
-                              stats: {
-                                ...prev.stats,
-                                [stat.key]: e.target.value === ''
-                                  ? ''
-                                  : (stat.allowHalf
-                                      ? Math.round(parseFloat(e.target.value) * 10) / 10
-                                      : parseInt(e.target.value))
-                              }
-                            }))}
+                            value={stats[stat.key]}
+                            onChange={(e) => editStat(stat.key, e.target.value)}
                             className="w-full px-2 py-2 text-sm rounded-md border border-surface-4 bg-surface-2 focus:border-surface-5 focus:outline-none text-center text-txt-primary"
                           />
                         </div>
@@ -2851,11 +2565,8 @@ export default function PlayerEdit() {
                           <label className="block text-xs text-txt-muted mb-1">{stat.label}</label>
                           <input
                             type="number"
-                            value={formData.stats?.[stat.key] || ''}
-                            onChange={(e) => setFormData(prev => ({
-                              ...prev,
-                              stats: { ...prev.stats, [stat.key]: e.target.value ? parseInt(e.target.value) : '' }
-                            }))}
+                            value={stats[stat.key]}
+                            onChange={(e) => editStat(stat.key, e.target.value)}
                             className="w-full px-2 py-2 text-sm rounded-md border border-surface-4 bg-surface-2 focus:border-surface-5 focus:outline-none text-center text-txt-primary"
                           />
                         </div>
@@ -2880,11 +2591,8 @@ export default function PlayerEdit() {
                             <label className="block text-xs text-txt-muted mb-1">{stat.label}</label>
                             <input
                               type="number"
-                              value={formData.stats?.[stat.key] || ''}
-                              onChange={(e) => setFormData(prev => ({
-                                ...prev,
-                                stats: { ...prev.stats, [stat.key]: e.target.value ? parseInt(e.target.value) : '' }
-                              }))}
+                              value={stats[stat.key]}
+                              onChange={(e) => editStat(stat.key, e.target.value)}
                               className="w-full px-2 py-2 text-sm rounded-md border border-surface-4 bg-surface-2 focus:border-surface-5 focus:outline-none text-center text-txt-primary"
                             />
                           </div>
@@ -2905,11 +2613,8 @@ export default function PlayerEdit() {
                             <label className="block text-xs text-txt-muted mb-1">{stat.label}</label>
                             <input
                               type="number"
-                              value={formData.stats?.[stat.key] || ''}
-                              onChange={(e) => setFormData(prev => ({
-                                ...prev,
-                                stats: { ...prev.stats, [stat.key]: e.target.value ? parseInt(e.target.value) : '' }
-                              }))}
+                              value={stats[stat.key]}
+                              onChange={(e) => editStat(stat.key, e.target.value)}
                               className="w-full px-2 py-2 text-sm rounded-md border border-surface-4 bg-surface-2 focus:border-surface-5 focus:outline-none text-center text-txt-primary"
                             />
                           </div>
@@ -2943,11 +2648,8 @@ export default function PlayerEdit() {
                           <label className="block text-xs text-txt-muted mb-1">{stat.label}</label>
                           <input
                             type="number"
-                            value={formData.stats?.[stat.key] || ''}
-                            onChange={(e) => setFormData(prev => ({
-                              ...prev,
-                              stats: { ...prev.stats, [stat.key]: e.target.value ? parseInt(e.target.value) : '' }
-                            }))}
+                            value={stats[stat.key]}
+                            onChange={(e) => editStat(stat.key, e.target.value)}
                             className="w-full px-2 py-2 text-sm rounded-md border border-surface-4 bg-surface-2 focus:border-surface-5 focus:outline-none text-center text-txt-primary"
                           />
                         </div>
@@ -2964,11 +2666,8 @@ export default function PlayerEdit() {
                       <label className="block text-xs text-txt-muted mb-1">Games</label>
                       <input
                         type="number"
-                        value={formData.stats?.gamesPlayed || ''}
-                        onChange={(e) => setFormData(prev => ({
-                          ...prev,
-                          stats: { ...prev.stats, gamesPlayed: e.target.value ? parseInt(e.target.value) : '' }
-                        }))}
+                        value={stats.gamesPlayed}
+                        onChange={(e) => editStat('gamesPlayed', e.target.value)}
                         className="w-full px-2 py-2 text-sm rounded-md border border-surface-4 bg-surface-2 focus:border-surface-5 focus:outline-none text-center text-txt-primary"
                       />
                     </div>
@@ -2976,11 +2675,8 @@ export default function PlayerEdit() {
                       <label className="block text-xs text-txt-muted mb-1">Snaps</label>
                       <input
                         type="number"
-                        value={formData.stats?.snapsPlayed || ''}
-                        onChange={(e) => setFormData(prev => ({
-                          ...prev,
-                          stats: { ...prev.stats, snapsPlayed: e.target.value ? parseInt(e.target.value) : '' }
-                        }))}
+                        value={stats.snapsPlayed}
+                        onChange={(e) => editStat('snapsPlayed', e.target.value)}
                         className="w-full px-2 py-2 text-sm rounded-md border border-surface-4 bg-surface-2 focus:border-surface-5 focus:outline-none text-center text-txt-primary"
                       />
                     </div>

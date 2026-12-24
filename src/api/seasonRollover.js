@@ -34,15 +34,17 @@ import {
   getEncourageTransfers,
   getDraftResults,
   getPortalTransferClass,
+  getFringeCaseClass,
   isPlayerOnRoster,
   getPlayerClassForYear,
   hasRecommitForYear,
   hasUnresolvedDeparture,
   CLASS_PROGRESSION,
 } from '../context/DynastyContext'
-import { getTidFromAbbr, getOriginalTeamAbbr } from '../data/teamRegistry'
+import { getTidFromAbbr, getOriginalTeamAbbr, getCurrentTeamTid } from '../data/teamRegistry'
 import { isPcAutoDynasty } from '../editions'
 import { hasExhaustedEligibility } from '../utils/graduatingSeniors'
+import { isPendingRecruit } from '../utils/recruitStatus'
 
 /**
  * Offseason wk5→6: progress every player's class into `nextYear` and carry
@@ -60,19 +62,6 @@ import { hasExhaustedEligibility } from '../utils/graduatingSeniors'
 export function rollOverRosterAtYearFlip(dynasty, { nextYear, previousSeasonYear, teamTid, classConfirmations = {} }) {
   const allPlayers = dynasty.players || []
 
-  // Get Players Leaving list - these players should NOT be carried over
-  const playersLeavingList = getPlayersLeaving(dynasty, teamTid, previousSeasonYear)
-  const leavingPids = new Set(playersLeavingList.map(p => p.pid).filter(Boolean))
-  // Only fall back to NAME matching for leaving entries that have NO pid.
-  // Every leaving entry from the modal already carries a pid, so the pid
-  // check below is authoritative; matching by name too dropped unrelated
-  // returning players who merely shared a name with a departing player
-  // (common across a full league's CPU rosters — a graduating "Chris
-  // Jackson" would drop a returning freshman "Chris Jackson").
-  const leavingNames = new Set(
-    playersLeavingList.filter(p => !p.pid).map(p => p.name?.toLowerCase().trim()).filter(Boolean)
-  )
-
   // Every team a member controls is a first-class roster that must
   // progress exactly like the commish's own (redshirt-aware class
   // progression + carry-over), NOT the lighter "simple aging" CPU path.
@@ -82,6 +71,32 @@ export function rollOverRosterAtYearFlip(dynasty, { nextYear, previousSeasonYear
   for (const tids of Object.values(dynasty.memberTeams || {})) {
     for (const t of (Array.isArray(tids) ? tids : [])) {
       const n = Number(t); if (Number.isFinite(n)) memberTidSet.add(n)
+    }
+  }
+
+  // Players Leaving lists of every controlled team — nobody on one carries
+  // over. Rows without a pid fall back to the name, but only for players of
+  // the team whose list it is: a name shared with someone on another roster
+  // must not drop them.
+  const leavingPids = new Set()
+  const leavingNamesByTid = new Map()
+  for (const t of memberTidSet) {
+    const list = getPlayersLeaving(dynasty, t, previousSeasonYear)
+    const names = new Set()
+    for (const row of list) {
+      if (row?.pid) leavingPids.add(row.pid)
+      else if (row?.name) names.add(row.name.toLowerCase().trim())
+    }
+    leavingNamesByTid.set(t, names)
+  }
+
+  // Fringe Case Class answers exist here only when the user went back past
+  // Signing Day and is advancing again. They outrank the games rule below.
+  const fringeClassByPid = new Map()
+  for (const t of memberTidSet) {
+    const rows = getFringeCaseClass(dynasty, t, previousSeasonYear)
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row?.pid != null && row.selectedClass) fringeClassByPid.set(String(row.pid), row.selectedClass)
     }
   }
   // The member-controlled team this player was on last season, or null
@@ -117,26 +132,6 @@ export function rollOverRosterAtYearFlip(dynasty, { nextYear, previousSeasonYear
     return resolved == null ? null : resolved
   }
 
-  // Teambuilder imports have been observed leaving isRecruit:true stuck on
-  // players who have multiple seasons of teamsByYear entries — Jay's STONY
-  // dynasty had 20 players with isRecruit:true who'd been on the roster
-  // since 2027. The skip-recruits guards below would silently drop them
-  // every year flip. Treat the flag as stale (i.e. the player is NOT
-  // actually a new recruit) when any prior teamsByYear entry exists.
-  const isStaleRecruitFlag = (player) => {
-    if (!player.isRecruit) return false
-    // A recruit of THIS cycle is never stale, however far back their record
-    // reaches: a portal transfer now carries the season they played at their
-    // old school, which is exactly the prior-year entry this test looks for.
-    if (Number(player.recruitYear) === Number(previousSeasonYear)) return false
-    const tby = player.teamsByYear || {}
-    for (const yKey of Object.keys(tby)) {
-      const y = Number(yKey)
-      if (Number.isFinite(y) && y <= previousSeasonYear) return true
-    }
-    return false
-  }
-
   // Helper to check if player is leaving. The leaving-list checks stay
   // here; the movement-record checks (legacy movements[] + v2
   // movementByYear, incl. prior-year departures with no later return)
@@ -151,7 +146,7 @@ export function rollOverRosterAtYearFlip(dynasty, { nextYear, previousSeasonYear
     if (hasRecommitForYear(player, previousSeasonYear)) return false
 
     if (leavingPids.has(player.pid)) return true
-    if (player.name && leavingNames.has(player.name.toLowerCase().trim())) return true
+    if (player.name && leavingNamesByTid.get(Number(homeTid))?.has(player.name.toLowerCase().trim())) return true
 
     return hasUnresolvedDeparture(player, homeTid, previousSeasonYear, dynasty)
   }
@@ -172,10 +167,8 @@ export function rollOverRosterAtYearFlip(dynasty, { nextYear, previousSeasonYear
       return player
     }
 
-    // Skip recruits (they're handled at week 7→8). isStaleRecruitFlag
-    // unsticks the flag so imported players who've been on the roster for
-    // years aren't treated as never-played recruits.
-    if (player.isRecruit && !isStaleRecruitFlag(player)) {
+    // Skip recruits (they enroll going into preseason)
+    if (isPendingRecruit(player, previousSeasonYear)) {
       recruitsSkipped++
       return player
     }
@@ -194,6 +187,14 @@ export function rollOverRosterAtYearFlip(dynasty, { nextYear, previousSeasonYear
     const playerMemberTid = memberTeamOf(player)
     if (playerMemberTid == null) {
       otherTeamSkipped++
+
+      // On nobody's roster last season: taken off a roster, or already gone.
+      // player.team still names their old team, so continuing would put them
+      // back on it. Only a record with no team history at all relies on it
+      // (and an uncommitted recruiting target has -1 there, not a team).
+      const teamLastSeason = player.teamsByYear?.[previousSeasonYear] ?? player.teamsByYear?.[String(previousSeasonYear)]
+      const hasTeamHistory = Object.values(player.teamsByYear || {}).some(t => t != null && t !== '')
+      if ((teamLastSeason == null || teamLastSeason === '') && (hasTeamHistory || Number(player.team) < 0)) return player
 
       // ========== SIMPLE AGING FOR OTHER TEAM PLAYERS ==========
       // These players aren't on the user's team, so apply simple linear progression
@@ -335,7 +336,7 @@ export function rollOverRosterAtYearFlip(dynasty, { nextYear, previousSeasonYear
     // Determine new class
     let newClass = currentClass
     if (gamesPlayed !== null && gamesPlayed !== undefined) {
-      if (gamesPlayed <= 4 && !isAlreadyRS) {
+      if (gamesPlayed <= 4 && currentClass && !isAlreadyRS) {
         newClass = 'RS ' + currentClass // Redshirt
       } else {
         newClass = CLASS_PROGRESSION[currentClass] || currentClass
@@ -343,15 +344,18 @@ export function rollOverRosterAtYearFlip(dynasty, { nextYear, previousSeasonYear
     } else {
       newClass = CLASS_PROGRESSION[currentClass] || currentClass
     }
+    newClass = fringeClassByPid.get(String(player.pid)) || newClass
 
     // Add teamsByYear entry for next year and update class + carry forward dev trait and overall
     return {
       ...player,
-      year: newClass,
-      classByYear: {
-        ...(player.classByYear || {}),
-        [nextYear]: newClass
-      },
+      ...(newClass ? {
+        year: newClass,
+        classByYear: {
+          ...(player.classByYear || {}),
+          [nextYear]: newClass
+        }
+      } : {}),
       teamsByYear: {
         ...(player.teamsByYear || {}),
         [nextYear]: playerMemberTid
@@ -389,9 +393,9 @@ export function appendAutoGraduatedToLeavingStores(dynasty, autoGraduated, previ
   const yr = previousSeasonYear
   const yearRows = dynasty.playersLeavingByYear?.[yr] || dynasty.playersLeavingByYear?.[String(yr)] || []
   const listedPids = new Set(yearRows.map(r => r?.pid).filter(v => v != null))
-  const newRows = autoGraduated
-    .filter(g => !listedPids.has(g.pid))
-    .map(g => ({ playerName: g.playerName, pid: g.pid, reason: 'Graduating' }))
+  // `auto` marks a row the advance added, so going back a week removes only those.
+  const autoRow = (g) => ({ playerName: g.playerName, pid: g.pid, reason: 'Graduating', auto: true })
+  const newRows = autoGraduated.filter(g => !listedPids.has(g.pid)).map(autoRow)
   if (newRows.length > 0) {
     updates.playersLeavingByYear = {
       ...(dynasty.playersLeavingByYear || {}),
@@ -410,13 +414,67 @@ export function appendAutoGraduatedToLeavingStores(dynasty, autoGraduated, previ
       for (const key of [abbr, tidKey].filter(k => k != null)) {
         const cur = byTeamYear[key]?.[yr] || []
         const have = new Set(cur.map(r => r?.pid).filter(v => v != null))
-        const add = grads.filter(g => !have.has(g.pid)).map(g => ({ playerName: g.playerName, pid: g.pid, reason: 'Graduating' }))
+        const add = grads.filter(g => !have.has(g.pid)).map(autoRow)
         if (add.length === 0) continue
         byTeamYear[key] = { ...(byTeamYear[key] || {}), [yr]: [...cur, ...add] }
       }
     }
     updates.playersLeavingByTeamYear = byTeamYear
   }
+  return updates
+}
+
+const leavingRowsOf = (yearMap, yr) => {
+  const rows = yearMap?.[yr] ?? yearMap?.[String(yr)]
+  return Array.isArray(rows) ? rows : []
+}
+
+/** The Players Leaving rows the advance added for season `yr`, from any store. */
+function autoGraduatedRows(dynasty, yr) {
+  return [
+    dynasty.playersLeavingByYear,
+    ...Object.values(dynasty.playersLeavingByTeamYear || {}),
+  ].flatMap(yearMap => leavingRowsOf(yearMap, yr)).filter(row => row?.auto && row.pid != null)
+}
+
+/**
+ * Inverse of appendAutoGraduatedToLeavingStores: drops the rows it added for
+ * season `yr` from every store that holds them, keeping the user's own rows.
+ * Returns the partial dynasty update ({} when there is nothing to remove).
+ */
+export function removeAutoGraduatedFromLeavingStores(dynasty, yr) {
+  const withoutAuto = (yearMap) => {
+    const rows = leavingRowsOf(yearMap, yr)
+    const kept = rows.filter(row => !row?.auto)
+    if (kept.length === rows.length) return yearMap
+    const next = { ...yearMap }
+    delete next[yr]
+    if (kept.length > 0) next[yr] = kept
+    return next
+  }
+  const updates = {}
+  const byYear = withoutAuto(dynasty.playersLeavingByYear)
+  if (byYear !== dynasty.playersLeavingByYear) updates.playersLeavingByYear = byYear
+
+  const byTeamYear = Object.fromEntries(
+    Object.entries(dynasty.playersLeavingByTeamYear || {}).map(([key, yearMap]) => [key, withoutAuto(yearMap)])
+  )
+  if (Object.entries(byTeamYear).some(([key, yearMap]) => yearMap !== dynasty.playersLeavingByTeamYear[key])) {
+    updates.playersLeavingByTeamYear = byTeamYear
+  }
+
+  // Cloud loads copy the per-team rows onto teams[tid].byYear[yr].
+  let teams = dynasty.teams
+  for (const [tid, team] of Object.entries(dynasty.teams || {})) {
+    const rows = team?.byYear?.[yr]?.playersLeaving
+    if (!Array.isArray(rows) || !rows.some(row => row?.auto)) continue
+    const { playersLeaving, ...yearData } = team.byYear[yr]
+    const kept = playersLeaving.filter(row => !row?.auto)
+    if (kept.length > 0) yearData.playersLeaving = kept
+    if (teams === dynasty.teams) teams = { ...teams }
+    teams[tid] = { ...team, byYear: { ...team.byYear, [yr]: yearData } }
+  }
+  if (teams !== dynasty.teams) updates.teams = teams
   return updates
 }
 
@@ -441,6 +499,24 @@ const isEncouragedMarker = (m) => !!m
   && m.departure === ENCOURAGED_MARKER.departure
   && m.toTid == null
   && m.reason === ENCOURAGED_MARKER.reason
+
+// Every signee still waiting after the user's-team pass (they signed with
+// another school) joins the team they signed with. Newcomers the user
+// encouraged to transfer stay off the roster.
+function enrollSignee(player, dynasty, { previousSeasonYear, currentSeasonYear, teamTid }) {
+  if (!player?.isRecruit || Number(player.recruitYear) !== Number(previousSeasonYear)) return player
+  const mv = player.movementByYear?.[previousSeasonYear] ?? player.movementByYear?.[String(previousSeasonYear)]
+  const enrolled = { ...player, isRecruit: false }
+  if (isEncouragedMarker(mv)) return enrolled
+  if (!(player.teamsByYear?.[currentSeasonYear] || player.teamsByYear?.[String(currentSeasonYear)])) {
+    const signedTid = typeof player.team === 'number' ? player.team : getTidFromAbbr(player.team, dynasty)
+    enrolled.teamsByYear = { ...(player.teamsByYear || {}), [currentSeasonYear]: signedTid || teamTid }
+  }
+  if (!(player.classByYear?.[currentSeasonYear] || player.classByYear?.[String(currentSeasonYear)]) && player.year) {
+    enrolled.classByYear = { ...(player.classByYear || {}), [currentSeasonYear]: player.year }
+  }
+  return enrolled
+}
 
 /**
  * Offseason wk8→preseason: the user's-team pass. Converts this cycle's
@@ -510,7 +586,13 @@ export function advanceSeasonPlayers(dynasty, { previousSeasonYear, currentSeaso
     if (playerTeamPrevSeason && !isTeamMatch(playerTeamPrevSeason) && !isIncomingThisCycle) return player
     // Also check player.team field (could be tid or abbr)
     const playerTeamFieldTid = typeof player.team === 'number' ? player.team : getTidFromAbbr(player.team, dynasty)
-    if (!playerTeamPrevSeason && player.team && playerTeamFieldTid !== teamTid) return player
+    // A portal signee's old school can still sit on player.team, so only a
+    // team that is neither ours nor that school means another roster.
+    const originTid = playerTeamPrevSeason
+      ? (typeof playerTeamPrevSeason === 'number' ? playerTeamPrevSeason : getTidFromAbbr(playerTeamPrevSeason, dynasty))
+      : null
+    if (player.team && playerTeamFieldTid !== teamTid && (!playerTeamPrevSeason || (isIncomingThisCycle && playerTeamFieldTid !== originTid))) return player
+    const isPending = isPendingRecruit(player, previousSeasonYear)
 
     // Check if player has any FUTURE year on this team (indicates they should still be on the team)
     const hasFutureYearOnTeam = Object.entries(player.teamsByYear || {}).some(([yearKey, team]) => {
@@ -522,7 +604,7 @@ export function advanceSeasonPlayers(dynasty, { previousSeasonYear, currentSeaso
     // This prevents departed players from being re-added to the roster
     // Exception: recruits are handled separately below
     // Exception: if they have a future year on this team, they should be processed (data was incomplete)
-    if (!playerTeamPrevSeason && !player.isRecruit && !hasFutureYearOnTeam) return player
+    if (!playerTeamPrevSeason && !isPending && !hasFutureYearOnTeam) return player
 
     // Check if player is an encouraged transfer FIRST (before any early returns)
     // They don't get teamsByYear[newYear] - their career with this team ends
@@ -530,19 +612,20 @@ export function advanceSeasonPlayers(dynasty, { previousSeasonYear, currentSeaso
     // The encourageTransfersByTeamYear data is the source of truth for Career Timeline display
     const playerNameLower = player.name?.toLowerCase().trim()
     const isEncouraged = encouragedPids.has(String(player.pid)) || encouragedNames.has(playerNameLower)
-    if (!player.isRecruit && isEncouraged) {
+    if (isEncouraged) {
       // Already recorded (a re-run, or the Encourage Transfers save wrote
       // the canonical marker itself): nothing to do — keep the reference.
       const tby = player.teamsByYear || {}
       const hasNewSeasonSlot = tby[currentSeasonYear] != null || tby[String(currentSeasonYear)] != null
       const existingMv = player.movementByYear?.[previousSeasonYear] ?? player.movementByYear?.[String(previousSeasonYear)]
-      if (!hasNewSeasonSlot && isEncouragedMarker(existingMv)) return player
+      if (!hasNewSeasonSlot && isEncouragedMarker(existingMv) && !player.isRecruit) return player
       // Remove current season year from teamsByYear (may have been set by earlier roster operations)
       const updatedTeamsByYear = { ...tby }
       delete updatedTeamsByYear[currentSeasonYear]
       delete updatedTeamsByYear[String(currentSeasonYear)]
       return {
         ...player,
+        ...(player.isRecruit ? { isRecruit: false } : {}),
         teamsByYear: updatedTeamsByYear,
         movementByYear: {
           ...(player.movementByYear || {}),
@@ -564,8 +647,9 @@ export function advanceSeasonPlayers(dynasty, { previousSeasonYear, currentSeaso
       // roster. Strip the seeded year instead — same treatment the
       // encouraged-transfer branch above applies. (A slot pointing at a
       // DIFFERENT team is a Transfer Destination and stays untouched;
-      // recommits return false from hasUnresolvedDeparture and are kept.)
-      if (isTeamMatch(existingTeamForCurrentSeason) &&
+      // recommits return false from hasUnresolvedDeparture and are kept. An
+      // incoming signee's departure is from their old school.)
+      if (isTeamMatch(existingTeamForCurrentSeason) && !isIncomingThisCycle &&
           hasUnresolvedDeparture(player, teamTid, previousSeasonYear, dynasty,
             { excludeTeamsByYearYear: currentSeasonYear })) {
         const cleanedTeamsByYear = { ...(player.teamsByYear || {}) }
@@ -608,20 +692,6 @@ export function advanceSeasonPlayers(dynasty, { previousSeasonYear, currentSeaso
     // every save, so the previous parallel write was dead code AND used
     // a non-canonical shape that the heal then converted on save.
     const previousSeasonClass = player.classByYear?.[previousSeasonYear]
-    // A stale isRecruit:true flag (see "Skip recruits from other years"
-    // below) would otherwise prevent an actual RS Sr from being marked
-    // graduated.
-    const hasPriorTeamYearForGrad = Object.keys(player.teamsByYear || {}).some(k => {
-      const y = Number(k)
-      return Number.isFinite(y) && y <= previousSeasonYear
-    })
-    // A recruit from THIS cycle is genuine no matter what earlier seasons the
-    // record carries: a portal transfer's origin season (the year they played
-    // at their old school) is exactly such an entry, and without the
-    // recruitYear test an incoming RS Sr transfer read as an exhausted
-    // senior and was graduated instead of joining the roster.
-    const isGenuineRecruit = player.isRecruit &&
-      (Number(player.recruitYear) === previousSeasonYear || !hasPriorTeamYearForGrad)
     // Auto-graduate BOTH exhausted-eligibility shapes — matching the CPU-team
     // path, which already graduates Sr and RS Sr alike. Previously only
     // RS Sr auto-graduated here, so a plain Sr not marked in Players Leaving
@@ -634,7 +704,7 @@ export function advanceSeasonPlayers(dynasty, { previousSeasonYear, currentSeaso
       ?? player.classByYear?.[String(currentSeasonYear)]
     const eligibilityExhausted = previousSeasonClass === 'RS Sr'
       || (previousSeasonClass === 'Sr' && resolvedNextClass == null)
-    if (eligibilityExhausted && !isGenuineRecruit) {
+    if (eligibilityExhausted && !isPending) {
       const existingForYear = player.movementByYear?.[previousSeasonYear]
         || player.movementByYear?.[String(previousSeasonYear)]
       const alreadyGraduated = existingForYear?.type === 'departure'
@@ -698,16 +768,8 @@ export function advanceSeasonPlayers(dynasty, { previousSeasonYear, currentSeaso
       }
     }
 
-    // Skip recruits from other years. Treat isRecruit:true as stale (and
-    // fall through to the normal carry-over block) when the player already
-    // has prior-year teamsByYear entries — those aren't actually new
-    // recruits, just imported players whose flag never got cleared. See
-    // matching guard in the wk5→6 progression loop above.
-    const hasPriorTeamYear = Object.keys(player.teamsByYear || {}).some(k => {
-      const y = Number(k)
-      return Number.isFinite(y) && y <= previousSeasonYear
-    })
-    if (player.isRecruit && !hasPriorTeamYear) return player
+    // A signee of another cycle isn't enrolling now.
+    if (isPending) return player
 
     // PRIMARY departure guard: honor movement-record departures before
     // carrying anyone forward. Departures recorded ONLY in movement
@@ -758,7 +820,7 @@ export function advanceSeasonPlayers(dynasty, { previousSeasonYear, currentSeaso
       } : {})
     }
   })
-  return { players: updatedPlayers }
+  return { players: updatedPlayers.map(p => enrollSignee(p, dynasty, { previousSeasonYear, currentSeasonYear, teamTid })) }
 }
 
 /**
@@ -772,11 +834,9 @@ export function advanceSeasonPlayers(dynasty, { previousSeasonYear, currentSeaso
  * @param {object} input
  * @param {number} input.newSeasonYear       the season being left
  * @param {number} input.previousSeasonYear  the season being returned to
- * @param {number|null} input.teamTid
- * @param {string} input.teamAbbr
  * @returns {{ players: object[] }}
  */
-export function revertRosterYearFlip(dynasty, { newSeasonYear, previousSeasonYear, teamTid, teamAbbr }) {
+export function revertRosterYearFlip(dynasty, { newSeasonYear, previousSeasonYear }) {
   const players = dynasty.players || []
   const deleteYearKeys = (obj, year) => {
     if (!obj) return obj
@@ -796,16 +856,29 @@ export function revertRosterYearFlip(dynasty, { newSeasonYear, previousSeasonYea
     'RS Fr': 'Fr' // Redshirt was added, remove it
   }
 
-  const updatedPlayers = players.map(player => {
-    if (player.isHonorOnly) return player
-    if (player.isRecruit) return player // Recruits weren't processed
+  // Undo only departures the way forward writes again: its own graduations,
+  // and the own team's Encourage Transfers list. A draft pick, graduation or
+  // transfer the user recorded would not come back, so it stays.
+  const autoGraduatedPids = new Set(autoGraduatedRows(dynasty, previousSeasonYear).map(row => String(row.pid)))
+  const encouraged = getEncourageTransfers(dynasty, getCurrentTeamTid(dynasty), newSeasonYear)
+  const encouragedPids = new Set(encouraged.filter(row => row?.pid != null).map(row => String(row.pid)))
+  const encouragedNames = new Set(encouraged.filter(row => row?.pid == null).map(row => row?.name?.toLowerCase().trim()).filter(Boolean))
+  const isOnEncouragedList = (player) =>
+    encouragedPids.has(String(player.pid)) || encouragedNames.has(player.name?.toLowerCase().trim())
+  const withoutAdvanceDeparture = (player) => {
+    const mv = player.movementByYear?.[previousSeasonYear] ?? player.movementByYear?.[String(previousSeasonYear)]
+    if (!mv) return player
+    const autoGraduated = mv.departure === 'graduated' && autoGraduatedPids.has(String(player.pid))
+    if (!autoGraduated && !(isEncouragedMarker(mv) && isOnEncouragedList(player))) return player
+    return { ...player, movementByYear: deleteYearKeys(player.movementByYear, previousSeasonYear) }
+  }
 
-    // Check if this player was on the team and had class progression applied
-    // Handle both tid (number) and legacy abbr (string) in teamsByYear
+  const updatedPlayers = players.map(original => {
+    if (original.isHonorOnly) return original
+    if (isPendingRecruit(original, previousSeasonYear)) return original // Recruits weren't processed
+    const player = withoutAdvanceDeparture(original)
+
     const playerTeamForYear = player.teamsByYear?.[newSeasonYear] ?? player.teamsByYear?.[String(newSeasonYear)]
-    const hadNewYearEntry = typeof playerTeamForYear === 'number'
-      ? playerTeamForYear === teamTid
-      : playerTeamForYear === teamAbbr || playerTeamForYear?.toUpperCase() === teamAbbr?.toUpperCase()
 
     // Also handle edge case: class was bumped but no teamsByYear entry
     // (e.g. player was graduated by advanceToNewSeason — no new-year roster slot
@@ -814,49 +887,15 @@ export function revertRosterYearFlip(dynasty, { newSeasonYear, previousSeasonYea
       player.classByYear?.[newSeasonYear] != null ||
       player.classByYear?.[String(newSeasonYear)] != null
 
-    if (!hadNewYearEntry && !hadClassEntryForNewYear) {
-      // Still clear any departure movement written by advanceToNewSeason for
-      // the previous season year (graduated/encouraged_to_transfer), so
-      // replay-advance doesn't see a stale record.
-      const prevMovementEntry =
-        player.movementByYear?.[previousSeasonYear] ||
-        player.movementByYear?.[String(previousSeasonYear)]
-      // Only what the advance itself writes — the same list the main
-      // branch below uses. The bare v2 type 'departure' used to be in this
-      // set, which made the revert delete a user-recorded transfer_out
-      // (a Players Leaving "Transfer" entered before Signing Day) for any
-      // player without a next-season slot.
-      const advanceWrittenTypes = new Set([
-        'graduated', 'declared_for_draft', 'encouraged_to_transfer',
-      ])
-      const shouldClear = prevMovementEntry && (
-        advanceWrittenTypes.has(prevMovementEntry.type) ||
-        prevMovementEntry.departure === 'graduated' ||
-        prevMovementEntry.departure === 'pro_draft' ||
-        prevMovementEntry.reason === 'Encouraged Transfer' ||
-        prevMovementEntry.reason === 'Graduating'
-      )
-      if (!shouldClear) return player
-      const cleanedMovementByYear = { ...(player.movementByYear || {}) }
-      delete cleanedMovementByYear[previousSeasonYear]
-      delete cleanedMovementByYear[String(previousSeasonYear)]
-      const cleanedMovements = (player.movements || []).filter(m => {
-        if (Number(m.year) !== Number(previousSeasonYear)) return true
-        const t = m.type
-        const r = m.reason
-        return !(
-          t === 'graduated' || t === 'declared_for_draft' ||
-          t === 'encouraged_to_transfer' ||
-          (t === 'departure' && (r === 'Graduating' || r === 'Pro Draft'))
-        )
-      })
-      return {
-        ...player,
-        movementByYear: cleanedMovementByYear,
-        ...(cleanedMovements.length !== (player.movements || []).length
-          ? { movements: cleanedMovements }
-          : {}),
-      }
+    if (playerTeamForYear == null && !hadClassEntryForNewYear) return player
+
+    // Transfer Destinations already placed them on another team. That is the
+    // user's entry, not something the flip did.
+    const teamLastSeason = player.teamsByYear?.[previousSeasonYear] ?? player.teamsByYear?.[String(previousSeasonYear)]
+    const prevMovement = player.movementByYear?.[previousSeasonYear] ?? player.movementByYear?.[String(previousSeasonYear)]
+    if (prevMovement?.departure === 'transfer_out' && prevMovement.toTid != null
+      && teamLastSeason != null && playerTeamForYear != null && Number(playerTeamForYear) !== Number(teamLastSeason)) {
+      return player
     }
 
     // Get the class from the previous season to determine original class.
@@ -881,39 +920,6 @@ export function revertRosterYearFlip(dynasty, { newSeasonYear, previousSeasonYea
       ? deleteYearKeys(player.devTraitByYear, newSeasonYear)
       : player.devTraitByYear
 
-    // Clear any departure movement written by advanceToNewSeason for the
-    // previous season year (graduated/pro-draft/encouraged-transfer). These
-    // were added by the year-flip side effects and must be undone on revert.
-    let nextMovementByYear = player.movementByYear
-    let nextMovements = player.movements
-    const prevMvEntry =
-      player.movementByYear?.[previousSeasonYear] ||
-      player.movementByYear?.[String(previousSeasonYear)]
-    const isAdvanceWritten =
-      prevMvEntry && (
-        prevMvEntry.type === 'graduated' ||
-        prevMvEntry.type === 'declared_for_draft' ||
-        prevMvEntry.type === 'encouraged_to_transfer' ||
-        prevMvEntry.departure === 'graduated' ||
-        prevMvEntry.departure === 'pro_draft' ||
-        prevMvEntry.reason === 'Encouraged Transfer'
-      )
-    if (isAdvanceWritten) {
-      nextMovementByYear = { ...(player.movementByYear || {}) }
-      delete nextMovementByYear[previousSeasonYear]
-      delete nextMovementByYear[String(previousSeasonYear)]
-      nextMovements = (player.movements || []).filter(m => {
-        if (Number(m.year) !== Number(previousSeasonYear)) return true
-        const t = m.type
-        const r = m.reason
-        return !(
-          t === 'graduated' || t === 'declared_for_draft' ||
-          t === 'encouraged_to_transfer' ||
-          (t === 'departure' && (r === 'Graduating' || r === 'Pro Draft'))
-        )
-      })
-    }
-
     // Restore player.year to the previous class
     return {
       ...player,
@@ -925,12 +931,6 @@ export function revertRosterYearFlip(dynasty, { newSeasonYear, previousSeasonYea
         : {}),
       ...(newDevTraitByYear !== player.devTraitByYear
         ? { devTraitByYear: newDevTraitByYear }
-        : {}),
-      ...(nextMovementByYear !== player.movementByYear
-        ? { movementByYear: nextMovementByYear }
-        : {}),
-      ...(nextMovements !== player.movements
-        ? { movements: nextMovements }
         : {}),
     }
   })

@@ -324,6 +324,20 @@ export function carryForwardControlledCoaches(coaches, newYear) {
   return next
 }
 
+/**
+ * A coach `uid` controls takes a new job for `season`: the one on `fromTid`
+ * the year before, or their only coach when that team isn't known. The season
+ * just played stays with the old team.
+ * Returns the moved coach, or null when there is no coach to move.
+ */
+export function coachWithNewJob(dynasty, uid, { fromTid, toTid, role, season }) {
+  const mine = getCoachesControlledBy(dynasty, uid)
+  const coach = getActiveCoachForTeam(dynasty, uid, fromTid, Number(season) - 1)
+    || (mine.length === 1 ? mine[0] : null)
+  if (!coach) return null
+  return setCoachSeason(coach, season, { teamTid: Number(toTid), role: role || 'HC', hiredVia: 'carousel' })
+}
+
 // ── legacy name bridge ───────────────────────────────────────────────
 //
 // The team header popup + Dashboard read legacy name-only fields
@@ -373,6 +387,27 @@ export function applyCoachingStaffNames(teams, tid, year, names) {
         },
       },
     },
+  }
+}
+
+/**
+ * Rename a coach everywhere his name is kept: his own record, and the staff
+ * names of the seasons that still show the old one. Returns the updates to save.
+ */
+export function renameCoach(dynasty, cid, name) {
+  const coach = getCoaches(dynasty)[cid]
+  let teams = dynasty.teams
+  if (name && coach.name) {
+    for (const [year, record] of Object.entries(coach.byYear || {})) {
+      const field = ROLE_TO_NAME_FIELD[record?.role]
+      if (field && teams?.[record.teamTid]?.byYear?.[year]?.coachingStaff?.[field] === coach.name) {
+        teams = applyCoachingStaffNames(teams, record.teamTid, year, { [field]: name })
+      }
+    }
+  }
+  return {
+    coaches: upsertCoach(getCoaches(dynasty), { ...coach, name }),
+    ...(teams !== dynasty.teams ? { teams } : {}),
   }
 }
 
@@ -925,6 +960,10 @@ export function materializeOwnerCoach(dynasty, { name = '' } = {}) {
 // season immediately before a carried-forward latest season was itself just
 // filled in is that latest season re-copied from it — that is the bad-carry
 // case (the FSU/Wyoming report), and the only one this is allowed to touch.
+//
+// The record follows ONE team per season. With several coaches, a season goes
+// only to the coach who was at that team the season before or after, and never
+// when another of the owner's coaches already has it.
 export function reconcileOwnerCoachWithSeasonRecord(dynasty) {
   const ownerUid = dynasty?.userId
   const record = dynasty?.coachTeamByYear
@@ -941,18 +980,24 @@ export function reconcileOwnerCoachWithSeasonRecord(dynasty) {
 
   let changed = false
   const next = { ...coaches }
-  for (const [cid, c] of Object.entries(next)) {
-    if (!c || c.controlledBy !== ownerUid) continue
+  const owned = Object.keys(next).filter(cid => next[cid]?.controlledBy === ownerUid)
+  const teamIn = (coach, y) => Number(coach?.byYear?.[String(y)]?.teamTid)
+  const recordYears = Object.keys(record).map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+  for (const cid of owned) {
+    const c = next[cid]
     let coach = c
     const filled = new Set()
 
     // 1. FILL ONLY: a recorded season the coach has no entry for is added.
     //    A season the coach already has is left exactly as it is.
-    for (const yKey of Object.keys(record)) {
-      const y = Number(yKey)
+    //    Both directions, so a gap fills outward from the coach's own seasons.
+    for (const y of [...recordYears, ...[...recordYears].reverse()]) {
       const tid = recordTid(y)
-      if (!Number.isFinite(y) || tid == null) continue
-      if (coach.byYear?.[String(y)]) continue
+      if (tid == null || coach.byYear?.[String(y)]) continue
+      if (owned.length > 1) {
+        if (teamIn(coach, y - 1) !== tid && teamIn(coach, y + 1) !== tid) continue
+        if (owned.some(other => other !== cid && teamIn(next[other], y) === tid)) continue
+      }
       coach = setCoachSeason(coach, y, { teamTid: tid, role: recordRole(y) || 'HC' })
       filled.add(y)
       changed = true

@@ -1,19 +1,18 @@
 // Pure part of the Position Changes save (Signing Day / Training Camp).
-//
-// The component keeps the I/O split that was already there: on cloud it
-// writes each changed player as its own doc (updatePlayer) and then the
-// year record; locally it writes players + record in one updateDynasty.
-// Both branches consume the values built here, so the decision of WHAT
-// changes is in one tested place. Pinned by __tests__/positionChanges.test.js.
+// Pinned by __tests__/positionChanges.test.js.
 
 import { getCurrentTeamTid } from '../data/teamRegistry'
+
+/** This team's rows of a season's position changes (old rows name no team). */
+export const positionChangesForTeam = (dynasty, tid, year) =>
+  (dynasty?.positionChangesByYear?.[year] || []).filter(c => c?.team == null || Number(c.team) === Number(tid))
 
 /**
  * @returns {{
  *   year: number,
  *   positionChangesByYear: object,   // full map to persist
  *   changedPlayers: object[],        // only players whose position actually changes, updated
- *   updatedPlayers: object[],        // full roster with changes applied (local-storage write)
+ *   updatedPlayers: object[],        // full roster with changes applied
  * }}
  */
 export function buildPositionChangesSave(dynasty, changes) {
@@ -29,21 +28,28 @@ export function buildPositionChangesSave(dynasty, changes) {
     newPosition: c.newPosition,
     team: teamTid,
   }))
-  const positionChangesByYear = { ...existingChangesAll, [year]: changesRecord }
+  // One list per season for every team: keep the rows other teams entered.
+  const otherTeams = (existingChangesAll[year] || []).filter(c => c?.team != null && Number(c.team) !== Number(teamTid))
+  const positionChangesByYear = { ...existingChangesAll, [year]: [...otherTeams, ...changesRecord] }
 
   const players = dynasty.players || []
+  // positionByYear lets earlier rosters keep showing the old position
+  const changePosition = (p, position) => ({
+    ...p, position, archetype: '',
+    positionByYear: { ...(p.positionByYear || {}), [dynasty.currentYear]: position },
+  })
   const changedPlayers = (changes || [])
     .map(c => {
       const p = players.find(pl => pl.pid === c.playerId)
       if (!p || p.position === c.newPosition) return null
-      return { ...p, position: c.newPosition, archetype: '' }
+      return changePosition(p, c.newPosition)
     })
     .filter(Boolean)
 
   const updatedPlayers = players.map(p => {
     const change = (changes || []).find(c => c.playerId === p.pid)
     if (!change || p.position === change.newPosition) return p
-    return { ...p, position: change.newPosition, archetype: '' }
+    return changePosition(p, change.newPosition)
   })
 
   return { year, positionChangesByYear, changedPlayers, updatedPlayers }

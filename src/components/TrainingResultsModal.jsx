@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { useDynasty } from '../context/DynastyContext'
-import { getSavedTrainingResults } from '../api/trainingResults'
+import { useDynasty, getTrainingResults } from '../context/DynastyContext'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from './ui/Toast'
 import { useConfirm } from './ui/ConfirmDialog'
@@ -240,7 +239,8 @@ FINAL CHECK before you send
   // two paths open on the same contents.
   // Round-trip safe: re-importing unchanged re-stores the same results.
   const initialText = useMemo(() => {
-    const saved = getSavedTrainingResults(currentDynasty, currentYear)
+    const results = getTrainingResults(currentDynasty, currentDynasty?.currentTid, currentYear)
+    const saved = Array.isArray(results) ? results : []
     const byName = new Map(
       (players || []).filter(p => p?.name).map(p => [normalizePlayerName(p.name), p]),
     )

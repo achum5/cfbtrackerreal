@@ -7,6 +7,8 @@ import {
   getTargetStatus,
   isMyTarget,
   resolveTargetCommitment,
+  takeBackCommitment,
+  hasTargetEnrolled,
   buildCommitmentRecord,
   PURSUING,
 } from '../recruitingTargets'
@@ -18,6 +20,22 @@ const row = (over = {}) => ({ name: 'John Smith', position: 'QB', stars: 4, clas
 
 const run = (rows, players = []) =>
   reconcileRecruitingRows({ rows, players, userTid: USER, classYear: YEAR })
+
+describe('hasTargetEnrolled', () => {
+  const target = { isTarget: true, commitmentTid: USER, targetYear: YEAR }
+  const at = (currentYear, currentPhase, currentWeek) => ({ currentYear, currentPhase, currentWeek })
+  it('is false through the class year and its signing weeks, true from the next preseason', () => {
+    expect(hasTargetEnrolled(target, at(YEAR, 'offseason', 5))).toBe(false)
+    expect(hasTargetEnrolled(target, at(YEAR + 1, 'offseason', 8))).toBe(false) // year already flipped
+    expect(hasTargetEnrolled(target, at(YEAR + 1, 'preseason', 0))).toBe(true)
+    expect(hasTargetEnrolled(target, at(YEAR + 1, 'offseason', 1))).toBe(true) // after the first season
+    expect(hasTargetEnrolled(target, at(YEAR + 2, 'offseason', 7))).toBe(true)
+  })
+  it('never applies to an open target or an ordinary player', () => {
+    expect(hasTargetEnrolled({ ...target, commitmentTid: null }, at(YEAR + 3, 'preseason', 0))).toBe(false)
+    expect(hasTargetEnrolled({ targetYear: YEAR }, at(YEAR + 3, 'preseason', 0))).toBe(false)
+  })
+})
 
 describe('classifyCommitment', () => {
   it('blank ⇒ committed to your team', () => {
@@ -263,5 +281,41 @@ describe('shared-league target ownership (isMyTarget / targetTid)', () => {
 
   it('never hides targets in a solo dynasty (no tid resolved)', () => {
     expect(isMyTarget({ isTarget: true, targetTid: 7 }, null)).toBe(true)
+  })
+})
+
+describe('taking back a commitment', () => {
+  const at = { tid: USER, classYear: 2035, currentYear: 2035 }
+  const recruit = (over) => ({ pid: 1, name: 'New Kid', team: USER, isRecruit: true, recruitYear: 2035, teamsByYear: { 2036: USER }, classByYear: { 2036: 'Fr' }, ...over })
+
+  it('deletes a record that exists only for the commitment', () => {
+    expect(takeBackCommitment(recruit(), at)).toBe('delete')
+    expect(takeBackCommitment(recruit({ statsByYear: {}, accolades: [] }), at)).toBe('delete')
+  })
+
+  it('leaves a player who already enrolled alone', () => {
+    const enrolled = recruit({ teamsByYear: { 2036: USER, 2037: USER }, statsByYear: { 2036: { gamesPlayed: 12 } } })
+    expect(takeBackCommitment(enrolled, { ...at, currentYear: 2037 })).toBeNull()
+  })
+
+  it('leaves a rostered player who only shares the name alone', () => {
+    expect(takeBackCommitment({ pid: 2, name: 'New Kid', team: USER, teamsByYear: { 2034: USER, 2035: USER } }, at)).toBeNull()
+    expect(takeBackCommitment(recruit({ teamsByYear: { 2036: 20 } }), at)).toBeNull()
+    expect(takeBackCommitment(null, at)).toBeNull()
+  })
+
+  it('keeps a transfer with earlier seasons and only takes him off next season', () => {
+    const transfer = recruit({
+      isPortal: true, commitmentTid: USER,
+      teamsByYear: { 2034: 20, 2035: 20, 2036: USER }, classByYear: { 2035: 'So', 2036: 'Jr' },
+      statsByYear: { 2035: { rushing: { yds: 900 } } },
+      movementByYear: { 2035: { type: 'arrival', arrival: 'transfer_in', fromTid: 20 } },
+    })
+    const kept = takeBackCommitment(transfer, at)
+    expect(kept).toMatchObject({ pid: 1, team: 20, isRecruit: false, commitmentTid: null, statsByYear: transfer.statsByYear })
+    expect(kept.teamsByYear).toEqual({ 2034: 20, 2035: 20 })
+    expect(kept.classByYear).toEqual({ 2035: 'So' })
+    expect(kept.movementByYear).toEqual({})
+    expect(transfer.teamsByYear[2036]).toBe(USER)
   })
 })

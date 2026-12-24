@@ -71,6 +71,12 @@ describe('hasUnresolvedDeparture — departures in earlier years', () => {
     expect(hasUnresolvedDeparture(seeded, HOME, Y, dynasty)).toBe(false)
     expect(hasUnresolvedDeparture(seeded, HOME, Y, dynasty, { excludeTeamsByYearYear: Y + 1 })).toBe(true)
   })
+  it('the latest departure decides: a transfer-in who then left is gone', () => {
+    const oldSchool = { [Y - 3]: dep('transfer_out', { toTid: null, reason: 'Entered Transfer Portal' }) }
+    const teamsByYear = { [Y - 3]: OTHER, [Y - 2]: HOME, [Y - 1]: HOME }
+    expect(hasUnresolvedDeparture({ movementByYear: oldSchool, teamsByYear }, HOME, Y, dynasty)).toBe(false)
+    expect(hasUnresolvedDeparture({ movementByYear: { ...oldSchool, [Y - 1]: dep('pro_draft') }, teamsByYear }, HOME, Y, dynasty)).toBe(true)
+  })
   it('a later teamsByYear year on a DIFFERENT team is not a return', () => {
     const p = { movementByYear: { [Y - 2]: dep('transfer_out', { toTid: OTHER }) }, teamsByYear: { [Y - 2]: HOME, [Y - 1]: OTHER } }
     expect(hasUnresolvedDeparture(p, HOME, Y, dynasty)).toBe(true)

@@ -117,6 +117,19 @@ describe('reconcileOwnerCoachWithSeasonRecord', () => {
     expect(coaches.c_own.byYear['2027'].teamTid).toBe(WYO)
   })
 
+  it('with two coaches, a season goes only to the one who was at that team', () => {
+    const second = { cid: 'c_two', name: 'Second', controlledBy: 'U1', status: 'active', byYear: { 2027: { teamTid: 5, role: 'HC' } } }
+    const d = dyn({ 2025: { teamTid: FSU, role: 'HC' } }, { coaches: { c_own: ownerCoach({ 2025: { teamTid: FSU, role: 'HC' } }), c_two: second } })
+    const { coaches } = reconcileOwnerCoachWithSeasonRecord(d)
+    expect(coaches.c_two).toBe(second)
+    expect(coaches.c_own.byYear['2026']).toEqual({ teamTid: FSU, role: 'HC' })
+
+    // A new coach who took over the first one's team doesn't inherit its seasons.
+    const heir = { ...second, byYear: { 2027: { teamTid: FSU, role: 'HC' } } }
+    const taken = dyn({}, { coaches: { c_own: ownerCoach({ 2025: { teamTid: FSU, role: 'HC' }, 2026: { teamTid: FSU, role: 'HC' } }), c_two: heir } })
+    expect(reconcileOwnerCoachWithSeasonRecord(taken).coaches.c_two).toBe(heir)
+  })
+
   it('does nothing without an owner or a record', () => {
     expect(reconcileOwnerCoachWithSeasonRecord({ coaches: {} }).changed).toBe(false)
     expect(reconcileOwnerCoachWithSeasonRecord({ userId: 'U1', coaches: { c_own: ownerCoach({}) } }).changed).toBe(false)

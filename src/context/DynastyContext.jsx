@@ -61,7 +61,8 @@ import {
   clearSocialCharacterOverrides,
   saveSocialCharacterOverrides,
   getSocialCharactersSubcollection,
-  migrateOrphanedSocialFeedDoc
+  migrateOrphanedSocialFeedDoc,
+  migrateSocialFeedToSubcollection
 } from '../services/dynastyService'
 import {
   PER_YEAR_FIELDS,
@@ -86,11 +87,14 @@ import {
 const PER_YEAR_NAMES = new Set(PER_YEAR_FIELDS)
 const ALL_SEASONAL_FIELD_NAMES = [...PER_YEAR_FIELDS, ...PER_TEAM_YEAR_FIELDS]
 import { normalizeLeavingReason } from '../utils/leavingReason'
+import { hasPlayerStatsForTid } from '../utils/boxScoreHelpers'
+import { renamePlayerReferences } from '../utils/playerRename'
 import { runMigrations } from '../migrations'
 import { nextFreePid } from '../api/pids'
-import { rollOverRosterAtYearFlip, appendAutoGraduatedToLeavingStores, advanceSeasonPlayers, revertRosterYearFlip } from '../api/seasonRollover'
+import { rollOverRosterAtYearFlip, appendAutoGraduatedToLeavingStores, removeAutoGraduatedFromLeavingStores, advanceSeasonPlayers, revertRosterYearFlip } from '../api/seasonRollover'
 import { LAST_REGULAR_SEASON_WEEK } from '../utils/seasonCalendar'
 import { hasExhaustedEligibility } from '../utils/graduatingSeniors'
+import { isPendingRecruit } from '../utils/recruitStatus'
 import { indexedDBStorage, storageService } from '../services/storage'
 import { doc, updateDoc } from 'firebase/firestore'
 import { db } from '../config/firebase'
@@ -122,6 +126,7 @@ import {
   setPendingUserTeam,
   clearPendingUserTeam,
   applyPendingUserTeam,
+  withOwnTeamFlag,
   hasPendingJob,
   getPendingJobInfo,
   addCareerEntry,
@@ -145,8 +150,8 @@ import { CFB27_CONFERENCES } from '../data/cfb27Conferences'
 import { CFB27_NIL_BUDGETS } from '../data/cfb27NilBudgets'
 import { normalizeAwardName, COACH_AWARD_KEYS } from '../utils/playerHeal'
 import { getFirstRoundSlotId, getSlotIdFromBowlName, getCFPGameId, CFP_BRACKET_SLOTS, DEFAULT_BOWL_CONFIG, getBowlForSlot, CFP_BRACKET_FLOW, getBracketFlowConfig } from '../data/cfpConstants'
-import { migrateDynastyToEditors, needsEditorsMigration, getMemberTeams, snapshotAllMembersForYear, getCoachNameForUid, canManageMembers, getMemberPhoto, setMemberPhotoValue } from '../data/leagueModel'
-import { migrateDynastyToCoaches, makeCoach, deriveMemberTeamsIndex, getCoaches, getCoachesControlledBy, getCurrentTeamsForControlledCoaches, getActiveCoachForTeam, setCoachSeason, carryForwardControlledCoaches, applyStaffMovesToCoaches, syncCoordinatorCoachesForTeamYear, assignCoachToRole, deriveCoachingStaffNames, reconcileOwnerCoachWithSeasonRecord } from '../data/coachModel'
+import { migrateDynastyToEditors, needsEditorsMigration, getMemberTeams, snapshotAllMembersForYear, getCoachNameForUid, canManageMembers, getMemberPhoto, setMemberPhotoValue, claimDynasty } from '../data/leagueModel'
+import { migrateDynastyToCoaches, makeCoach, deriveMemberTeamsIndex, getCoaches, getCoachesControlledBy, getCurrentTeamsForControlledCoaches, getActiveCoachForTeam, setCoachSeason, carryForwardControlledCoaches, applyStaffMovesToCoaches, syncCoordinatorCoachesForTeamYear, assignCoachToRole, deriveCoachingStaffNames, reconcileOwnerCoachWithSeasonRecord, coachWithNewJob } from '../data/coachModel'
 import { migrateTeamNameParts } from '../data/teams'
 import { isSameWeek, isSameYear } from '../utils/compareUtils'
 import { shapeTargetForDatabase } from '../utils/recruitAttributes'
@@ -2124,7 +2129,10 @@ export function hasUnresolvedDeparture(player, homeTid, previousSeasonYear, dyna
   // Only counts as "still gone" if there's no arrival / recommit in
   // a year >= the departure year.
   const allV2Entries = Object.entries(player.movementByYear || {})
-  let earliestDeparture = null
+  // The LATEST departure decides: a transfer-in also carries the exit from
+  // their old school, and being here after that one doesn't undo leaving us.
+  let lastDeparture = null
+  const isLater = (y) => y <= previousSeasonYear && (lastDeparture == null || y > lastDeparture)
   for (const [yStr, m] of allV2Entries) {
     const y = Number(yStr)
     if (!Number.isFinite(y)) continue
@@ -2144,9 +2152,7 @@ export function hasUnresolvedDeparture(player, homeTid, previousSeasonYear, dyna
     const toTidNorm = m?.toTid == null ? null
       : (typeof m.toTid === 'number' ? m.toTid : getTidFromAbbr(m.toTid, dynasty))
     if (isDep && m?.departure === 'transfer_out' && toTidNorm === homeTid) continue
-    if (isDep && (earliestDeparture == null || y < earliestDeparture)) {
-      earliestDeparture = y
-    }
+    if (isDep && isLater(y)) lastDeparture = y
   }
   for (const m of legacyMovements) {
     if (!m) continue
@@ -2162,17 +2168,15 @@ export function hasUnresolvedDeparture(player, homeTid, previousSeasonYear, dyna
       m.type === 'departure' || m.type === 'entered_portal' ||
       m.type === 'transferred_out' || m.type === 'graduated' ||
       m.type === 'declared_for_draft' || m.type === 'encouraged_to_transfer'
-    if (isDep && (earliestDeparture == null || y < earliestDeparture)) {
-      earliestDeparture = y
-    }
+    if (isDep && isLater(y)) lastDeparture = y
   }
-  if (earliestDeparture != null && earliestDeparture <= previousSeasonYear) {
+  if (lastDeparture != null) {
     // They departed at some point on or before the year that just
     // ended. Did they ever come back (recommit or arrival AFTER the
     // departure)?
     const arrivalTypes = new Set(['recruited', 'transfer', 'portal_in', 'added', 'recommit', 'recommitted'])
     const v2ArrivalShapes = new Set(['recruit', 'transfer_in', 'walk_on', 'juco'])
-    const cameBackAfter = (y) => y > earliestDeparture
+    const cameBackAfter = (y) => y > lastDeparture
     const returnedViaLegacy = legacyMovements.some(m =>
       (arrivalTypes.has(m?.type) || m?.type === 'recommit') && cameBackAfter(Number(m.year))
     )
@@ -2848,93 +2852,6 @@ export function healPostseasonPollSlots(dynasty) {
     nextTeams[tidKey] = byYear === team?.byYear ? team : { ...team, byYear }
   }
   return { ...dynasty, teams: nextTeams }
-}
-
-/**
- * Safe rebuild for already-migrated dynasties. Walks every game and
- * rewrites dynasty.teams[*].byYear[*].rankByWeek using each game's
- * CURRENT team1Rank/team2Rank — which after migration IS the entering
- * rank, no shift required. Re-applies preseason poll seeds at week 0/1
- * and final poll seeds at week 105.
- *
- * The Danger Zone "Rebuild" button uses this one: it starts from nothing,
- * where migrateRanksToRankByWeek only fills in what is missing. No shifts, so
- * it is safe to run any number of times.
- */
-export function rebuildRankByWeekFromCurrentState(dynasty) {
-  if (!dynasty) return dynasty?.teams || {}
-
-  // Start with a teams object where every team's byYear.rankByWeek
-  // is wiped — we're rebuilding from scratch, no merging.
-  const teamsCopy = {}
-  for (const [tidKey, team] of Object.entries(dynasty.teams || {})) {
-    if (!team) { teamsCopy[tidKey] = team; continue }
-    const byYear = {}
-    for (const [yearKey, yEntry] of Object.entries(team.byYear || {})) {
-      if (!yEntry) { byYear[yearKey] = yEntry; continue }
-      // Drop rankByWeek; keep everything else (coachingStaff, etc.).
-      const { rankByWeek: _drop, ...rest } = yEntry
-      byYear[yearKey] = rest
-    }
-    teamsCopy[tidKey] = { ...team, byYear }
-  }
-
-  const writeRank = (tid, year, weekKey, rank) => {
-    if (tid == null || year == null || weekKey == null) return
-    if (typeof rank !== 'number' || rank < 1 || rank > 25) return
-    const tidKey = String(tid)
-    const yearKey = String(year)
-    const team = teamsCopy[tidKey] || teamsCopy[tid] || {}
-    const byYear = { ...(team.byYear || {}) }
-    const yearEntry = { ...(byYear[yearKey] || byYear[year] || {}) }
-    const rankByWeek = { ...(yearEntry.rankByWeek || {}) }
-    rankByWeek[weekKey] = rank
-    yearEntry.rankByWeek = rankByWeek
-    byYear[yearKey] = yearEntry
-    teamsCopy[tidKey] = { ...team, byYear }
-  }
-
-  // One slot numbering for every game — see rankSlotForGame. CFP rounds
-  // land on the bowl week they're played in (17–20), never on 101–104.
-  const weekKeyOf = (g) => rankSlotForGame(g)
-
-  // Walk every game; team1Rank/team2Rank ARE the entering rank by now.
-  for (const g of (dynasty.games || [])) {
-    if (!g || g.year == null) continue
-    const wk = weekKeyOf(g)
-    if (wk == null) continue
-    if (g.team1Tid != null && typeof g.team1Rank === 'number') {
-      writeRank(Number(g.team1Tid), g.year, wk, g.team1Rank)
-    }
-    if (g.team2Tid != null && typeof g.team2Rank === 'number') {
-      writeRank(Number(g.team2Tid), g.year, wk, g.team2Rank)
-    }
-  }
-
-  // Re-seed preseason at week 0/1 and final poll at week 105 from
-  // their canonical stores.
-  const presByYear = dynasty.preseasonRankingsByYear || {}
-  for (const [year, polls] of Object.entries(presByYear)) {
-    if (!Array.isArray(polls)) continue
-    for (const p of polls) {
-      const tid = p?.tid != null ? Number(p.tid) : (p?.team ? getTidFromAbbr(p.team, dynasty) : null)
-      if (tid == null || typeof p.rank !== 'number') continue
-      writeRank(tid, year, 0, p.rank)
-      writeRank(tid, year, 1, p.rank)
-    }
-  }
-  const finalPollsByYear = dynasty.finalPollsByYear || {}
-  for (const [year, polls] of Object.entries(finalPollsByYear)) {
-    const media = polls?.media
-    if (!Array.isArray(media)) continue
-    for (const e of media) {
-      const tid = e?.tid != null ? Number(e.tid) : (e?.team ? getTidFromAbbr(e.team, dynasty) : null)
-      if (tid == null || typeof e.rank !== 'number') continue
-      writeRank(tid, year, 105, e.rank)
-    }
-  }
-
-  return teamsCopy
 }
 
 /**
@@ -4327,8 +4244,7 @@ function resolveIndexedStats(index, player, year) {
 /**
  * The numeric team tids that took part in a box score, read from its
  * canonical `byTid` map. Legacy home/away-only box scores (pre-byTid) carry
- * no tid, so this returns [] for them — callers then fall back to name-only
- * attribution (no behavior change for that legacy shape).
+ * no tid, so this returns [] for them.
  */
 function boxScoreParticipantTids(boxScore) {
   if (!boxScore || !boxScore.byTid || typeof boxScore.byTid !== 'object') return []
@@ -4338,166 +4254,158 @@ function boxScoreParticipantTids(boxScore) {
 }
 
 /**
+ * normalized name -> the tids that have a stat row under it, read from the
+ * "<tid>::<name>" keys of a composite index. Legacy home/away box scores with
+ * no known teams give no entry, which means "can't tell".
+ */
+function rowTidsByName(byComposite) {
+  const out = new Map()
+  for (const key of Object.keys(byComposite || {})) {
+    const at = key.indexOf('::')
+    const name = key.slice(at + 2)
+    if (!out.has(name)) out.set(name, new Set())
+    out.get(name).add(Number(key.slice(0, at)))
+  }
+  return out
+}
+
+/**
  * Box-score stat rows identify a player only by NAME. When two tracked
- * players share a normalized name (e.g. a QB on one team and a DT on
- * another), attributing a game's stat line to BOTH — which the old
- * name-only match did — duplicated that line onto a player who never
- * appeared in the game. That was the "duplicate game" report: the same
- * passing line showing up under a same-named player on an unrelated team.
+ * players share a normalized name, a row belongs to the one who was on the
+ * team it was entered under that year.
  *
- * Given the box score's own participant tids, this returns a Set of the
- * player objects that must NOT receive a contributed name, because a better
- * owner (a same-named player who is actually on one of those teams that
- * year) exists. It only ever fires on a genuine name collision, and only
- * when a participant owner is identifiable — so a real, single-owner stat
- * line is never dropped and the common no-collision case is untouched.
+ * Returns the player objects that must NOT be credited with a name, because
+ * another same-named player was on a team with a row for it. It only fires on
+ * a genuine collision with an identifiable owner, so a single-owner stat line
+ * is never dropped.
  *
- * @param {Array} players           - all players
- * @param {Set<string>} names       - normalized names present in the contribution
- * @param {number[]} participantTids - the game's team tids (empty = no scoping)
- * @param {number} year             - stat year, for roster membership checks
+ * @param {Array} players                  - all players
+ * @param {Map<string, Set<number>>} rowTids - see rowTidsByName
+ * @param {number} year                    - stat year, for roster membership
  * @returns {Set<Object>} player objects to exclude from name attribution
  */
-function offTeamContributionOwners(players, names, participantTids, year) {
+function offTeamContributionOwners(players, rowTids, year) {
   const excluded = new Set()
-  if (!participantTids || participantTids.length === 0 || !names || names.size === 0) {
-    return excluded
-  }
+  if (rowTids.size === 0) return excluded
   const byName = new Map()
   for (const player of players) {
     if (!player) continue
     const n = normalizePlayerName(player.name)
-    if (!n || !names.has(n)) continue
+    if (!n || !rowTids.has(n)) continue
     if (!byName.has(n)) byName.set(n, [])
     byName.get(n).push(player)
   }
-  for (const matches of byName.values()) {
-    if (matches.length < 2) continue // no collision — nothing to disambiguate
-    const onTeam = matches.filter(p =>
-      participantTids.some(tid => isPlayerOnRoster(p, tid, year))
+  for (const [name, matches] of byName) {
+    if (matches.length < 2) continue // no collision, nothing to disambiguate
+    const tids = [...rowTids.get(name)]
+    const owners = matches.filter(p =>
+      tids.includes(playerTidForYear(p, year)) || tids.some(tid => isPlayerOnRoster(p, tid, year))
     )
-    if (onTeam.length === 0) continue // can't tell who played — keep all (no data loss)
+    if (owners.length === 0) continue // can't tell who played, keep all (no data loss)
     for (const p of matches) {
-      if (!onTeam.includes(p)) excluded.add(p)
+      if (!owners.includes(p)) excluded.add(p)
     }
   }
   return excluded
 }
 
 /**
- * Re-key a stored stats contribution (from game.statsContributed) through the
- * current name normalizer. A game saved before a normalizer change holds keys
- * under the old scheme; re-normalizing lets the delta reversal line them up
- * with today's player-name normalization. Returns the same object reference
- * when nothing changed. Two old keys collapsing to one is rare enough that we
- * keep the richer record rather than summing (summing would over-reverse).
+ * A box score's contribution in the shape saved as game.statsContributed:
+ * keyed by normalized name, plus "<tid>::<name>" keys for a name that has
+ * rows on both sides, so each side's line stays its own.
  */
-function renormalizeContributionKeys(contribution) {
-  if (!contribution || typeof contribution !== 'object') return contribution
-  let changed = false
-  const out = {}
-  for (const [key, value] of Object.entries(contribution)) {
-    const nk = normalizePlayerName(key)
-    if (!nk) { changed = true; continue }
-    if (nk !== key) changed = true
-    if (out[nk] === undefined) {
-      out[nk] = value
-    } else {
-      changed = true
-      if (Object.keys(value || {}).length > Object.keys(out[nk] || {}).length) out[nk] = value
-    }
+function contributionFromBoxScore(boxScore, game) {
+  const { byComposite, byName } = extractBoxScoreContribution(boxScore, game)
+  const rowTids = rowTidsByName(byComposite)
+  const contribution = { ...byName }
+  for (const [name, tids] of rowTids) {
+    if (tids.size < 2) continue
+    for (const tid of tids) contribution[`${tid}::${name}`] = byComposite[`${tid}::${name}`]
   }
-  return changed ? out : contribution
+  return { contribution, rowTids }
+}
+
+function contributionFor(contribution, player, year) {
+  const name = normalizePlayerName(player.name)
+  return contribution?.[`${playerTidForYear(player, year)}::${name}`] || contribution?.[name] || null
+}
+
+// Yardage can go down in a real game; every other summed stat only counts up,
+// so those are the ones that show whether a season contains a stat line.
+const YARDAGE_STATS = new Set(['yds', 'yac', 'rac', 'intYds', 'netYds'])
+
+const internalFields = (category, kind) =>
+  (BOX_SCORE_STATS[category]?.[kind] || []).map(f => BOXSCORE_TO_INTERNAL_MAP[category]?.[f] || f)
+
+// Is this season's category at least as big as the given line?
+function categoryCovers(category, seasonStats, line) {
+  return internalFields(category, 'sum').every(f =>
+    YARDAGE_STATS.has(f) || !(line?.[f] > 0) || (seasonStats?.[f] || 0) >= line[f]
+  )
 }
 
 /**
  * Apply box score delta to player stats
  * Calculates difference between new and old contribution, applies to player.statsByYear
  * @param {Array} players - Array of player objects
- * @param {Object} newContribution - New stats contribution from box score
- * @param {Object} oldContribution - Previous stats contribution (null for new games)
+ * @param {Object} next - { contribution, rowTids } of the box score being saved
+ * @param {Object} prev - the same for what this game added before (empty for new games)
  * @param {number} year - The year to update stats for
- * @param {number[]} participantTids - the box score's team tids, to keep a stat
- *   line off same-named players on other teams (empty/omitted = name-only, legacy)
  * @returns {Array} Updated players array
  */
-function applyBoxScoreDelta(players, newContribution, oldContribution, year, participantTids = []) {
+function applyBoxScoreDelta(players, next, prev, year) {
   const yearNum = Number(year)
 
-  // Get all player names that appear in either contribution
-  const allPlayerNames = new Set([
-    ...Object.keys(newContribution || {}),
-    ...Object.keys(oldContribution || {})
-  ])
-
-  // Same-named players on teams that didn't play in this game must not
-  // absorb its stats. They still reverse any previously (wrongly) applied
-  // contribution below via oldStats, so re-saving a game self-heals a
-  // duplicate that a prior buggy save created.
-  const offTeam = offTeamContributionOwners(players, allPlayerNames, participantTids, yearNum)
+  // Same-named players on another team neither get these stats nor lose the
+  // ones this game added before: those went to the player who has the row.
+  const offTeamNext = offTeamContributionOwners(players, next.rowTids, yearNum)
+  const offTeamPrev = offTeamContributionOwners(players, prev.rowTids, yearNum)
 
   return players.map(player => {
-    const playerNameNormalized = normalizePlayerName(player.name)
-    if (!allPlayerNames.has(playerNameNormalized)) return player
-
-    const isOffTeam = offTeam.has(player)
-    const oldStats = oldContribution?.[playerNameNormalized] || {}
-    // Off-team same-name player with nothing previously applied: leave them
-    // fully untouched (don't even materialize an empty year record).
-    if (isOffTeam && Object.keys(oldStats).length === 0) return player
-    const newStats = isOffTeam ? {} : (newContribution?.[playerNameNormalized] || {})
-
+    if (!player) return player
     const existingStatsByYear = player.statsByYear || {}
+    const hasYear = !!existingStatsByYear[yearNum]
+    const newStats = (!offTeamNext.has(player) && contributionFor(next.contribution, player, yearNum)) || {}
+    // A player with no season record can't have been credited with this game
+    // before (he was added to the dynasty after it was saved).
+    const oldStats = (hasYear && !offTeamPrev.has(player) && contributionFor(prev.contribution, player, yearNum)) || {}
+    if (Object.keys(newStats).length === 0 && Object.keys(oldStats).length === 0) return player
+
     const existingYearStats = { ...(existingStatsByYear[yearNum] || {}) }
+    const removing = !newStats._hadStats
+    let changed = false
 
     // Process each category
     Object.keys(BOX_SCORE_STATS).forEach(category => {
       const newCatStats = newStats[category] || {}
       const oldCatStats = oldStats[category] || {}
+      const fields = new Set([...Object.keys(newCatStats), ...Object.keys(oldCatStats)])
+      if (fields.size === 0) return
+      // Taking a game back out: leave a season that never contained it.
+      if (removing && !categoryCovers(category, existingYearStats[category], oldCatStats)) return
 
-      // Get all fields for this category (in internal format)
-      const internalMapping = BOXSCORE_TO_INTERNAL_MAP[category] || {}
-      const allInternalFields = new Set([
-        ...Object.keys(newCatStats),
-        ...Object.keys(oldCatStats)
-      ])
-
-      if (allInternalFields.size === 0) return
-
-      // Initialize category if needed
-      if (!existingYearStats[category]) {
-        existingYearStats[category] = {}
-      }
-
-      // Determine which fields are "max" fields (need special handling)
-      const maxFields = (BOX_SCORE_STATS[category].max || []).map(f => internalMapping[f] || f)
+      changed = true
+      const nextCat = { ...(existingYearStats[category] || {}) }
+      const maxFields = internalFields(category, 'max')
 
       // Apply delta for each field
-      allInternalFields.forEach(field => {
+      fields.forEach(field => {
         const newVal = newCatStats[field] || 0
-        const oldVal = oldCatStats[field] || 0
-        const currentVal = existingYearStats[category][field] || 0
-
-        if (maxFields.includes(field)) {
+        const currentVal = nextCat[field] || 0
+        nextCat[field] = maxFields.includes(field)
           // For "long" fields, take max of current and new
-          existingYearStats[category][field] = Math.max(currentVal, newVal)
-        } else {
+          ? Math.max(currentVal, newVal)
           // For sum fields, apply delta (allow negatives for yards)
-          const delta = newVal - oldVal
-          existingYearStats[category][field] = currentVal + delta
-        }
+          : currentVal + newVal - (oldCatStats[field] || 0)
       })
+      existingYearStats[category] = nextCat
     })
+    if (!changed) return player
 
     // Update games played: increment if new game had stats, decrement if old game had stats but new doesn't
-    const newHadStats = newStats._hadStats
-    const oldHadStats = oldStats._hadStats
-
-    if (newHadStats && !oldHadStats) {
-      // New game with stats for this player
+    if (newStats._hadStats && !oldStats._hadStats) {
       existingYearStats.gamesPlayed = (existingYearStats.gamesPlayed || 0) + 1
-    } else if (!newHadStats && oldHadStats) {
-      // Player was removed from box score
+    } else if (removing) {
       existingYearStats.gamesPlayed = Math.max(0, (existingYearStats.gamesPlayed || 0) - 1)
     }
 
@@ -4512,162 +4420,107 @@ function applyBoxScoreDelta(players, newContribution, oldContribution, year, par
 }
 
 /**
- * Recompute "max" (long) fields by scanning all games for the year.
- * Needed because the delta path uses Math.max against current — it never
- * decreases a season long even if the game that originally set it was edited
- * down. Sum/count fields remain delta-tracked (cheap, correct).
- *
- * Exhaustive across all (player, category) pairs — for any player whose
- * statsByYear[year][category] exists, we set every max field to the
- * highest value found across all games' contributions, OR 0 if no game
- * contains that player's stats for that category. Without the "OR 0"
- * step, a wipe (Reset on a slice) would orphan max fields: the player
- * disappears from every game's contribution but their season-long
- * stays at the old value forever.
+ * Lower a season "long" that came from a game whose box score was edited or
+ * removed: the delta path uses Math.max, so it can never go down on its own.
+ * A long that is higher than the one this game had came from another game, or
+ * was typed in for the season, and stays.
  */
-function recomputeMaxFieldsFromGames(players, allGames, year) {
+function recomputeMaxFieldsFromGames(players, allGames, year, prev) {
   const yearNum = Number(year)
-  const gamesWithBox = (allGames || []).filter(g =>
-    Number(g.year) === yearNum && g.boxScore
-  )
-
-  // Collect: playerName -> category -> maxField -> max value across games.
-  // Built in parallel per-(tid,name) and per-name-only - see
-  // resolveIndexedStats for why the tid-scoped index takes precedence
-  // whenever a player's team-for-year is known.
-  const maxByComposite = {}
-  const maxByName = {}
-  const accumulateMax = (dict, key, catStats) => {
-    if (!dict[key]) dict[key] = {}
-    Object.keys(BOX_SCORE_STATS).forEach(category => {
-      const stats = catStats[category]
-      if (!stats) return
-      const internalMapping = BOXSCORE_TO_INTERNAL_MAP[category] || {}
-      const maxFields = (BOX_SCORE_STATS[category].max || []).map(f => internalMapping[f] || f)
-      if (maxFields.length === 0) return
-      if (!dict[key][category]) dict[key][category] = {}
-      maxFields.forEach(field => {
-        const v = stats[field] || 0
-        const cur = dict[key][category][field] || 0
-        if (v > cur) dict[key][category][field] = v
-      })
-    })
-  }
-
-  const participantTidUnion = new Set()
-  gamesWithBox.forEach(game => {
-    for (const tid of boxScoreParticipantTids(game.boxScore)) participantTidUnion.add(tid)
-    const { byComposite, byName } = extractBoxScoreContribution(game.boxScore, game)
-    Object.entries(byComposite).forEach(([key, catStats]) => accumulateMax(maxByComposite, key, catStats))
-    Object.entries(byName).forEach(([key, catStats]) => accumulateMax(maxByName, key, catStats))
-  })
-
-  // Pre-compute the (category, field) pairs we have to recompute, so we
-  // don't redo this work per-player.
-  const categoriesWithMax = []
-  Object.keys(BOX_SCORE_STATS).forEach(category => {
-    const internalMapping = BOXSCORE_TO_INTERNAL_MAP[category] || {}
-    const maxFields = (BOX_SCORE_STATS[category].max || []).map(f => internalMapping[f] || f)
-    if (maxFields.length > 0) categoriesWithMax.push({ category, maxFields })
-  })
-
-  // Keep season-long/max fields off same-named players on teams that never
-  // played this year (mirrors applyBoxScoreDelta's attribution scoping).
-  const offTeam = offTeamContributionOwners(
-    players, new Set(Object.keys(maxByName)), [...participantTidUnion], yearNum
-  )
+  const offTeam = offTeamContributionOwners(players, prev.rowTids, yearNum)
+  let contributions = null
 
   return players.map(player => {
-    if (offTeam.has(player)) return player
-    const existingStatsByYear = player.statsByYear || {}
-    const existingYearStats = existingStatsByYear[yearNum]
-    if (!existingYearStats) return player // Player has no stats this year — nothing to do.
+    const yearStats = player?.statsByYear?.[yearNum]
+    if (!yearStats || offTeam.has(player)) return player
+    const oldStats = contributionFor(prev.contribution, player, yearNum)
+    if (!oldStats) return player
 
-    const tid = playerTidForYear(player, yearNum)
-    const normalized = normalizePlayerName(player.name)
-    // Composite (tid+name) first for precision; fall back to name-only when
-    // this player's team-for-year is unknown OR the box score carried no
-    // usable tid for them (legacy shapes, mid-year team changes). The
-    // fallback can't resurrect a collision — offTeam already removed the
-    // same-named players who weren't on a participating team.
-    const playerMax = (tid != null && maxByComposite[`${tid}::${normalized}`])
-      || maxByName[normalized]
-      || {}
-
-    let modified = false
-    const updatedYearStats = { ...existingYearStats }
-
-    categoriesWithMax.forEach(({ category, maxFields }) => {
-      // Only touch categories the player already has stats in. If they
-      // never had Passing stats this year, we don't materialize a
-      // Passing entry just to write zeros into it.
-      const existingCat = updatedYearStats[category]
-      if (!existingCat) return
-
-      const computed = playerMax[category] || {}
-      let categoryModified = false
-      const nextCat = { ...existingCat }
-
-      maxFields.forEach(field => {
-        // Source of truth: highest value found across this year's games,
-        // or 0 if the player isn't in any game's contribution for this
-        // category. This is what makes the function exhaustive — we
-        // overwrite stale values, including with 0.
-        const newMax = computed[field] || 0
-        if (nextCat[field] !== newMax) {
-          nextCat[field] = newMax
-          categoryModified = true
-        }
+    let updated = yearStats
+    Object.keys(BOX_SCORE_STATS).forEach(category => {
+      internalFields(category, 'max').forEach(field => {
+        const stored = yearStats[category]?.[field] || 0
+        if (!stored || !oldStats[category] || stored > (oldStats[category][field] || 0)) return
+        contributions ??= (allGames || [])
+          .filter(g => Number(g.year) === yearNum && g.boxScore)
+          .map(g => contributionFromBoxScore(g.boxScore, g).contribution)
+        const longest = Math.max(0, ...contributions.map(c =>
+          contributionFor(c, player, yearNum)?.[category]?.[field] || 0
+        ))
+        if (longest === stored) return
+        updated = { ...updated, [category]: { ...updated[category], [field]: longest } }
       })
-
-      if (categoryModified) {
-        updatedYearStats[category] = nextCat
-        modified = true
-      }
     })
-
-    if (!modified) return player
-    return {
-      ...player,
-      statsByYear: { ...existingStatsByYear, [yearNum]: updatedYearStats },
-    }
+    if (updated === yearStats) return player
+    return { ...player, statsByYear: { ...player.statsByYear, [yearNum]: updated } }
   })
 }
 
 /**
- * Process box score save - extracts contribution, applies delta, returns updated players and contribution.
- * When editing an existing box score (oldContribution non-null), also recomputes max/long fields
- * from all games — the delta path can only ever increase max fields, so an edit that lowers a long
- * rush/reception/etc. would otherwise leave season totals inflated.
+ * What a stored game has already added to the season totals. Read from its
+ * box score, whose rows follow a player who was renamed since.
+ *
+ * A game without a statsContributed record may never have been counted (a CPU
+ * game's box score isn't), so then only players whose season is big enough to
+ * hold all of the year's box scores are taken as credited.
  */
-export function processBoxScoreSave(players, newBoxScore, oldContribution, year, allGames = null) {
-  // Name-only index here: `statsContributed` is persisted on the game in this
-  // shape, so switching it to composite keys would orphan every previously
-  // saved game's reversal record. The tid-scoped collision fix is applied
-  // instead via participantTids below, which needs no stored-shape change.
-  const newContribution = extractBoxScoreContribution(newBoxScore).byName
-  // Re-key the previously-stored contribution through the current name
-  // normalizer. Games saved before a normalizer change (e.g. "Jr." now
-  // strips its period) stored keys under the old scheme; without this the
-  // reversal below wouldn't find the player and the edit would double-count.
-  const oldContributionNorm = renormalizeContributionKeys(oldContribution)
-  // Scope attribution to this game's own teams so a same-named player on
-  // another team can't absorb a duplicate copy of the stat line.
-  const participantTids = boxScoreParticipantTids(newBoxScore)
-  let updatedPlayers = applyBoxScoreDelta(players, newContribution, oldContributionNorm, year, participantTids)
-
-  // Max-field correction only needed when editing (oldContribution present).
-  // For fresh adds, Math.max against the new game is already correct.
-  if (oldContribution && allGames) {
-    updatedPlayers = recomputeMaxFieldsFromGames(updatedPlayers, allGames, year)
+function contributionOnRecord(game, players, games) {
+  if (!game?.boxScore) return { contribution: {}, rowTids: new Map() }
+  const { contribution, rowTids } = contributionFromBoxScore(game.boxScore, game)
+  if (game.statsContributed) {
+    // Saved before each side had its own line: both players got the shared one.
+    const perSide = Object.keys(game.statsContributed).some(k => k.includes('::'))
+    if (perSide) return { contribution, rowTids }
+    return { contribution: Object.fromEntries(Object.entries(contribution).filter(([k]) => !k.includes('::'))), rowTids }
   }
-
+  const year = Number(game.year)
+  const totals = recalculateStatsFromBoxScores(players, games, year)
+  const counted = new Set()
+  players.forEach((player, i) => {
+    const line = player && contributionFor(contribution, player, year)
+    const season = player?.statsByYear?.[year]
+    if (!line || !season) return
+    const covered = Object.keys(BOX_SCORE_STATS).every(category =>
+      !line[category] || categoryCovers(category, season[category], totals[i].statsByYear?.[year]?.[category])
+    )
+    if (covered) counted.add(normalizePlayerName(player.name))
+  })
   return {
-    updatedPlayers,
-    statsContributed: newContribution
+    contribution: Object.fromEntries(Object.entries(contribution).filter(([k]) => counted.has(k.split('::').pop()))),
+    rowTids,
   }
 }
 
+/**
+ * Process box score save - extracts contribution, applies delta, returns updated players and contribution.
+ *
+ * @param {Array} players
+ * @param {Object|null} newBoxScore - null takes the previous one back out
+ * @param {Object|null} previousGame - the stored game this save replaces
+ * @param {number} year
+ * @param {Array} games - all games with this save already applied
+ */
+export function processBoxScoreSave(players, newBoxScore, previousGame, year, games = []) {
+  const next = contributionFromBoxScore(newBoxScore)
+  const prev = contributionOnRecord(previousGame, players, [
+    ...games.filter(g => g.id !== previousGame?.id), previousGame,
+  ].filter(Boolean))
+  let updatedPlayers = applyBoxScoreDelta(players, next, prev, year)
+  if (previousGame?.boxScore) {
+    updatedPlayers = recomputeMaxFieldsFromGames(updatedPlayers, games, year, prev)
+  }
+  return { updatedPlayers, statsContributed: next.contribution }
+}
+
+/**
+ * Take removed games' stats back out of the season totals. Only what those
+ * games added is subtracted, so totals entered by hand keep everything else.
+ */
+export function removeGameStats(players, removedGames, remainingGames) {
+  return removedGames.reduce((list, game) => (
+    game?.boxScore ? processBoxScoreSave(list, null, game, Number(game.year), remainingGames).updatedPlayers : list
+  ), players)
+}
 
 /**
  * Recalculate ALL player stats from ALL box scores for a given year
@@ -4740,12 +4593,8 @@ export function recalculateStatsFromBoxScores(players, games, year, options = {}
   })
 
   // A box-score row's stats belong to the player who actually played, not to
-  // every same-named player in the dynasty. Identify same-named players on
-  // teams that never played this year so we can strip (heal) any phantom
-  // box-score stats a prior name-only save wrote onto them.
-  const offTeam = offTeamContributionOwners(
-    players, new Set(Object.keys(aggregatedByName)), [...participantTidUnion], yearNum
-  )
+  // every same-named player in the dynasty.
+  const offTeam = offTeamContributionOwners(players, rowTidsByName(aggregatedByComposite), yearNum)
 
   // Apply aggregated stats to players
   return players.map(player => {
@@ -4755,26 +4604,29 @@ export function recalculateStatsFromBoxScores(players, games, year, options = {}
     // Composite (tid+name) first for precision; fall back to name-only when
     // this player's team-for-year is unknown OR the box score carried no
     // usable tid for them (legacy home/away games, mid-year team changes).
-    // The fallback can't resurrect a collision - offTeam below already
-    // removed the same-named players who weren't on a participating team.
+    // The fallback can't resurrect a collision - offTeam below takes out the
+    // same-named players who don't own the rows.
     const useComposite = compositeKey != null && aggregatedByComposite[compositeKey] != null
-    const playerAggregated = useComposite ? aggregatedByComposite[compositeKey] : aggregatedByName[normalized]
+    let playerAggregated = useComposite ? aggregatedByComposite[compositeKey] : aggregatedByName[normalized]
     const boxScoreGamesPlayed = useComposite ? gamesPlayedByComposite[compositeKey] : gamesPlayedByName[normalized]
 
-    // Same-named player on a team that didn't play: they own none of this
-    // name's box-score stats. Remove those categories if a prior bug copied
-    // them here, otherwise leave the player untouched.
+    // Another same-named player owns this name's rows. Older saves copied the
+    // whole line onto both, so drop a category that is an exact copy; anything
+    // else he has is his own and is handled like any unlisted player below.
     if (offTeam.has(player)) {
       const existingYear = player.statsByYear?.[yearNum]
-      if (!existingYear || !playerAggregated) return player
-      const phantomCategories = Object.keys(playerAggregated).filter(c => existingYear[c] != null)
-      if (phantomCategories.length === 0) return player
-      const cleaned = { ...existingYear }
-      for (const c of phantomCategories) delete cleaned[c]
-      return {
-        ...player,
-        statsByYear: { ...player.statsByYear, [yearNum]: cleaned }
+      const copied = Object.keys(playerAggregated || {}).filter(c =>
+        existingYear?.[c] && Object.entries(playerAggregated[c]).every(([f, v]) => (existingYear[c][f] || 0) === v)
+      )
+      if (copied.length > 0) {
+        const cleaned = { ...existingYear }
+        for (const c of copied) delete cleaned[c]
+        return {
+          ...player,
+          statsByYear: { ...player.statsByYear, [yearNum]: cleaned }
+        }
       }
+      playerAggregated = undefined
     }
 
     const existingStatsByYear = player.statsByYear || {}
@@ -4831,38 +4683,65 @@ export function recalculateStatsFromBoxScores(players, games, year, options = {}
 }
 
 /**
+ * Players with this season's stats ready to show. When every game a team
+ * played has a box score, those are the season. Otherwise stored totals can be
+ * ahead of them (a season entered by hand) or behind (a synced dynasty not
+ * refreshed yet), so each category uses whichever covers more.
+ */
+export function withSeasonStats(players, games, year) {
+  const yearNum = Number(year)
+  const missingBoxScores = new Set()
+  for (const g of games || []) {
+    if (Number(g?.year) !== yearNum || !isGamePlayed(g)) continue
+    for (const tid of [g.team1Tid, g.team2Tid]) {
+      if (tid != null && !hasPlayerStatsForTid(g, tid)) missingBoxScores.add(Number(tid))
+    }
+  }
+  return recalculateStatsFromBoxScores(players, games, yearNum).map((player, i) => {
+    const stored = players[i]?.statsByYear?.[yearNum]
+    if (!stored || player === players[i]) return player
+    const tid = playerTidForYear(player, yearNum)
+    if (tid != null && !missingBoxScores.has(tid)) return player
+    const season = { ...player.statsByYear[yearNum] }
+    Object.keys(BOX_SCORE_STATS).forEach(category => {
+      if (stored[category] && !categoryCovers(category, season[category], stored[category])) season[category] = stored[category]
+    })
+    season.gamesPlayed = Math.max(Number(stored.gamesPlayed) || 0, Number(season.gamesPlayed) || 0)
+    return { ...player, statsByYear: { ...player.statsByYear, [yearNum]: season } }
+  })
+}
+
+/**
  * Get box score totals for a single player for a specific year
  * Returns null if player has no box score stats, otherwise returns aggregated stats
  * @param {string} playerName - Player name
  * @param {Array} games - All games array
  * @param {number} year - The year to check
- * @param {string} userTeam - The user's team abbreviation
+ * @param {number} tid - The player's team that year; keeps a same-named player's lines out
  * @returns {Object|null} { gamesPlayed, passing, rushing, etc. } or null if no box score data
  */
-export function getPlayerBoxScoreTotals(playerName, games, year, userTeam) {
+export function getPlayerBoxScoreTotals(playerName, games, year, tid) {
   const yearNum = Number(year)
   const playerNameNormalized = normalizePlayerName(playerName)
 
   // Get all games for this year that have box scores
-  // NOTE: Don't filter by userTeam - we want stats from ALL games where the player appeared
-  // This handles cases where the coach has moved to a new team but we're viewing old player stats
-  // The player's appearance in the box score is what matters, not userTeam
+  // NOTE: Not limited to the coach's team - the player's appearance in the box score is what matters
   const gamesWithBoxScores = (games || []).filter(g =>
     Number(g.year) === yearNum && g.boxScore
   )
 
   if (gamesWithBoxScores.length === 0) return null
 
+  const indexes = gamesWithBoxScores.map(g => extractBoxScoreContribution(g.boxScore, g))
+  const teamKey = `${tid}::${playerNameNormalized}`
+  const hasTeamRows = indexes.some(({ byComposite }) => byComposite[teamKey])
+
   // Build aggregated stats for this player
   let gamesPlayed = 0
   const aggregatedStats = {}
 
-  gamesWithBoxScores.forEach(game => {
-    // Name-only index only: this takes a bare player name (no pid/team),
-    // so there's nothing to disambiguate a collision with - same tradeoff
-    // as processBoxScoreSave above.
-    const { byName } = extractBoxScoreContribution(game.boxScore, game)
-    const playerStats = byName[playerNameNormalized]
+  indexes.forEach(({ byComposite, byName }) => {
+    const playerStats = hasTeamRows ? byComposite[teamKey] : byName[playerNameNormalized]
 
     if (!playerStats) return
 
@@ -5544,8 +5423,10 @@ export function getPlayerClassForYear(player, year) {
 }
 
 /**
- * Get a player's overall rating for a specific season.
- * Falls back to player.overall when no per-year record exists (legacy players).
+ * Get a player's overall rating for a specific season, or null when unknown.
+ * A saved 0 means unknown. Falls back to player.overall when that season isn't
+ * recorded (legacy players), but never for a season before one that is: the
+ * current rating says nothing about a year before his first known one.
  */
 export function getPlayerOverallForYear(player, year) {
   if (!player) return null
@@ -5553,8 +5434,9 @@ export function getPlayerOverallForYear(player, year) {
   const yearStr = String(year)
   const byYear = player.overallByYear
   const fromByYear = byYear?.[yearNum] ?? byYear?.[yearStr]
-  if (fromByYear != null && fromByYear !== '') return fromByYear
-  return player.overall ?? null
+  if (Number(fromByYear) > 0) return fromByYear
+  const knownLater = Object.entries(byYear || {}).some(([y, v]) => Number(y) > yearNum && Number(v) > 0)
+  return knownLater ? null : (player.overall || null)
 }
 
 /**
@@ -5733,23 +5615,17 @@ export function getTeamRatingsForYear(dynasty, tidOrAbbr, year) {
   const currentTid = getCurrentTeamTid(dynasty)
   const currentYear = Number(dynasty.currentYear)
 
-  // PRIORITY 1: For current user team and current year, use dynasty.teamRatings
-  // This ensures we always get the LATEST ratings if user updates them mid-season
-  if (tid === currentTid && yearNum === currentYear && dynasty.teamRatings) {
-    const tr = dynasty.teamRatings
-    if (tr.overall || tr.offense || tr.defense) {
-      return tr
-    }
-  }
+  const hasRatings = (r) => !!(r && (r.overall || r.offense || r.defense))
 
-  // PRIORITY 2: Try NEW tid-based byYear structure (for past years or other teams)
-  if (tid && dynasty.teams?.[tid]?.byYear?.[yearNum]?.teamRatings) {
-    return dynasty.teams[tid].byYear[yearNum].teamRatings
-  }
+  // PRIORITY 1: the team's own season
+  const ownRatings = tid ? dynasty.teams?.[tid]?.byYear?.[yearNum]?.teamRatings : null
+  if (hasRatings(ownRatings)) return ownRatings
 
-  // Try with string year key
-  if (tid && dynasty.teams?.[tid]?.byYear?.[String(yearNum)]?.teamRatings) {
-    return dynasty.teams[tid].byYear[String(yearNum)].teamRatings
+  // PRIORITY 2: dynasty.teamRatings, which holds only the dynasty's own team
+  // (the one dynasty.teamName names) — not a second team the user has open.
+  if (tid === currentTid && yearNum === currentYear && hasRatings(dynasty.teamRatings)) {
+    const named = Object.entries(dynasty.teams || {}).find(([, t]) => t?.name && t.name === dynasty.teamName)
+    if (!named || Number(named[0]) === Number(tid)) return dynasty.teamRatings
   }
 
   // PRIORITY 3: Try legacy teamRatingsByTeamYear (drift-aware via tid)
@@ -5839,6 +5715,12 @@ export function getCurrentCoachingStaff(dynasty, uid = null) {
 
   // No team-year base, but the per-uid override might still have content.
   return merge(null) || defaultStaff
+}
+
+/** The staff saved for the dynasty's own team in `year`, or null when nobody is named. */
+function getOwnSeasonStaff(dynasty, year) {
+  const staff = dynasty.teams?.[getCurrentTeamTid(dynasty)]?.byYear?.[year]?.coachingStaff
+  return staff?.hcName || staff?.ocName || staff?.dcName ? staff : null
 }
 
 /**
@@ -5992,7 +5874,7 @@ export function getPlayersNeedingClassConfirmation(dynasty) {
   // This ensures consistency with the roster display (same players appear in both)
   const activePlayers = players.filter(p => {
     if (p.isHonorOnly) return false
-    if (p.isRecruit) return false
+    if (isPendingRecruit(p, year)) return false
     // Also exclude players recruited this year (even if isRecruit flag is missing)
     if (Number(p.recruitYear) === Number(year)) return false
     // Exclude players who have departed THIS year. Reads BOTH legacy
@@ -7401,6 +7283,17 @@ export function createMovement(year, type, from, to, reason = null, extra = {}) 
   }
 }
 
+// The one-list-per-season stores hold whichever team was saved last, so they
+// only stand in for `tid` when no other team has a list of its own.
+function yearOnlyFallback(dynasty, tid, year, { byYear, byTeamYear, teamField }) {
+  const isOtherTeam = (key) => /^\d+$/.test(key) && Number(key) !== Number(tid)
+  const otherTeamHasList = tid != null && (
+    Object.entries(dynasty.teams || {}).some(([key, team]) => isOtherTeam(key) && team?.byYear?.[year]?.[teamField] != null) ||
+    Object.entries(dynasty[byTeamYear] || {}).some(([key, years]) => isOtherTeam(key) && years?.[year] != null)
+  )
+  return otherTeamHasList ? null : dynasty[byYear]?.[year]
+}
+
 /**
  * Get players with pending departures for a given team and year
  * Checks tid-based byYear first, then team-centric, then year-only for backward compatibility
@@ -7427,7 +7320,9 @@ export function getPlayersLeaving(dynasty, tidOrAbbr, year) {
   if (teamYear) return teamYear
 
   // Fall back to year-only structure (legacy format)
-  return dynasty.playersLeavingByYear?.[year] || dynasty.playersLeavingByYear?.[String(year)] || []
+  return yearOnlyFallback(dynasty, tid, year, {
+    byYear: 'playersLeavingByYear', byTeamYear: 'playersLeavingByTeamYear', teamField: 'playersLeaving',
+  }) || []
 }
 
 /**
@@ -7574,8 +7469,9 @@ export function getTrainingResults(dynasty, tidOrAbbr, year) {
   if (teamYear) return teamYear
 
   // Fall back to year-only structure (legacy format)
-  return dynasty.trainingResultsByYear?.[year] ||
-         dynasty.trainingResultsByYear?.[String(year)] || {}
+  return yearOnlyFallback(dynasty, tid, year, {
+    byYear: 'trainingResultsByYear', byTeamYear: 'trainingResultsByTeamYear', teamField: 'trainingResults',
+  }) || {}
 }
 
 /**
@@ -7596,8 +7492,9 @@ export function getPortalTransferClass(dynasty, teamAbbr, year) {
   if (teamYear) return teamYear
 
   // Fall back to year-only structure (legacy format)
-  return dynasty.portalTransferClassByYear?.[year] ||
-         dynasty.portalTransferClassByYear?.[String(year)] || {}
+  return yearOnlyFallback(dynasty, tid, year, {
+    byYear: 'portalTransferClassByYear', byTeamYear: 'portalTransferClassByTeamYear', teamField: 'portalTransferClass',
+  }) || {}
 }
 
 /**
@@ -7618,8 +7515,9 @@ export function getFringeCaseClass(dynasty, teamAbbr, year) {
   if (teamYear) return teamYear
 
   // Fall back to year-only structure (legacy format)
-  return dynasty.fringeCaseClassByYear?.[year] ||
-         dynasty.fringeCaseClassByYear?.[String(year)] || {}
+  return yearOnlyFallback(dynasty, tid, year, {
+    byYear: 'fringeCaseClassByYear', byTeamYear: 'fringeCaseClassByTeamYear', teamField: 'fringeCaseClass',
+  }) || {}
 }
 
 /**
@@ -8090,7 +7988,7 @@ export function DynastyProvider({ children }) {
   // and the user starts seeing resource-exhausted errors in console.
   // Once per session per dynasty is the right cadence — a permanent failure
   // requires a code fix anyway.
-  const migrationsAttemptedRef = useRef({ recaps: new Set(), seasonal: new Set(), recruitingDatabase: new Set(), teamsByYearDuplicates: new Set(), teamFuture: new Set(), seasonTeamShards: new Set(), socialFeedOrphan: new Set() })
+  const migrationsAttemptedRef = useRef({ recaps: new Set(), seasonal: new Set(), recruitingDatabase: new Set(), teamsByYearDuplicates: new Set(), teamFuture: new Set(), seasonTeamShards: new Set(), socialFeedOrphan: new Set(), socialFeedOnMainDoc: new Set() })
   // Mirror of currentDynasty?.id readable from the dynasties listener
   // closure without forcing the listener to re-subscribe every time the
   // user opens a different dynasty. Keeping this listener stable across
@@ -8297,6 +8195,17 @@ export function DynastyProvider({ children }) {
     return Math.max(toMs(d?.updatedAt), toMs(d?.lastModified))
   }
 
+  // The dynasties on this device, for a save that adds one. Always read fresh:
+  // another tab may have saved since this one loaded. A failed read comes back
+  // empty, and saving after that would wipe everything else on the device.
+  const readDeviceDynasties = async () => {
+    const stored = await withTimeout(indexedDBStorage.getDynasties(), 10000, 'Reading local dynasties') || []
+    if (stored.length === 0 && dynasties.some(d => d.storageType !== 'cloud')) {
+      throw new Error('Could not read the dynasties saved on this device. Reload the page and try again.')
+    }
+    return stored
+  }
+
   // Helper to find dynasty by ID - checks state first (both local + cloud), then IndexedDB as fallback
   // This ensures cloud dynasties work even if user's premium expired (read-only mode)
   // Also returns the dynasty's storage type for proper routing
@@ -8402,6 +8311,17 @@ export function DynastyProvider({ children }) {
     }
 
     return dynasty?.players || []
+  }
+
+  // "Restore from Backup" used to write the whole social feed onto the main doc,
+  // where nothing reads it and it can push the doc over its 1 MiB cap.
+  const moveSocialFeedOffMainDoc = (dynasty) => {
+    const tried = migrationsAttemptedRef.current.socialFeedOnMainDoc
+    if (Object.keys(dynasty.socialFeedByYear || {}).length === 0 || tried.has(dynasty.id)) return
+    tried.add(dynasty.id)
+    migrateSocialFeedToSubcollection(dynasty.id, dynasty.socialFeedByYear).catch(err => {
+      console.warn(`[social feed migration] failed for ${dynasty.id}:`, err?.code || err?.message || err)
+    })
   }
 
   // Lazy load subcollection data for a cloud dynasty on demand
@@ -8659,6 +8579,7 @@ export function DynastyProvider({ children }) {
           console.warn(`[recap migration] failed for ${dynastyId}:`, err?.code || err?.message || err)
         })
       }
+      moveSocialFeedOffMainDoc(dynasty)
 
       // Rehydrate seasonal fields — same merge-then-migrate pattern as
       // the listener's path. Sub wins per-(field, year) on overlap so
@@ -9406,6 +9327,13 @@ export function DynastyProvider({ children }) {
       // never writes to it. Legacy maps are preserved untouched for fallback.
       migrated = migrateDynastyToCoaches(migrated)
 
+      // Saves made while a second controlled team was open used to move the
+      // own-team flag there, and the season advance follows that flag.
+      {
+        const teams = withOwnTeamFlag(migrated.teams, migrated)
+        if (teams !== migrated.teams) migrated = { ...migrated, teams }
+      }
+
       // Self-heal for a save the flip already got wrong: align the owner's
       // coach with the season record and re-derive the member index the
       // active-team override reads, so the dashboard shows the team the
@@ -9951,6 +9879,7 @@ export function DynastyProvider({ children }) {
                 console.warn(`[recap migration] failed for ${dynasty.id}:`, err?.code || err?.message || err)
               })
             }
+            moveSocialFeedOffMainDoc(dynasty)
 
             // Season-scoped fields: same merge-then-migrate pattern as
             // weekRecaps. The season subcollection holds every per-year
@@ -11009,16 +10938,13 @@ export function DynastyProvider({ children }) {
 
       // Immediately save to IndexedDB before updating state
       // IMPORTANT: Only save local dynasties to IndexedDB (filter out cloud ones)
-      const existingLocalDynasties = dynasties.filter(d => d.storageType !== 'cloud')
-      const updatedLocalDynasties = [...existingLocalDynasties, newDynasty]
+      const updatedLocalDynasties = [...await readDeviceDynasties(), newDynasty]
       if (seededPlayers.length > 0) await report(`Saving ${seededPlayers.length.toLocaleString()} players…`, 55)
       await indexedDBStorage.saveDynasties(updatedLocalDynasties)
       await report('Finalizing…', 98)
 
       // Update state with all dynasties (local + cloud)
-      const updatedDynasties = [...dynasties, newDynasty]
-
-      setDynasties(updatedDynasties)
+      setDynasties(prev => [...prev, newDynasty])
       setCurrentDynasty(newDynasty)
       return newDynasty
     }
@@ -11996,7 +11922,7 @@ export function DynastyProvider({ children }) {
   }
 
   const updateDynasty = async (dynastyId, updates, options = {}) => {
-    const { skipLastModified = false, forceOverwrite = false, skipGamesSubcollection = false, skipPlayersSubcollection = false, changedPlayerPids = null, changedGameIds = null, replaceTeams = false, replaceSeasonal = [] } = options
+    const { skipLastModified = false, forceOverwrite = false, skipGamesSubcollection = false, skipPlayersSubcollection = false, changedPlayerPids = null, changedGameIds = null, replaceTeams = false, replaceSeasonal = [], confirmedRemovals = null } = options
 
     // Read-only chokepoint: most mutations route through updateDynasty,
     // so guarding here catches every modal whose parent forgot to gate
@@ -12035,6 +11961,15 @@ export function DynastyProvider({ children }) {
     // BULLETPROOF: If updating players array, remove any duplicates by PID
     // This prevents duplicate players from ever being saved
     let sanitizedUpdates = { ...updates }
+    // A save made while another controlled team is open must not move the
+    // dynasty to that team. A job change does, and says so with currentTid.
+    if (!('currentTid' in sanitizedUpdates)) {
+      for (const key of Object.keys(sanitizedUpdates)) {
+        const team = key.match(/^teams\.(\d+)$/)
+        if (key === 'teams') sanitizedUpdates.teams = withOwnTeamFlag(sanitizedUpdates.teams, dynasty)
+        else if (team) sanitizedUpdates[key] = withOwnTeamFlag({ [team[1]]: sanitizedUpdates[key] }, dynasty)[team[1]]
+      }
+    }
     if (sanitizedUpdates.players && Array.isArray(sanitizedUpdates.players)) {
       const seenPIDs = new Set()
       const seenNames = new Set()
@@ -12169,6 +12104,15 @@ export function DynastyProvider({ children }) {
         setCurrentDynasty(updatedDynasty)
       }
       return
+    }
+
+    // { pids, gameIds } the user has confirmed deleting. The save layer refuses
+    // mass deletions because they usually mean a half-loaded roster; these exact
+    // ids are exempt. A dynasty that hasn't fully loaded can't name them all.
+    const confirmedPids = new Set((confirmedRemovals?.pids || []).map(String))
+    const confirmedGameIds = new Set((confirmedRemovals?.gameIds || []).map(String))
+    if (confirmedRemovals && !loadedDynastyIdsRef.current.has(dynastyId)) {
+      throw new Error('This dynasty is still loading. Wait a moment and try again.')
     }
 
     // Cloud storage: update Firestore
@@ -12454,7 +12398,7 @@ export function DynastyProvider({ children }) {
             const removedPids = comparable
               ? [...priorByPid.keys()].filter(k => !newPids.has(k))
               : []
-            if (comparable && removedPids.length <= 25) {
+            if (comparable && removedPids.filter(k => !confirmedPids.has(k)).length <= 25) {
               diffApplied = true
               console.log(`[updateDynasty] players diff: ${changedPlayers.length} changed, ${removedPids.length} removed (of ${normalizedPlayers.length})`)
               if (changedPlayers.length > 0 || removedPids.length > 0) {
@@ -12479,7 +12423,7 @@ export function DynastyProvider({ children }) {
               console.error('[updateDynasty] Refusing forced roster overwrite: in-memory roster is empty or not fully hydrated — saving with safety guards instead')
             }
             subcollectionPromises.push(
-              savePlayersToSubcollection(dynastyId, normalizedPlayers, { deleteOrphans: true, forceOverwrite: forceOverwrite && !forcedUnsafe })
+              savePlayersToSubcollection(dynastyId, normalizedPlayers, { deleteOrphans: true, removePids: [...confirmedPids], forceOverwrite: forceOverwrite && !forcedUnsafe })
             )
           }
         }
@@ -12555,7 +12499,7 @@ export function DynastyProvider({ children }) {
           const removedIds = comparable
             ? [...priorById.keys()].filter(k => !newIds.has(k))
             : []
-          if (comparable && removedIds.length <= 25) {
+          if (comparable && removedIds.filter(k => !confirmedGameIds.has(k)).length <= 25) {
             gamesDiffApplied = true
             console.log(`[updateDynasty] games diff: ${changedGames.length} changed, ${removedIds.length} removed (of ${mainDocUpdates.games.length})`)
             if (changedGames.length > 0 || removedIds.length > 0) {
@@ -12567,7 +12511,7 @@ export function DynastyProvider({ children }) {
         }
         if (!gamesDiffApplied) {
           subcollectionPromises.push(
-            saveGamesToSubcollection(dynastyId, mainDocUpdates.games, { deleteOrphans: true })
+            saveGamesToSubcollection(dynastyId, mainDocUpdates.games, { deleteOrphans: true, removeIds: [...confirmedGameIds] })
           )
         }
         }
@@ -12804,10 +12748,14 @@ export function DynastyProvider({ children }) {
         // For fields the caller is REPLACING (not just adding to), inject
         // deleteField() sentinels for entries removed vs the current value —
         // a merge-write can't otherwise clear a key that's simply absent now.
+        // Per-team values saved this session sit only on teams[tid].byYear, so
+        // when that map is replaced too, look for removed entries in both.
+        const inlineBefore = replaceTeams && updates.teams ? stripTeamsByYearFlatFields(dynasty?.teams).extracted : {}
         for (const field of replaceSeasonal) {
           if (!(field in seasonalCollect)) continue
-          const delPatch = diffSeasonalDeletions(field, dynasty?.[field], seasonalCollect[field])
-          for (const [yr, fields] of Object.entries(delPatch)) {
+          const delPatch = [dynasty?.[field], inlineBefore[field]]
+            .flatMap(before => Object.entries(diffSeasonalDeletions(field, before, seasonalCollect[field])))
+          for (const [yr, fields] of delPatch) {
             if (!byYear[yr]) byYear[yr] = {}
             for (const [sf, teamMap] of Object.entries(fields)) {
               if (teamMap && typeof teamMap === 'object' && !Array.isArray(teamMap) && byYear[yr][sf] && typeof byYear[yr][sf] === 'object') {
@@ -12990,6 +12938,12 @@ export function DynastyProvider({ children }) {
         // this field already sends the full picture, so a wholesale replace
         // is always correct.
         if ('schemeBuilder' in expandedUpdates) merged.schemeBuilder = expandedUpdates.schemeBuilder
+        // Same for these: a whole-map save replaces them on the server, so
+        // resetting a rivalry or clearing a name has to drop it here too, or the
+        // next save would write the old value back.
+        for (const field of ['rivalryOverrides', 'memberLabels', 'memberCoachingStaff', 'scoutStaff']) {
+          if (field in updatesWithTimestamp) merged[field] = updatesWithTimestamp[field]
+        }
         return merged
       }
 
@@ -13186,7 +13140,7 @@ export function DynastyProvider({ children }) {
     if (!dynasty) throw new Error('Dynasty not found')
     const cur = { ...(dynasty.playoffPreviewByYear || {}) }
     delete cur[yearN]
-    await updateDynasty(dynastyId, { playoffPreviewByYear: cur })
+    await updateDynasty(dynastyId, { playoffPreviewByYear: cur }, { replaceSeasonal: ['playoffPreviewByYear'] })
   }
 
   // Same shape/reasoning as savePlayoffPreview/deletePlayoffPreview above —
@@ -13213,7 +13167,7 @@ export function DynastyProvider({ children }) {
     if (!dynasty) throw new Error('Dynasty not found')
     const cur = { ...(dynasty.weekOnePreviewByYear || {}) }
     delete cur[yearN]
-    await updateDynasty(dynastyId, { weekOnePreviewByYear: cur })
+    await updateDynasty(dynastyId, { weekOnePreviewByYear: cur }, { replaceSeasonal: ['weekOnePreviewByYear'] })
   }
 
   // ─── Social Media feature ──────────────────────────────────────────────────
@@ -14156,14 +14110,13 @@ export function DynastyProvider({ children }) {
       const existingGame = existingGameIndex !== -1 && existingGameIndex !== undefined
         ? dynasty.games[existingGameIndex]
         : null
-      const oldContribution = existingGame?.statsContributed || null
 
       // Pass the updated games list so max/long fields can be recomputed accurately
       // when editing an existing box score (delta can't lower a season long on its own).
       const { updatedPlayers, statsContributed } = processBoxScoreSave(
         originalPlayersRef,
         cleanGameData.boxScore,
-        oldContribution,
+        existingGame,
         cleanGameData.year,
         updatedGames
       )
@@ -14657,8 +14610,6 @@ export function DynastyProvider({ children }) {
     if (!target) throw new Error(`deleteGame: game ${gameId} not found`)
 
     const updatedGames = games.filter(g => String(g.id) !== String(gameId))
-    const yearOfGame = Number(target.year)
-    const hadBoxScore = !!target.boxScore || !!target.statsContributed
 
     const isCloud = dynasty.storageType === 'cloud'
 
@@ -14692,15 +14643,10 @@ export function DynastyProvider({ children }) {
       await updateDynasty(dynastyId, { games: updatedGames })
     }
 
-    // Re-aggregate that year's player stats so season totals don't
-    // keep counting the deleted game's contribution. Skip when the
-    // game had no box score — there's nothing to subtract.
-    if (hadBoxScore && Number.isFinite(yearOfGame)) {
-      try {
-        await syncAllPlayersStats(dynastyId, yearOfGame, { skipGamesPlayed: false })
-      } catch (err) {
-        console.warn(`[deleteGame] Stat resync for year ${yearOfGame} failed (game deleted, but season totals may be slightly off):`, err)
-      }
+    const playersBefore = dynasty.players || []
+    const playersAfter = removeGameStats(playersBefore, [target], updatedGames)
+    if (playersAfter.some((p, i) => p !== playersBefore[i])) {
+      await updateDynasty(dynastyId, { players: playersAfter })
     }
   }
 
@@ -16129,6 +16075,9 @@ export function DynastyProvider({ children }) {
       if (dynasty.previousJobData) {
         additionalUpdates.previousJobData = null
       }
+      if (dynasty.previousCoachMoves) {
+        additionalUpdates.previousCoachMoves = null
+      }
 
       // COACH HISTORY: Record which team the coach is coaching this year
       // This is locked in at season start and does NOT change even if user switches teams later
@@ -16187,7 +16136,8 @@ export function DynastyProvider({ children }) {
       // This preserves them for historical display even if they're fired in CC week
       // Also includes the user's position so their name shows in historical views
       const currentTeamAbbr = getCurrentTeamAbbr(dynasty) || dynasty.teamName
-      const currentStaff = dynasty.coachingStaff || getCurrentCoachingStaff(dynasty)
+      const currentStaff = getOwnSeasonStaff(dynasty, dynasty.currentYear)
+        || dynasty.coachingStaff || getCurrentCoachingStaff(dynasty)
 
       // Build complete staff including user's position. Single source of
       // truth for the owner's name — getCoachNameForUid pulls memberLabels
@@ -16270,23 +16220,43 @@ export function DynastyProvider({ children }) {
       // treated as the owner's (pre-shared-league behavior).
       const newJobData = ownerNewJobData(dynasty)
 
-      // Member job moves: a uid-keyed accepted job switches that member's
-      // team slot (memberTeams drives activeUserTid for members) — the
-      // dynasty's primary team is untouched. Entry cleared after applying.
+      // Every other accepted job: members' coaches, and the owner's coaches on
+      // teams other than the dynasty's own. The coach moves; the dynasty's
+      // primary team is untouched. Entry cleared after applying.
       const jobsByUser = dynasty.newJobDataByUser || {}
+      const movesBefore = { coaches: {}, memberTeams: {}, newJobDataByUser: {} }
+      const nextMemberTeams = { ...(dynasty.memberTeams || {}) }
+      const nextCoaches = { ...getCoaches(dynasty) }
       for (const [uid, jd] of Object.entries(jobsByUser)) {
         if (!jd?.takingNewJob || !jd.team || !jd.position) continue
-        if (uid === dynasty.userId) continue // owner uses the full swap path
+        const fromTid = jd.fromTid != null ? Number(jd.fromTid) : null
+        // The owner's own-team job takes the full swap path below
+        if (uid === dynasty.userId && (fromTid == null || fromTid === Number(getCurrentTeamTid(dynasty)))) continue
         const memberNewTid = jd.teamTid ?? getTidFromTeamName(jd.team, dynasty.teams)
         if (memberNewTid == null) continue
         const curArr = Array.isArray(dynasty.memberTeams?.[uid]) ? dynasty.memberTeams[uid].map(Number) : []
-        const fromTid = jd.fromTid != null ? Number(jd.fromTid) : null
         let nextArr
         if (curArr.length <= 1) nextArr = [Number(memberNewTid)]
         else if (fromTid != null && curArr.includes(fromTid)) nextArr = curArr.map(t => (t === fromTid ? Number(memberNewTid) : t))
         else nextArr = [...curArr.filter(t => t !== Number(memberNewTid)), Number(memberNewTid)]
-        additionalUpdates[`memberTeams.${uid}`] = Array.from(new Set(nextArr))
+        movesBefore.memberTeams[uid] = dynasty.memberTeams?.[uid] ?? null
+        movesBefore.newJobDataByUser[uid] = jd
+        nextMemberTeams[uid] = Array.from(new Set(nextArr))
         additionalUpdates[`newJobDataByUser.${uid}`] = null
+        // The coach is what the switcher and the new-season carry-over read
+        const movedCoach = coachWithNewJob(dynasty, uid, {
+          fromTid: fromTid ?? curArr[0], toTid: memberNewTid, role: jd.position, season: Number(dynasty.currentYear) + 1,
+        })
+        if (movedCoach) {
+          movesBefore.coaches[movedCoach.cid] = getCoaches(dynasty)[movedCoach.cid]
+          nextCoaches[movedCoach.cid] = movedCoach
+        }
+      }
+      if (Object.keys(movesBefore.newJobDataByUser).length > 0) {
+        additionalUpdates.memberTeams = nextMemberTeams
+        if (Object.keys(movesBefore.coaches).length > 0) additionalUpdates.coaches = nextCoaches
+        // For revertWeek
+        additionalUpdates.previousCoachMoves = movesBefore
       }
 
       if (newJobData?.takingNewJob && newJobData.team && newJobData.position) {
@@ -16668,6 +16638,7 @@ export function DynastyProvider({ children }) {
             if (ownerUid && newUserTidEntry) {
               const newUserTid = Number(newUserTidEntry[0])
               const seasonThatJustEnded = Number(dynasty.currentYear)
+              let ownerTeamsSet = false
               if (Number.isFinite(seasonThatJustEnded)) {
                 // Legacy mirror (kept for fallback / read-compat).
                 additionalUpdates.memberTeamHistory = snapshotAllMembersForYear(
@@ -16691,25 +16662,26 @@ export function DynastyProvider({ children }) {
                     role: newJobData.position || 'HC',
                     hiredVia: 'carousel',
                   })
-                  const nextCoaches = { ...getCoaches(dynasty), [activeCoach.cid]: updatedCoach }
-                  additionalUpdates.coaches = nextCoaches
+                  const ownerMoved = { ...nextCoaches, [activeCoach.cid]: updatedCoach }
+                  additionalUpdates.coaches = ownerMoved
                   // Re-derive the security index from the updated coaches, merged
                   // over the existing index so no member is dropped.
                   additionalUpdates.memberTeams = {
-                    ...(dynasty.memberTeams || {}),
+                    ...nextMemberTeams,
                     ...deriveMemberTeamsIndex({
                       ...dynasty,
                       currentYear: seasonThatJustEnded,
-                      coaches: nextCoaches,
+                      coaches: ownerMoved,
                     }),
                   }
+                  ownerTeamsSet = true
                 }
               }
 
               // Fallback memberTeams swap when there was no coach to advance
               // (un-migrated edge) — keeps the live team correct regardless.
-              if (additionalUpdates.memberTeams === undefined) {
-                const existingMemberTeams = dynasty.memberTeams || {}
+              if (!ownerTeamsSet) {
+                const existingMemberTeams = nextMemberTeams
                 const ownerCurrent = Array.isArray(existingMemberTeams[ownerUid])
                   ? existingMemberTeams[ownerUid].map(Number)
                   : []
@@ -16969,56 +16941,10 @@ export function DynastyProvider({ children }) {
       }
     } else if (dynasty.currentPhase === 'offseason' && dynasty.currentWeek === 8 && nextWeek > 8) {
       // Week 8 (Conferences/Transfers — the last offseason week) → Preseason.
-      // This single transition does BOTH
-      //   (a) recruit→player conversion, and
-      //   (b) the move to preseason + cleanup.
-      // advanceToNewSeason runs just before this, in Layout's wk8 intercept.
-      // (a) NOW convert recruits to active players (after Recruit Overalls entry)
-      const previousSeasonYear = dynasty.currentYear - 1 // Year that just ended (recruitYear)
-      const currentSeasonYear = dynasty.currentYear // The new season (already flipped)
-      // CRITICAL: Get tid directly - tid is the ONLY source of truth
-      const teamTid = getCurrentTeamTid(dynasty)
-      // teamsByYear MUST store tid (number), never abbreviation
-      const teamsByYearValue = teamTid
-      const players = dynasty.players || []
-
-      // Convert recruits from this class to active players
-      const updatedPlayers = players.map(player => {
-        if (player.isRecruit && Number(player.recruitYear) === previousSeasonYear) {
-          let updated = { ...player, isRecruit: false }
-
-          // Ensure teamsByYear has the current year (in case it's missing)
-          const hasCurrentYear = player.teamsByYear?.[currentSeasonYear] || player.teamsByYear?.[String(currentSeasonYear)]
-          if (!hasCurrentYear) {
-            // Use tid for teamsByYear - convert player.team to tid if needed
-            const playerTeamTid = typeof player.team === 'number' ? player.team : getTidFromAbbr(player.team, dynasty)
-            const playerTeamValue = playerTeamTid || teamsByYearValue
-            updated.teamsByYear = {
-              ...(player.teamsByYear || {}),
-              [currentSeasonYear]: playerTeamValue
-            }
-          }
-
-          // Ensure classByYear has the current year
-          const hasClassForCurrentYear = player.classByYear?.[currentSeasonYear] || player.classByYear?.[String(currentSeasonYear)]
-          if (!hasClassForCurrentYear && player.year) {
-            updated.classByYear = {
-              ...(player.classByYear || {}),
-              [currentSeasonYear]: player.year
-            }
-          }
-
-          return updated
-        }
-        return player
-      })
-
-      // Only update if there were changes
-      if (updatedPlayers.some((p, i) => p !== players[i])) {
-        additionalUpdates.players = updatedPlayers
-      }
-
-      // (b) SEASON ADVANCEMENT to preseason — year already flipped at wk5→6.
+      // advanceToNewSeason runs just before this, in Layout's wk8 intercept,
+      // and owns every player change (signees enrolling included). This call
+      // still sees the dynasty from before that save, so it must not write
+      // players.
       nextPhase = 'preseason'
       nextWeek = 0
       // nextYear stays the same (already set when entering week 6)
@@ -17124,7 +17050,15 @@ export function DynastyProvider({ children }) {
     const isFirstYearOnTeam = previousYearTeam !== teamAbbr
 
     // Get current coaching staff and apply any pending hires from offseason
-    let currentCoachingStaff = { ...dynasty.coachingStaff } || { hcName: null, ocName: null, dcName: null }
+    // The staff the team had last season, minus anyone fired after it (a
+    // firing is only recorded with the conference championship answers).
+    const lastSeasonStaff = isFirstYearOnTeam ? null : getOwnSeasonStaff(dynasty, previousSeasonYear)
+    const currentCoachingStaff = { ...(lastSeasonStaff || dynasty.coachingStaff) }
+    if (lastSeasonStaff) {
+      const fired = dynasty.conferenceChampionshipDataByYear?.[previousSeasonYear]
+      if (fired?.firedOCName && fired.firedOCName === currentCoachingStaff.ocName) currentCoachingStaff.ocName = null
+      if (fired?.firedDCName && fired.firedDCName === currentCoachingStaff.dcName) currentCoachingStaff.dcName = null
+    }
     const pendingHires = dynasty.pendingCoordinatorHires
     if (pendingHires) {
       if (pendingHires.filledOC && pendingHires.newOCName) {
@@ -17355,7 +17289,10 @@ export function DynastyProvider({ children }) {
   const revertWeek = async (dynastyId) => {
     if (blockIfReadOnly(dynastyId, 'revert week')) return
     if (blockIfNotCommish(dynastyId, 'revert the week')) return
-    const dynasty = dynasties.find(d => d.id === dynastyId)
+    // A league shared with this user isn't in `dynasties`
+    const dynasty = (String(currentDynasty?.id) === String(dynastyId))
+      ? currentDynasty
+      : dynasties.find(d => d.id === dynastyId)
     if (!dynasty) return
 
     // Lock the listener so an in-flight Firestore tick can't clobber the
@@ -17575,10 +17512,7 @@ export function DynastyProvider({ children }) {
     }
 
     // Remove game data from the week we're reverting from
-    // Stats ARE auto-resynced at the end of revertWeek for game-playing
-    // phases — see syncAllPlayersStats call in the finally section. Any
-    // player.statsByYear inflation from a deleted box score is dropped on
-    // resync since the rebuild reads only surviving games.
+    // Their stats come out of the season totals below (removeGameStats).
     let updatedGames = [...(dynasty.games || [])]
     const year = dynasty.currentYear
 
@@ -18013,8 +17947,16 @@ export function DynastyProvider({ children }) {
           'transferred_out', 'departure', 'entered_portal', 'transfer',
         ])
         const v2DepartureShapes = new Set(['graduated', 'pro_draft', 'transfer_out'])
+        // Only the players on the lists being cleared. Departures recorded for
+        // other teams' players were entered elsewhere and stay.
+        const clearedRows = [...getPlayersLeaving(dynasty, teamTid, year), ...getDraftResults(dynasty, teamTid, year)]
+        const clearedPids = new Set(clearedRows.map(row => row?.pid).filter(pid => pid != null).map(String))
+        const clearedNames = new Set(clearedRows.filter(row => row?.pid == null).map(row => normalizePlayerName(row?.playerName ?? row?.name)).filter(Boolean))
+        const wasCleared = (p) => clearedPids.has(String(p.pid))
+          || (clearedNames.has(normalizePlayerName(p.name)) && isPlayerOnRoster(p, teamTid, year, dynasty))
         const playersForCleanup = dynasty.players || []
         const cleanedPlayers = playersForCleanup.map(p => {
+          if (!wasCleared(p)) return p
           const mvForYear =
             p.movementByYear?.[year] || p.movementByYear?.[String(year)]
           const isAdvanceWritten = mvForYear && (
@@ -18235,6 +18177,15 @@ export function DynastyProvider({ children }) {
           // Clear previousJobData since we've restored it
           additionalUpdates.previousJobData = null
         }
+
+        // Put back the other coaches' job moves too, with their answers
+        const coachMoves = dynasty.previousCoachMoves
+        if (coachMoves) {
+          additionalUpdates.coaches = { ...(additionalUpdates.coaches || getCoaches(dynasty)), ...coachMoves.coaches }
+          additionalUpdates.memberTeams = { ...(additionalUpdates.memberTeams || dynasty.memberTeams), ...coachMoves.memberTeams }
+          additionalUpdates.newJobDataByUser = { ...dynasty.newJobDataByUser, ...coachMoves.newJobDataByUser }
+          additionalUpdates.previousCoachMoves = null
+        }
       } else if (dynasty.currentWeek >= 2 && dynasty.currentWeek <= 5 && prevWeek === dynasty.currentWeek - 1) {
         // Reverting within recruiting weeks (2-5)
         // Clear recruiting commitments that were added in current week
@@ -18248,23 +18199,29 @@ export function DynastyProvider({ children }) {
         // modal wrote at wk7 (year-keyed by the post-flip year).
         const trainingYear = currentYear
         let basePlayers = dynasty.players || []
-        const trainingResults = dynasty.trainingResultsByYear?.[trainingYear]
-          || dynasty.trainingResultsByYear?.[String(trainingYear)]
-          || []
-        if (Array.isArray(trainingResults) && trainingResults.length > 0) {
+        // Every controlled team keeps its own list; the per-year one is
+        // whichever team saved last (all there is on older saves).
+        const teamsWithResults = Object.entries(dynasty.teams || {})
+          .filter(([, team]) => Array.isArray(team?.byYear?.[trainingYear]?.trainingResults))
+        const lastSavedResults = dynasty.trainingResultsByYear?.[trainingYear]
+        const trainingResults = [
+          ...teamsWithResults.flatMap(([, team]) => team.byYear[trainingYear].trainingResults),
+          ...(Array.isArray(lastSavedResults) ? lastSavedResults : []),
+        ]
+        if (trainingResults.length > 0) {
+          // Rows name the player by pid; older ones only by name, matched the
+          // way the save matched them (normalizePlayerName).
+          const pastByPid = new Map()
           const pastByName = new Map()
           for (const r of trainingResults) {
-            if (!r?.playerName) continue
-            // Match the WRITER's normalization (handleTrainingResultsSave uses
-            // normalizePlayerName) so names with curly apostrophes / double
-            // spaces (e.g. De'Andre) restore correctly instead of leaving
-            // player.overall stuck at the post-training value.
-            pastByName.set(normalizePlayerName(r.playerName), r.pastOverall ?? null)
+            if (r?.pid != null) pastByPid.set(String(r.pid), r.pastOverall ?? null)
+            else if (r?.playerName) pastByName.set(normalizePlayerName(r.playerName), r.pastOverall ?? null)
           }
           basePlayers = basePlayers.map(p => {
             const norm = normalizePlayerName(p.name || '')
-            if (!pastByName.has(norm)) return p
-            const past = pastByName.get(norm)
+            const byPid = pastByPid.has(String(p.pid))
+            if (!byPid && !pastByName.has(norm)) return p
+            const past = byPid ? pastByPid.get(String(p.pid)) : pastByName.get(norm)
             const nextOverallByYear = { ...(p.overallByYear || {}) }
             delete nextOverallByYear[trainingYear]
             delete nextOverallByYear[String(trainingYear)]
@@ -18273,29 +18230,21 @@ export function DynastyProvider({ children }) {
             return restored
           })
         }
-        // Clear the training-results stores (year-keyed + tid-keyed) + recruit overalls.
+        // Clear the training-results stores (year-keyed + tid-keyed).
         if (dynasty.trainingResultsByYear) {
           additionalUpdates.trainingResultsByYear = deleteYearKeys(
             dynasty.trainingResultsByYear, trainingYear
           )
         }
-        if (teamTid && dynasty.teams?.[teamTid]?.byYear?.[trainingYear]) {
-          const existingTeams = dynasty.teams
-          const existingTeamData = existingTeams[teamTid] || {}
-          const existingByYear = existingTeamData.byYear || {}
-          const existingYearData = existingByYear[trainingYear] || {}
-          if (existingYearData.trainingResults) {
-            additionalUpdates.teams = {
-              ...(additionalUpdates.teams || existingTeams),
-              [teamTid]: {
-                ...existingTeamData,
-                byYear: {
-                  ...existingByYear,
-                  [trainingYear]: { ...existingYearData, trainingResults: null }
-                }
-              }
+        if (teamsWithResults.length > 0) {
+          const nextTeams = { ...dynasty.teams }
+          for (const [tid, team] of teamsWithResults) {
+            nextTeams[tid] = {
+              ...team,
+              byYear: { ...team.byYear, [trainingYear]: { ...team.byYear[trainingYear], trainingResults: null } },
             }
           }
+          additionalUpdates.teams = nextTeams
         }
         // NOTE: do NOT clear recruitOverallsByYear here. Recruit Overalls is a
         // Signing-Day (wk6) task keyed under the ending year S, not Training-
@@ -18333,11 +18282,13 @@ export function DynastyProvider({ children }) {
 
         // The per-player inverse lives in src/api/seasonRollover.js next to the
         // flip it undoes, so the pair is round-trip tested over a fixture.
-        const { players: updatedPlayers } = revertRosterYearFlip(dynasty, { newSeasonYear, previousSeasonYear, teamTid, teamAbbr })
+        const { players: updatedPlayers } = revertRosterYearFlip(dynasty, { newSeasonYear, previousSeasonYear })
 
         if (updatedPlayers.some((p, i) => p !== players[i])) {
           additionalUpdates.players = updatedPlayers
         }
+
+        Object.assign(additionalUpdates, removeAutoGraduatedFromLeavingStores(dynasty, previousSeasonYear))
 
         // Clear class progression marker
         additionalUpdates.classProgressionDoneForYear = null
@@ -18423,46 +18374,22 @@ export function DynastyProvider({ children }) {
       }
     }
 
-    // Record which year to re-sync stats for. After the update lands, we
-    // re-derive player.statsByYear[yearToSync] from the surviving box scores
-    // so stat totals don't stay inflated by the deleted/cleared game(s).
-    // We resync any time the revert touches a year that had games:
-    //  - Currently in a game-playing phase (regular_season / CC / postseason)
-    //  - OR landing back into one of those phases (e.g. offseason wk1 → postseason wk5)
-    //  - OR rolling the year back at signing day (year-flip revert, prevYear ≠ currentYear)
-    const playPhases = new Set(['regular_season', 'conference_championship', 'postseason'])
-    const shouldResyncCurrent = playPhases.has(dynasty.currentPhase)
-    const shouldResyncPrev = playPhases.has(prevPhase)
-    const yearToResync = shouldResyncCurrent
-      ? dynasty.currentYear
-      : (shouldResyncPrev ? prevYear : null)
-    // On a year-flip revert, also resync the year we're going BACK to (its
-    // stats may have been touched by advanceToNewSeason side effects).
-    const extraYearToResync = (prevYear !== currentYear) ? prevYear : null
+    // Season totals must not keep the stats of the games this revert removes.
+    const keptGameIds = new Set(updatedGames.map(g => String(g.id)))
+    const removedGames = (dynasty.games || []).filter(g => !keptGameIds.has(String(g.id)))
+    const playersBefore = additionalUpdates.players || dynasty.players || []
+    const playersAfter = removeGameStats(playersBefore, removedGames, updatedGames)
+    if (playersAfter.some((p, i) => p !== playersBefore[i])) additionalUpdates.players = playersAfter
 
+    // Cleared entries are expressed by leaving them out, and a cloud save
+    // merges unless told a field is being replaced.
     await updateDynasty(dynastyId, {
       currentWeek: prevWeek,
       currentPhase: prevPhase,
       currentYear: prevYear,
       games: updatedGames,
       ...additionalUpdates
-    })
-
-    if (yearToResync != null) {
-      try {
-        await syncAllPlayersStats(dynastyId, yearToResync, { skipGamesPlayed: false })
-      } catch (err) {
-        console.error('[revertWeek] Post-revert stats resync failed:', err)
-        // Non-fatal — user can run Sync Stats manually from DangerZone.
-      }
-    }
-    if (extraYearToResync != null && extraYearToResync !== yearToResync) {
-      try {
-        await syncAllPlayersStats(dynastyId, extraYearToResync, { skipGamesPlayed: false })
-      } catch (err) {
-        console.error('[revertWeek] Post-revert stats resync (prev year) failed:', err)
-      }
-    }
+    }, { replaceSeasonal: Object.keys(additionalUpdates).filter(key => !key.includes('.')) })
 
     } finally {
       // Mirror advanceWeek: clear the listener-skip flag with a short
@@ -19208,6 +19135,8 @@ export function DynastyProvider({ children }) {
     const tid = activeUserTid || getCurrentTeamTid(dynasty)
     const teamAbbr = (tid ? getAbbrFromTid(dynasty.teams, tid) : null) || getCurrentTeamAbbr(dynasty) || dynasty.teamName
     const year = dynasty.currentYear
+    // The dynasty-level copies belong to its own team; see saveSchedule.
+    const isOwnTeam = Number(tid) === Number(getCurrentTeamTid(dynasty))
 
     // Build team-centric preseason setup storage (old structure)
     const existingPreseasonSetupByTeamYear = dynasty.preseasonSetupByTeamYear || {}
@@ -19255,7 +19184,7 @@ export function DynastyProvider({ children }) {
             ...(tid ? { [tid]: { ...(existingTeamRatingsByTeamYear[tid] || {}), [year]: ratings } } : {})
           },
           // Also update legacy for backwards compatibility
-          teamRatings: ratings,
+          ...(isOwnTeam ? { teamRatings: ratings } : {}),
           preseasonSetupByTeamYear: {
             ...existingPreseasonSetupByTeamYear,
             [teamAbbr]: {
@@ -19275,10 +19204,7 @@ export function DynastyProvider({ children }) {
               }
             } : {})
           },
-          preseasonSetup: {
-            ...dynasty.preseasonSetup,
-            teamRatingsEntered: true
-          }
+          ...(isOwnTeam ? { preseasonSetup: { ...dynasty.preseasonSetup, teamRatingsEntered: true } } : {})
         }
       : {
           // Firestore: use dot notation for nested updates
@@ -19288,8 +19214,7 @@ export function DynastyProvider({ children }) {
           // Old structures — dual-write tid + abbr keys (rename-safe)
           ...buildByTeamYearUpdates('teamRatingsByTeamYear', dynasty, tid, year, ratings),
           ...buildByTeamYearUpdates('preseasonSetupByTeamYear', dynasty, tid, `${year}.teamRatingsEntered`, true),
-          teamRatings: ratings,
-          'preseasonSetup.teamRatingsEntered': true
+          ...(isOwnTeam ? { teamRatings: ratings, 'preseasonSetup.teamRatingsEntered': true } : {})
         }
 
     await updateDynasty(dynastyId, teamRatingsUpdates)
@@ -19545,6 +19470,8 @@ export function DynastyProvider({ children }) {
     const tid = activeUserTid || getCurrentTeamTid(dynasty)
     const teamAbbr = (tid ? getAbbrFromTid(dynasty.teams, tid) : null) || getCurrentTeamAbbr(dynasty) || dynasty.teamName
     const year = dynasty.currentYear
+    // The dynasty-level copies belong to its own team; see saveSchedule.
+    const isOwnTeam = Number(tid) === Number(getCurrentTeamTid(dynasty))
 
     // Build team-centric preseason setup storage (old structure)
     const existingPreseasonSetupByTeamYear = dynasty.preseasonSetupByTeamYear || {}
@@ -19598,7 +19525,7 @@ export function DynastyProvider({ children }) {
             ...(tid ? { [tid]: { ...(existingCoachingStaffByTeamYear[tid] || {}), [year]: staff } } : {})
           },
           // Also update legacy for backwards compatibility
-          coachingStaff: staff,
+          ...(isOwnTeam ? { coachingStaff: staff } : {}),
           preseasonSetupByTeamYear: {
             ...existingPreseasonSetupByTeamYear,
             [teamAbbr]: {
@@ -19618,10 +19545,7 @@ export function DynastyProvider({ children }) {
               }
             } : {})
           },
-          preseasonSetup: {
-            ...dynasty.preseasonSetup,
-            coachingStaffEntered: true
-          }
+          ...(isOwnTeam ? { preseasonSetup: { ...dynasty.preseasonSetup, coachingStaffEntered: true } } : {})
         }
       : {
           // Firestore: full coaches map (matches every other coach write path)
@@ -19633,8 +19557,7 @@ export function DynastyProvider({ children }) {
           // Old structures — dual-write tid + abbr keys (rename-safe)
           ...buildByTeamYearUpdates('coachingStaffByTeamYear', dynasty, tid, year, staff),
           ...buildByTeamYearUpdates('preseasonSetupByTeamYear', dynasty, tid, `${year}.coachingStaffEntered`, true),
-          coachingStaff: staff,
-          'preseasonSetup.coachingStaffEntered': true
+          ...(isOwnTeam ? { coachingStaff: staff, 'preseasonSetup.coachingStaffEntered': true } : {})
         }
 
     await updateDynasty(dynastyId, coachingStaffUpdates)
@@ -19811,83 +19734,11 @@ export function DynastyProvider({ children }) {
     // Build the update object
     const updateData = { players: updatedPlayers }
 
-    // If name changed, update all box scores in all games
+    // Everything that stores the player by name follows the new one
     if (nameChanged) {
-      console.log(`[updatePlayer] Name changed from "${oldName}" to "${newName}" - updating box scores`)
-
-      // Helper to check if a game's box score contains the old name.
-      // Walks every team's stat block in the canonical (or legacy) shape.
-      const gameHasPlayerName = (game, name) => {
-        if (!game.boxScore) return false
-        const checkStats = (stats) => Array.isArray(stats) && stats.some(row => row.playerName === name)
-        const checkSide = (side) => side && Object.values(side).some(checkStats)
-        const bs = game.boxScore
-        // New shape: byTid
-        if (bs.byTid) {
-          for (const side of Object.values(bs.byTid)) {
-            if (checkSide(side)) return true
-          }
-        }
-        // Legacy shape: home/away
-        if (checkSide(bs.home) || checkSide(bs.away)) return true
-        return Array.isArray(bs.scoringSummary) &&
-          bs.scoringSummary.some(play => play.scorer === name || play.passer === name)
-      }
-
-      // Helper to update player names in a stat category
-      const updateStatCategory = (stats) => {
-        if (!Array.isArray(stats)) return stats
-        return stats.map(row => {
-          if (row.playerName === oldName) {
-            return { ...row, playerName: newName }
-          }
-          return row
-        })
-      }
-
-      // Rewrite every team's stat block in either shape (canonical byTid
-      // or legacy home/away) — name renames have to land in storage
-      // regardless of which shape the game is currently in.
-      const renamePlayerInSide = (side) => {
-        if (!side) return side
-        const out = { ...side }
-        Object.keys(out).forEach(category => {
-          out[category] = updateStatCategory(out[category])
-        })
-        return out
-      }
-
-      const updatedGames = (dynasty.games || []).map(game => {
-        if (!game.boxScore) return game
-
-        const updatedBoxScore = { ...game.boxScore }
-
-        // New shape: rewrite every tid's slot
-        if (updatedBoxScore.byTid) {
-          const nextByTid = {}
-          for (const [tidKey, side] of Object.entries(updatedBoxScore.byTid)) {
-            nextByTid[tidKey] = renamePlayerInSide(side)
-          }
-          updatedBoxScore.byTid = nextByTid
-        }
-        // Legacy shape: rewrite home/away if present
-        if (updatedBoxScore.home) updatedBoxScore.home = renamePlayerInSide(updatedBoxScore.home)
-        if (updatedBoxScore.away) updatedBoxScore.away = renamePlayerInSide(updatedBoxScore.away)
-
-        // Also update scoring summary if it contains the player's name
-        if (Array.isArray(updatedBoxScore.scoringSummary)) {
-          updatedBoxScore.scoringSummary = updatedBoxScore.scoringSummary.map(play => {
-            const updated = { ...play }
-            if (updated.scorer === oldName) updated.scorer = newName
-            if (updated.passer === oldName) updated.passer = newName
-            return updated
-          })
-        }
-
-        return { ...game, boxScore: updatedBoxScore }
-      })
-
-      updateData.games = updatedGames
+      const { games, changedGames, honorUpdates } = renamePlayerReferences(dynasty, finalPlayer, oldName)
+      if (changedGames.length > 0) updateData.games = games
+      Object.assign(updateData, honorUpdates)
 
       // OPTIMIZATION: For cloud storage with name change, save player + only affected games individually
       if (isCloudStorage) {
@@ -19912,11 +19763,7 @@ export function DynastyProvider({ children }) {
             await deletePlayerFromSubcollection(dynastyId, removePid)
           }
 
-          // Find and save only the games that actually had the player's name
-          const affectedGames = updatedGames.filter(game => gameHasPlayerName(game, newName))
-          console.log(`[updatePlayer] Updating ${affectedGames.length} affected games (out of ${updatedGames.length} total)`)
-
-          for (const game of affectedGames) {
+          for (const game of changedGames) {
             await settleOrProceed(saveGameToSubcollection(dynastyId, game), 10000, `updatePlayer(${dynastyId})`)
           }
 
@@ -19926,7 +19773,7 @@ export function DynastyProvider({ children }) {
           lastGamesUpdateTimestampRef.current = Date.now()
 
           // Update local React state
-          const updatedDynasty = { ...dynasty, players: updatedPlayers, games: updatedGames, lastModified: Date.now() }
+          const updatedDynasty = { ...dynasty, players: updatedPlayers, games: updateData.games || dynasty.games, lastModified: Date.now() }
 
           setDynasties(prev => prev.map(d =>
             String(d.id) === String(dynastyId) ? updatedDynasty : d
@@ -19935,6 +19782,7 @@ export function DynastyProvider({ children }) {
           if (String(currentDynasty?.id) === String(dynastyId)) {
             setCurrentDynasty(updatedDynasty)
           }
+          if (Object.keys(honorUpdates).length > 0) await updateDynasty(dynastyId, honorUpdates)
 
           return
         } catch (error) {
@@ -20168,6 +20016,23 @@ export function DynastyProvider({ children }) {
     return { success: true, added, total: merged.length, sourceCount: srcPlayers.length }
   }
 
+  // Recaps, the social universe and the Recruiting Database have their own cloud
+  // collections. updateDynasty doesn't route them there: it would put them on the
+  // main doc, which is capped at 1 MiB.
+  const saveOffMainDocFields = async (dynastyId, { weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers }) => {
+    const eachWeek = (byYear, save) => Object.entries(byYear || {}).flatMap(([year, byWeek]) =>
+      Object.entries(byWeek || {}).map(([week, value]) => save(Number(year), Number.isFinite(Number(week)) ? Number(week) : week, value)))
+    await Promise.all([
+      ...eachWeek(weekRecapsByYear, (year, week, recap) => recap?.text && Number.isFinite(week) && saveWeekRecapToSubcollection(dynastyId, year, week, recap)),
+      ...eachWeek(socialFeedByYear, (year, week, posts) => Array.isArray(posts) && posts.length > 0 && saveSocialFeedToSubcollection(dynastyId, year, week, posts)),
+    ])
+    if (Object.keys(socialCharacters || {}).length > 0) {
+      await clearSocialCharacterOverrides(dynastyId)
+      await saveSocialCharacterShards(dynastyId, socialCharacters)
+    }
+    if (recruitingDatabasePlayers?.length > 0) await saveRecruitingDatabaseSubcollection(dynastyId, recruitingDatabasePlayers)
+  }
+
   // Restore from a downloaded backup file (exportDynasty's own JSON output)
   // back INTO the current, live dynasty — as opposed to importDynasty, which
   // always creates a brand-new, separate dynasty from a file. Same safety
@@ -20263,8 +20128,28 @@ export function DynastyProvider({ children }) {
       }
       return merged
     }
-    const socialFeedByYear = fillNestedGaps(backup.socialFeedByYear, target.socialFeedByYear)
-    const weekRecapsByYear = fillNestedGaps(backup.weekRecapsByYear, target.weekRecapsByYear)
+    // A cloud dynasty's feed is never on `target`, so compare with the server's.
+    const isCloud = target.storageType === 'cloud'
+    let liveFeed = target.socialFeedByYear
+    let liveRecaps = target.weekRecapsByYear
+    if (isCloud) {
+      try {
+        [liveFeed, liveRecaps] = await Promise.all([
+          getSocialFeedSubcollection(dynastyId, { serverFirst: true }),
+          getWeekRecapsSubcollection(dynastyId, { serverFirst: true }),
+        ])
+        // Older dynasties can still have recaps on the main doc.
+        liveRecaps = { ...liveRecaps }
+        for (const [year, byWeek] of Object.entries(target.weekRecapsByYear || {})) {
+          liveRecaps[year] = { ...byWeek, ...liveRecaps[year] }
+        }
+      } catch (err) {
+        console.error('[restoreDynastyFromBackup] could not read the current recaps and posts:', err)
+        return { success: false, error: 'Could not check what this dynasty already has. Nothing was changed. Try again.' }
+      }
+    }
+    const socialFeedByYear = fillNestedGaps(backup.socialFeedByYear, liveFeed)
+    const weekRecapsByYear = fillNestedGaps(backup.weekRecapsByYear, liveRecaps)
     const allAmericansByYear = fillGaps(backup.allAmericansByYear, target.allAmericansByYear)
     const awardsByYear = fillGaps(backup.awardsByYear, target.awardsByYear)
 
@@ -20276,21 +20161,25 @@ export function DynastyProvider({ children }) {
       // updateDynasty routes full players/games arrays correctly for both
       // tiers (subcollection for cloud, inline for local). Both unions
       // INCLUDE every existing target record, so cloud's orphan-cleanup path
-      // never finds anything to delete either way. The other fields are
-      // already-established main-doc/subcollection fields updateDynasty
-      // routes on its own (see OFF_MAIN_DOC), so handing it the merged
-      // objects is enough — no separate write path needed here.
+      // never finds anything to delete either way.
+      if (isCloud) {
+        const added = (merged, live) => Object.fromEntries(Object.entries(merged).map(([year, byWeek]) =>
+          [year, Object.fromEntries(Object.entries(byWeek).filter(([week, v]) => v !== live?.[year]?.[week]))]))
+        await saveOffMainDocFields(dynastyId, {
+          socialFeedByYear: added(socialFeedByYear, liveFeed),
+          weekRecapsByYear: added(weekRecapsByYear, liveRecaps),
+        })
+      }
       await updateDynasty(dynastyId, {
         players: mergedPlayers,
         games: mergedGamesResult,
-        socialFeedByYear,
-        weekRecapsByYear,
+        ...(isCloud ? {} : { socialFeedByYear, weekRecapsByYear }),
         allAmericansByYear,
         awardsByYear,
       })
     } catch (err) {
       console.error('[restoreDynastyFromBackup] write failed:', err)
-      return { success: false, error: 'Failed while writing the restored data into this dynasty.' }
+      return { success: false, error: err?.message || 'Failed while writing the restored data into this dynasty.' }
     }
 
     return { success: true, playersAdded, gamesAdded, extraFieldsFilled, playersTotal: mergedPlayers.length, gamesTotal: mergedGamesResult.length }
@@ -20376,10 +20265,18 @@ export function DynastyProvider({ children }) {
       // diff against the CURRENT live roster) and instead does a full
       // rewrite with deleteOrphans, so anything live has that the backup
       // doesn't is actually removed.
-      await updateDynasty(dynastyId, updates, { forceOverwrite: true })
+      if (target.storageType === 'cloud') {
+        const { weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers, ...rest } = updates
+        const keep = new Set((rest.games || []).map(g => String(g?.id)))
+        const removedGames = rest.games ? (target.games || []).filter(g => g?.id != null && !keep.has(String(g.id))) : []
+        await updateDynasty(dynastyId, rest, { forceOverwrite: true, confirmedRemovals: { gameIds: removedGames.map(g => g.id) } })
+        await saveOffMainDocFields(dynastyId, { weekRecapsByYear, socialFeedByYear, socialCharacters, recruitingDatabasePlayers })
+      } else {
+        await updateDynasty(dynastyId, updates, { forceOverwrite: true })
+      }
     } catch (err) {
       console.error('[restoreDynastyFromBackupReplace] write failed:', err)
-      return { success: false, error: 'Failed while writing the restored data into this dynasty.' }
+      return { success: false, error: err?.message || 'Failed while writing the restored data into this dynasty.' }
     }
 
     return {
@@ -21120,7 +21017,6 @@ export function DynastyProvider({ children }) {
     // This ensures the imported dynasty is a completely separate entity
     const {
       id: oldId,
-      userId: oldUserId,
       lastModified: oldLastModified,
       createdAt: oldCreatedAt,
       shareCode: oldShareCode,
@@ -21128,8 +21024,9 @@ export function DynastyProvider({ children }) {
       googleSheetsByTeam: oldGoogleSheets,
       favorite: oldFavorite, // Don't carry over starred status
       _scoutStaffData: importedScoutStaffData, // legacy backups only; migrated onto scoutStaff below
-      ...cleanDynastyData
+      ...importedFields
     } = dynastyData
+    let cleanDynastyData = importedFields
 
     // Legacy backups stored Scout Staff config under _scoutStaffData (a separate
     // local IndexedDB store). It now lives on dynasty.scoutStaff, so lift an old
@@ -21190,6 +21087,9 @@ export function DynastyProvider({ children }) {
       }
     }
 
+    // The copy belongs to the importer alone.
+    cleanDynastyData = claimDynasty(cleanDynastyData, importerUid)
+
     // Save the dynasty using createDynasty logic
     const useLocalStorage = !storageService.isPremium()
 
@@ -21207,8 +21107,7 @@ export function DynastyProvider({ children }) {
         storageType: 'local'
       }
 
-      const currentDynasties = await indexedDBStorage.getDynasties() || []
-      const updatedDynasties = [...currentDynasties, importedDynasty]
+      const updatedDynasties = [...await readDeviceDynasties(), importedDynasty]
 
       // CRITICAL: Apply migrations to all dynasties (including the imported one)
       // This ensures roster data, movements, and tid structures are properly set up
@@ -21216,7 +21115,7 @@ export function DynastyProvider({ children }) {
       const migratedDynasties = applyMigrations(updatedDynasties)
 
       await indexedDBStorage.saveDynasties(migratedDynasties)
-      setDynasties(migratedDynasties)
+      setDynasties(prev => [...migratedDynasties, ...prev.filter(d => d.storageType === 'cloud')])
 
       reportProgress('complete', 'Import complete!', 100)
     } else {
@@ -21494,6 +21393,10 @@ export function DynastyProvider({ children }) {
     })
   }
 
+  /** Import a dynasty that is already loaded, e.g. one opened from a share link. */
+  const importDynastyData = (dynastyData, onProgress = null) =>
+    processImportData(dynastyData, (stage, message, progress, detail = null) => onProgress?.({ stage, message, progress, detail }))
+
   /**
    * Import a dynasty from a URL (e.g., Dropbox, GitHub raw)
    * @param {string} url - URL pointing to a JSON file
@@ -21696,13 +21599,12 @@ export function DynastyProvider({ children }) {
 
       const updatedPlayer = { ...p }
 
-      // Initialize arrays if needed
-      if (!updatedPlayer.accolades) updatedPlayer.accolades = []
-      if (!updatedPlayer.allAmericans) updatedPlayer.allAmericans = []
-      if (!updatedPlayer.allConference) updatedPlayer.allConference = []
-      if (!updatedPlayer.teams) updatedPlayer.teams = []
-
-      // Clone nested maps so we don't mutate the original player object
+      // Clone everything appended to below: pushing into the original player's
+      // lists would make the cloud save's before/after comparison see no change.
+      updatedPlayer.accolades = [...(updatedPlayer.accolades || [])]
+      updatedPlayer.allAmericans = [...(updatedPlayer.allAmericans || [])]
+      updatedPlayer.allConference = [...(updatedPlayer.allConference || [])]
+      updatedPlayer.teams = [...(updatedPlayer.teams || [])]
       updatedPlayer.teamsByYear = { ...(updatedPlayer.teamsByYear || {}) }
       updatedPlayer.classByYear = { ...(updatedPlayer.classByYear || {}) }
 
@@ -21808,18 +21710,22 @@ export function DynastyProvider({ children }) {
 
       // Check if we already created this player in this batch (same name + team)
       // This prevents duplicates when re-syncing or when same player has multiple honors
-      const existingInBatch = updatedPlayers.find(p => {
+      const matchIndex = updatedPlayers.findIndex(p => {
         const pName = normalizePlayerName(p.name)
         const pTeamMatches = p.team === teamTid || p.team === newPlayer.team ||
           (p.teamsByYear && Object.values(p.teamsByYear).some(t => t === teamTid || t === newPlayer.team))
         return pName === normalizedName && pTeamMatches
       })
 
-      if (existingInBatch) {
+      if (matchIndex !== -1) {
         // Player already exists - add the honor to them instead of creating duplicate
-        if (!existingInBatch.accolades) existingInBatch.accolades = []
-        if (!existingInBatch.allAmericans) existingInBatch.allAmericans = []
-        if (!existingInBatch.allConference) existingInBatch.allConference = []
+        const match = updatedPlayers[matchIndex]
+        const existingInBatch = updatedPlayers[matchIndex] = {
+          ...match,
+          accolades: [...(match.accolades || [])],
+          allAmericans: [...(match.allAmericans || [])],
+          allConference: [...(match.allConference || [])],
+        }
 
         if (newPlayer.honorType === 'awards') {
           // Same normalization rationale as the updates path above —
@@ -22198,7 +22104,8 @@ export function DynastyProvider({ children }) {
 
   // Update a teambuilder team's data (name, abbreviation, colors, logo)
   const updateTeambuilderTeam = async (dynastyId, tid, updates) => {
-    const dynasty = dynasties.find(d => d.id === dynastyId)
+    // Not just the owner's own list: a league member saves here too.
+    const dynasty = await findDynastyById(dynastyId)
     if (!dynasty) return { success: false, message: 'Dynasty not found' }
 
     // For dynasties without an explicit dynasty.teams map, seed from the
@@ -22211,10 +22118,9 @@ export function DynastyProvider({ children }) {
     const oldAbbr = team.abbr
     const newAbbr = updates.abbreviation?.toUpperCase() || updates.abbr?.toUpperCase() || oldAbbr
 
-    // Build updated team object — preserve original isCustom flag so
-    // FBS overrides don't get re-flagged as TeamBuilder slots.
-    const updatedTeam = {
-      ...team,
+    const branding = {
+      tid: team.tid ?? Number(tid),
+      isFCS: team.isFCS,
       abbr: newAbbr,
       name: updates.name || team.name,
       // Split name parts ride alongside `name`; take the new values when the
@@ -22224,14 +22130,16 @@ export function DynastyProvider({ children }) {
       primaryColor: updates.primaryColor || team.primaryColor,
       secondaryColor: updates.secondaryColor || team.secondaryColor,
       logo: updates.logoUrl || updates.logo || team.logo,
+      // Preserved so FBS overrides don't get re-flagged as TeamBuilder slots.
       isCustom: team.isCustom || false,
     }
 
     // Single source of truth: write only to the tid slot. The legacy
-    // `customTeams` map is no longer maintained.
-    const dynastyUpdates = {
-      [`teams.${tid}`]: updatedTeam,
-    }
+    // `customTeams` map is no longer maintained. Field by field, so this never
+    // writes back an older copy of the team's seasons.
+    const dynastyUpdates = dynasty.teams?.[tid]
+      ? Object.fromEntries(Object.entries(branding).filter(([, v]) => v !== undefined).map(([field, v]) => [`teams.${tid}.${field}`, v]))
+      : { [`teams.${tid}`]: { ...team, ...branding } }
 
     // If team name changed and this is the user's current team, update dynasty.teamName
     if (updates.name && dynasty.currentTid === tid) {
@@ -22254,7 +22162,7 @@ export function DynastyProvider({ children }) {
   // unused tid (max(existing) + 1, with a floor of 1000 so we don't
   // collide with the reserved static FBS range 1-200).
   const addCustomTeam = async (dynastyId, newTeam) => {
-    const dynasty = dynasties.find(d => d.id === dynastyId)
+    const dynasty = await findDynastyById(dynastyId)
     if (!dynasty) return { success: false, message: 'Dynasty not found' }
 
     const sourceTeams = dynasty.teams || TEAMS
@@ -22904,6 +22812,7 @@ export function DynastyProvider({ children }) {
     exportDynasty,
     importDynasty,
     importDynastyFromUrl,
+    importDynastyData,
     processHonorPlayers,
     analyzeDocumentSize,
     optimizeDocumentSize,

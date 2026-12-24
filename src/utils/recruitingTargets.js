@@ -74,6 +74,19 @@ export function classifyCommitment(cell, userTid, dynastyTeams = null) {
 
 export const isTargetPlayer = (p) => !!p?.isTarget
 
+/**
+ * A committed target whose class has joined its team. The year flips at
+ * Signing Day (offseason week 6) but signees enroll going into preseason.
+ */
+export function hasTargetEnrolled(p, dynasty) {
+  if (!p?.isTarget || p.commitmentTid == null) return false
+  const enrollYear = Number(p.targetYear) + 1
+  const year = Number(dynasty?.currentYear)
+  if (!Number.isFinite(enrollYear) || !Number.isFinite(year)) return false
+  const signing = dynasty.currentPhase === 'offseason' && Number(dynasty.currentWeek) >= 6
+  return year > enrollYear || (year === enrollYear && !signing)
+}
+
 // An OPEN target — the only kind that must be hidden from generic all-player
 // lists. Committed targets (yours or elsewhere) are real freshmen on a roster
 // and should appear normally.
@@ -196,6 +209,61 @@ function applyStatus(record, { status, commitmentTid, classYear, weekKey, recrui
 export function resolveTargetCommitment(player, { commitmentTid, classYear, weekKey = null, recruitingTid = null } = {}) {
   const status = commitmentTid == null ? 'open' : 'committed'
   return applyStatus(player, { status, commitmentTid, classYear: Number(classYear), weekKey, recruitingTid })
+}
+
+const without = (map, year) => {
+  const next = { ...(map || {}) }
+  delete next[year]
+  return next
+}
+
+/**
+ * What taking back a commitment to `tid`'s `classYear` class does to the
+ * player's own record:
+ *   null         he stays exactly as he is: he already enrolled, or he only
+ *                shares a name with the commitment
+ *   'delete'     he exists only as this commitment
+ *   a player     he has another season, stats or honors, so he is kept and only
+ *                comes off next season's roster
+ */
+export function takeBackCommitment(player, { tid, classYear, currentYear }) {
+  const signed = Number(classYear)
+  const enrolls = signed + 1
+  if (!player || !Number.isFinite(signed) || enrolls <= Number(currentYear)) return null
+
+  const nextTid = player.teamsByYear?.[enrolls]
+  const isTheirs = nextTid != null && nextTid !== ''
+    ? Number(nextTid) === Number(tid)
+    : player.isRecruit === true && Number(player.recruitYear) === signed
+  if (!isTheirs) return null
+
+  const otherSeasons = [
+    ...Object.keys(player.teamsByYear || {}),
+    ...(player.teamHistory || []).map(stint => stint?.fromYear),
+  ].map(Number).filter(y => Number.isFinite(y) && y !== enrolls)
+  const hasStats = Object.values(player.statsByYear || {}).some(s => s && Object.keys(s).length > 0)
+  const hasHonors = [player.accolades, player.allAmericans, player.allConference].some(list => list?.length > 0)
+  if (!otherSeasons.length && !hasStats && !hasHonors) return 'delete'
+
+  const teamsByYear = without(player.teamsByYear, enrolls)
+  const next = {
+    ...player,
+    teamsByYear,
+    classByYear: without(player.classByYear, enrolls),
+    isRecruit: false,
+    commitmentTid: null,
+    commitWeekKey: null,
+  }
+  if (Number(player.recruitYear) === signed) delete next.recruitYear
+  const move = player.movementByYear?.[signed]
+  if (move?.type === 'arrival') {
+    next.movementByYear = without(player.movementByYear, signed)
+  } else if (move?.toTid != null && Number(move.toTid) === Number(tid)) {
+    next.movementByYear = { ...player.movementByYear, [signed]: { ...move, toTid: null } }
+  }
+  const lastSeason = Math.max(...Object.keys(teamsByYear).map(Number))
+  if (Number(player.team) === Number(tid) && teamsByYear[lastSeason] != null) next.team = teamsByYear[lastSeason]
+  return next
 }
 
 // Public wrapper: the recruitingCommitments record for a committed-to-you target.

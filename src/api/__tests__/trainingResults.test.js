@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { buildTrainingResultsSave, buildTrainingResultsAttributesSave, getSavedTrainingResults } from '../trainingResults'
+import { buildTrainingResultsSave, buildTrainingResultsAttributesSave } from '../trainingResults'
 
 const UK = 109
 const dynasty = {
@@ -175,24 +175,5 @@ describe('buildTrainingResultsAttributesSave', () => {
     const withLedger = { ...dynasty, trainingResultsByYear: { 2028: [{ playerName: 'Returner', newOverall: 72 }] } }
     const { updates } = buildTrainingResultsAttributesSave(withLedger, [{ playerName: 'Ghost', overall: 74 }])
     expect(updates.trainingResultsByYear).toBeUndefined()
-  })
-})
-
-describe('two controlled teams', () => {
-  it("does not mark one team's training as the other's, before the season is on record", () => {
-    const season = (teamTid) => ({ 2027: { teamTid }, 2028: { teamTid } })
-    const two = {
-      ...dynasty,
-      userId: 'u', coachTeamByYear: { 2027: { tid: UK } },
-      coaches: { a: { controlledBy: 'u', byYear: season(UK) }, b: { controlledBy: 'u', byYear: season(20) } },
-      teams: { ...dynasty.teams, 20: { tid: 20, abbr: 'TWO', byYear: {} } },
-    }
-    const second = { ...two, currentTid: 20 }
-    const own = { ...two, ...buildTrainingResultsSave(two, [{ playerName: 'Returner', newOverall: 74 }]).updates }
-    expect(getSavedTrainingResults(own, 2028)).toHaveLength(1)
-    expect(getSavedTrainingResults({ ...own, currentTid: 20 }, 2028)).toEqual([])
-    const { updates } = buildTrainingResultsSave(second, [{ playerName: 'Has Prior', newOverall: 65 }])
-    expect(updates.trainingResultsByYear).toBeUndefined()
-    expect(getSavedTrainingResults({ ...second, ...updates }, 2028)).toHaveLength(1)
   })
 })

@@ -52,26 +52,45 @@ describe('box score attribution is scoped to the game\'s teams', () => {
     expect(updatedPlayers[1]).toBe(players[1]) // same reference — no phantom write
   })
 
-  it('reverses a previously mis-attributed line on the off-team player when the game is re-saved', () => {
-    // p2 carries a phantom passing line from an earlier buggy (name-only) save.
-    const players = [
-      { pid: 'a', name: 'Jack Moran', position: 'QB', teamsByYear: { 2026: 10 },
-        statsByYear: { 2026: { gamesPlayed: 1, passing: { cmp: 9, att: 15, yds: 94, td: 1 } } } },
-      { pid: 'b', name: 'Jack Moran', position: 'DT', teamsByYear: { 2024: 20 },
-        statsByYear: { 2026: { gamesPlayed: 1, passing: { cmp: 9, att: 15, yds: 94, td: 1 } } } },
+  it('re-saving a game leaves the same-named player on another team alone', () => {
+    const own = { 2026: { gamesPlayed: 12, passing: { cmp: 200, att: 300, yds: 2400, td: 18 } } }
+    let players = [
+      { pid: 'a', name: 'Jack Moran', position: 'QB', teamsByYear: { 2026: 10 } },
+      { pid: 'b', name: 'Jack Moran', position: 'QB', teamsByYear: { 2026: 55 }, statsByYear: own },
     ]
-    const box = passingBox(10, 'Jack Moran', { comp: 9, attempts: 15, yards: 94, tD: 1 })
-    const oldContribution = { 'jack moran': { _hadStats: true, passing: { cmp: 9, att: 15, yds: 94, td: 1 } } }
+    let game = { id: 'g1', year: 2026, team1Tid: 10, team2Tid: 20, boxScore: passingBox(10, 'Jack Moran', { comp: 9, attempts: 15, yards: 94, tD: 1 }) }
+    let previous = null
+    for (let i = 0; i < 3; i++) {
+      const out = processBoxScoreSave(players, game.boxScore, previous, 2026, [game])
+      players = out.updatedPlayers
+      previous = game = { ...game, statsContributed: out.statsContributed }
+    }
+    expect(players[0].statsByYear[2026].passing.yds).toBe(94)
+    expect(players[1].statsByYear).toEqual(own)
+  })
 
-    const { updatedPlayers } = processBoxScoreSave(players, box, oldContribution, 2026, [
-      { id: 'g1', year: 2026, boxScore: box },
-    ])
+  it('keeps two same-named players in the same game apart', () => {
+    const players = [
+      { pid: 'a', name: 'Jack Moran', position: 'QB', teamsByYear: { 2026: 10 } },
+      { pid: 'b', name: 'Jack Moran', position: 'QB', teamsByYear: { 2026: 20 } },
+    ]
+    const boxScore = { byTid: { ...passingBox(10, 'Jack Moran', { yards: 94 }).byTid, ...passingBox(20, 'Jack Moran', { yards: 310 }).byTid } }
+    const { updatedPlayers, statsContributed } = processBoxScoreSave(players, boxScore, null, 2026)
+    const yards = (list) => list.map(p => p.statsByYear[2026].passing.yds)
+    expect(yards(updatedPlayers)).toEqual([94, 310])
+    const again = processBoxScoreSave(updatedPlayers, boxScore, { id: 'g1', year: 2026, team1Tid: 10, team2Tid: 20, boxScore, statsContributed }, 2026)
+    expect(yards(again.updatedPlayers)).toEqual([94, 310])
+  })
 
-    // On-team QB stays correct (delta new - old = 0).
-    expect(updatedPlayers[0].statsByYear[2026].passing.cmp).toBe(9)
-    // Off-team DT's phantom line is subtracted back out.
-    expect(updatedPlayers[1].statsByYear[2026].passing.cmp).toBe(0)
-    expect(updatedPlayers[1].statsByYear[2026].gamesPlayed).toBe(0)
+  it('does not credit a namesake whose own team played but has no row', () => {
+    const players = [
+      { pid: 'a', name: 'Jack Moran', position: 'QB', teamsByYear: { 2026: 10 } },
+      { pid: 'b', name: 'Jack Moran', position: 'DT', teamsByYear: { 2026: 20 } },
+    ]
+    const boxScore = { byTid: { ...passingBox(10, 'Jack Moran', { yards: 94 }).byTid, 20: { passing: [] } } }
+    expect(processBoxScoreSave(players, boxScore, null, 2026).updatedPlayers[1]).toBe(players[1])
+    const games = [{ id: 'g1', year: 2026, team1Tid: 10, team2Tid: 20, boxScore }]
+    expect(recalculateStatsFromBoxScores(players, games, 2026)[1].statsByYear?.[2026]?.passing).toBeUndefined()
   })
 
   it('attaches stats when roster suffix has a period but the box score does not', () => {

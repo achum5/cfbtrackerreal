@@ -7,16 +7,7 @@
 import { getCurrentTeamTid, getCurrentTeamAbbr, getTidFromAbbr } from '../data/teamRegistry'
 import { normalizeLeavingReason } from '../utils/leavingReason'
 import { findRosterPlayerByName } from '../utils/playerMatching'
-import { getPlayersLeaving, isDynastyOwnTeam } from '../context/DynastyContext'
-
-/** The Players Leaving rows saved for the team being viewed, for `year`. */
-export function getSavedPlayersLeaving(dynasty, year) {
-  const tid = getCurrentTeamTid(dynasty)
-  // playersLeavingByYear covers every controlled team, so it only stands in
-  // for the dynasty's own team's list.
-  return dynasty?.teams?.[tid]?.byYear?.[year]?.playersLeaving
-    || (isDynastyOwnTeam(dynasty, tid, year) ? getPlayersLeaving(dynasty, tid, year) : [])
-}
+import { getPlayersLeaving } from '../context/DynastyContext'
 
 /**
  * @param {object} dynasty
@@ -45,7 +36,7 @@ export function buildPlayersLeavingSave(dynasty, playersLeaving) {
   const teamAbbr = getCurrentTeamAbbr(dynasty) || dynasty.teamName
 
   const previousLeavingPids = new Set(
-    getSavedPlayersLeaving(dynasty, year).map(p => p.pid).filter(Boolean)
+    getPlayersLeaving(dynasty, teamTid, year).map(p => p.pid).filter(Boolean)
   )
 
   const updatedPlayers = (dynasty.players || []).map(player => {
@@ -88,13 +79,8 @@ export function buildPlayersLeavingSave(dynasty, playersLeaving) {
   const existingByYear = dynasty.playersLeavingByYear || {}
   const tid = getTidFromAbbr(teamAbbr, dynasty)
 
-  // The other controlled teams' rows stay in the season-wide list.
-  const otherTeamsRows = Object.entries(dynasty.teams || {})
-    .filter(([key]) => Number(key) !== Number(tid))
-    .flatMap(([, team]) => team?.byYear?.[year]?.playersLeaving || [])
-
   const updates = {
-    playersLeavingByYear: { ...existingByYear, [year]: [...playersWithPids, ...otherTeamsRows] },
+    playersLeavingByYear: { ...existingByYear, [year]: playersWithPids },
     playersLeavingByTeamYear: {
       ...existingByTeamYear,
       [teamAbbr]: { ...(existingByTeamYear[teamAbbr] || {}), [year]: playersWithPids },
@@ -117,9 +103,5 @@ export function buildPlayersLeavingSave(dynasty, playersLeaving) {
     }
   }
 
-  // teamTid is resolved for parity with the original handler (it was only
-  // used to fall back an abbr-typed player.team, which the movement write no
-  // longer needs). Kept out of the return to avoid implying it matters.
-  void teamTid
   return { updates, unmatchedRows, year }
 }

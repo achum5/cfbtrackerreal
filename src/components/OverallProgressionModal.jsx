@@ -58,7 +58,7 @@ export default function OverallProgressionModal({
         player.classByYear?.[String(year)] ||
         player.year ||
         '—'
-      let overall = player.overallByYear?.[year] || player.overallByYear?.[String(year)]
+      let overall = player.overallByYear?.[year] || player.overallByYear?.[String(year)] || null
       if (overall == null && year === rosterYears[rosterYears.length - 1]) {
         overall = player.overall
       }

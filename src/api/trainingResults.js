@@ -5,22 +5,6 @@
 import { getUserTeamTid } from '../data/teamRegistry'
 import { setPlayerNil } from '../data/playerNilModel'
 import { normalizePlayerName, findRowPlayerIndex, withRowPid } from '../utils/playerMatching'
-import { isDynastyOwnTeam } from '../context/DynastyContext'
-
-/** The Training Results rows saved for the team being viewed, for `year`. */
-export function getSavedTrainingResults(dynasty, year) {
-  const tid = getUserTeamTid(dynasty)
-  return dynasty?.teams?.[tid]?.byYear?.[year]?.trainingResults
-    || (isDynastyOwnTeam(dynasty, tid, year) && dynasty?.trainingResultsByYear?.[year])
-    || []
-}
-
-/** trainingResultsByYear is the dynasty's own team's: others leave it alone. */
-const seasonWideResults = (dynasty, year, rows) => (
-  isDynastyOwnTeam(dynasty, getUserTeamTid(dynasty), year)
-    ? { trainingResultsByYear: { ...dynasty.trainingResultsByYear, [year]: rows } }
-    : {}
-)
 
 const nameEq = (a, b) => normalizePlayerName(a) === normalizePlayerName(b)
 
@@ -64,10 +48,11 @@ export function buildTrainingResultsSave(dynasty, results) {
     updatedCount++
   }
 
+  const existingResults = dynasty.trainingResultsByYear || {}
   const userTid = getUserTeamTid(dynasty)
   const updates = {
     players: updatedPlayers,
-    ...seasonWideResults(dynasty, year, storedRows),
+    trainingResultsByYear: { ...existingResults, [year]: storedRows },
   }
   if (userTid && dynasty.teams) {
     const existingTeams = dynasty.teams
@@ -163,7 +148,7 @@ export function buildTrainingResultsAttributesSave(dynasty, entries) {
   // copies move together — getTrainingResults reads the team-year mirror
   // FIRST, so writing one without the other would serve a stale list.
   if (storedRows.length > 0) {
-    Object.assign(updates, seasonWideResults(dynasty, year, storedRows))
+    updates.trainingResultsByYear = { ...(dynasty.trainingResultsByYear || {}), [year]: storedRows }
     const userTid = getUserTeamTid(dynasty)
     if (userTid && dynasty.teams) {
       const existingTeams = dynasty.teams

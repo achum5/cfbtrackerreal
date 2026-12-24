@@ -48,11 +48,15 @@ describe('getPlayersNeedingClassConfirmation', () => {
     const d = { ...base(), players: [roster(1, 'A', 'RS Fr'), roster(2, 'B', 'RS Sr'), roster(3, 'C', 'So', { year: 'RS So' })] }
     expect(pids(d)).toEqual([3]) // classByYear wins over the stale top-level year
   })
+  it('asks about a roster player still carrying a recruit flag from an older class', () => {
+    const d = { ...base(), players: [roster(1, 'Flagged', 'So', { isRecruit: true, recruitYear: Y - 2 })] }
+    expect(pids(d)).toEqual([1])
+  })
   it('skips recruits, this cycle\'s signees, honor-only records and off-roster players', () => {
     const d = {
       ...base(),
       players: [
-        roster(1, 'Recruit', 'Fr', { isRecruit: true }),
+        roster(1, 'Recruit', 'Fr', { isRecruit: true, recruitYear: Y }),
         roster(2, 'Signee', 'Fr', { recruitYear: Y }),
         { pid: 3, name: 'Honor', isHonorOnly: true, year: 'Sr' },
         { pid: 4, name: 'Other Team', year: 'Fr', teamsByYear: { [Y]: 77 }, classByYear: { [Y]: 'Fr' } },

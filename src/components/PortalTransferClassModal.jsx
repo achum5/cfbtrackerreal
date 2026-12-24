@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
-import { useDynasty } from '../context/DynastyContext'
+import { useDynasty, getPortalTransferClass } from '../context/DynastyContext'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from './ui/Toast'
 import { useConfirm } from './ui/ConfirmDialog'
@@ -245,9 +245,9 @@ FINAL CHECK before you send
 
   const initialText = useMemo(() => {
     const dataYear = Number(currentYear)
-    const saved = currentDynasty?.portalTransferClassByYear?.[dataYear] || []
+    const saved = getPortalTransferClass(currentDynasty, currentDynasty?.currentTid, dataYear)
     const savedByName = new Map()
-    for (const s of saved) {
+    for (const s of Array.isArray(saved) ? saved : []) {
       if (s?.playerName) savedByName.set(s.playerName.toLowerCase().trim(), s)
     }
     return (portalTransfers || [])
@@ -262,7 +262,7 @@ FINAL CHECK before you send
       })
       .filter(Boolean)
       .join('\n')
-  }, [portalTransfers, currentDynasty?.portalTransferClassByYear, currentDynasty?.currentPhase, currentDynasty?.currentWeek, currentYear])
+  }, [portalTransfers, currentDynasty, currentYear])
 
   // Ref to prevent concurrent sheet creation (state updates are async, refs are immediate)
   const creatingSheetRef = useRef(false)

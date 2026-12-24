@@ -28,7 +28,9 @@
 
 import { getMascotName } from '../data/teams'
 import { ambiguousNamingRules } from './recapTeamNames'
-import { conferenceTeams as DEFAULT_CONFERENCES } from '../data/conferenceTeams'
+import { conferenceTeams as DEFAULT_CONFERENCES, getTeamConference } from '../data/conferenceTeams'
+import { getCustomConferencesForYear } from '../context/DynastyContext'
+import { canonicalBoxScore } from './boxScoreHelpers'
 import {
   getPriorYearPostseason,
   getTeamFinalRank,
@@ -138,6 +140,38 @@ function gameSlotFor(g) {
   return Number.isFinite(w) ? w : 0
 }
 
+// Fill a game's missing entering ranks from that week's poll. Weekly scores
+// saved to the cloud by older versions carry no rank on the game itself.
+function withPollRanks(game, dynasty) {
+  const rankOf = (tid, stored) => {
+    if (typeof stored === 'number') return stored
+    const v = dynasty?.teams?.[tid]?.byYear?.[game.year]?.rankByWeek?.[gameSlotFor(game)]
+    return typeof v === 'number' ? v : null
+  }
+  return { ...game, team1Rank: rankOf(game.team1Tid, game.team1Rank), team2Rank: rankOf(game.team2Tid, game.team2Rank) }
+}
+
+// One row per player and category from a game's box score.
+function boxScoreRows(game, dynasty) {
+  const num = (v) => Number(v) || 0
+  const rows = []
+  for (const [tid, block] of Object.entries(canonicalBoxScore(game, dynasty?.teams)?.byTid || {})) {
+    const abbr = Number(tid) === Number(game.team1Tid) ? game.team1 : game.team2
+    const team = teamDisplay(Number(tid), abbr, dynasty)
+    const add = (category, pick) => {
+      for (const p of (Array.isArray(block?.[category]) ? block[category] : [])) {
+        const name = p?.playerName || p?.name
+        if (name) rows.push({ category, tid, name, team, ...pick(p) })
+      }
+    }
+    add('passing', p => ({ passYds: num(p.yards), passTD: num(p.tD), passInt: num(p.iNT) }))
+    add('rushing', p => ({ rushYds: num(p.yards), rushTD: num(p.tD), rushAtt: num(p.carries) }))
+    add('receiving', p => ({ recYds: num(p.yards), recTD: num(p.tD), rec: num(p.receptions) }))
+    add('defense', p => ({ tackles: num(p.solo) + num(p.assists), sacks: num(p.sack), intsMade: num(p.iNT) }))
+  }
+  return rows
+}
+
 function recordFromGames(games, year, tid, upToWeek = null) {
   let w = 0, l = 0
   const cap = upToWeek != null ? Number(upToWeek) : null
@@ -244,91 +278,21 @@ function fmtGameLine(game, dynasty, confLookup) {
 // falling back on real-world knowledge — otherwise the recap will say
 // "ACC's Florida State" when the user has FSU in the SEC.
 //
-// Algorithm: base map + per-team overrides — mirrors getCustomConferencesForYear
-// in DynastyContext.jsx exactly. Inlined here because the prompt utility
-// deliberately has no React/context dependency.
-//
-//   Step 1 — Base map (covers all teams; handles bulk saves):
-//     customConferencesByYear[year] → walk-back → customConferences → null
-//   Step 2 — Per-team overrides (handle individual team edits):
-//     conferenceByTeamYear[abbr][year]  (lower priority)
-//     teams[tid].byYear[year].conference  (canonical, wins)
-//   Step 3 — Apply overrides to clone of base; return.
-//
-// WHY NOT BUILD FROM PER-TEAM DATA ALONE:
-//   Many dynasties have conference data ONLY in the bulk stores. If a
-//   single team was individually edited (byYear.conference set for 1 team),
-//   building from per-team alone would silently drop all other teams.
-//   The overlay approach is always safe.
+// Same answer the app's own pages give: the team's conference for that season,
+// else the default for its original slot. Built team by team, because CFB 27
+// renames about 26 schools and a list keyed by the old abbreviations would
+// name each of them a second time.
 // ---------------------------------------------------------------------------
 
 function getConferenceAlignmentForYear(dynasty, year) {
-  if (!dynasty) return DEFAULT_CONFERENCES
   const yearNum = Number(year)
-  if (!Number.isFinite(yearNum)) return DEFAULT_CONFERENCES
-
-  const startYear = Number(dynasty.startYear) || 2024
-
-  // Per-team resolution — the single source of truth (mirrors
-  // getCustomConferencesForYear): teams[tid].byYear[year].conference with
-  // carry-back to the most recent prior season set. Bulk stores are backfilled
-  // into this field on load, so only realigned teams carry a value.
-  const minOverrideYear = Math.max(startYear, yearNum - 25)
-  const overrides = new Map() // abbr UPPERCASE → conferenceName
-  for (const team of Object.values(dynasty.teams || {})) {
-    const abbr = team?.abbr
-    if (!abbr) continue
-    let conf = team?.byYear?.[yearNum]?.conference ?? team?.byYear?.[String(yearNum)]?.conference
-    if (!conf && team?.byYear) {
-      for (let y = yearNum - 1; y >= minOverrideYear; y--) {
-        const c = team.byYear[y]?.conference ?? team.byYear[String(y)]?.conference
-        if (c) { conf = c; break }
-      }
-    }
-    if (conf) overrides.set(abbr.toUpperCase(), conf)
-  }
-
-  // Fallback for a dynasty whose per-team field wasn't populated (no realignment,
-  // or an un-migrated load): resolve from the legacy bulk stores.
-  let baseMap = null
-  if (overrides.size === 0) {
-    const byYear = dynasty.customConferencesByYear?.[yearNum]
-      || dynasty.customConferencesByYear?.[String(yearNum)]
-    if (byYear && typeof byYear === 'object' && Object.keys(byYear).length > 0) {
-      baseMap = byYear
-    } else if (dynasty.customConferencesByYear && typeof dynasty.customConferencesByYear === 'object') {
-      const minYear = Math.max(startYear, yearNum - 10)
-      for (let y = yearNum - 1; y >= minYear; y--) {
-        const prev = dynasty.customConferencesByYear[y] || dynasty.customConferencesByYear[String(y)]
-        if (prev && typeof prev === 'object' && Object.keys(prev).length > 0) { baseMap = prev; break }
-      }
-    }
-    if (!baseMap && dynasty.customConferences && typeof dynasty.customConferences === 'object'
-        && Object.keys(dynasty.customConferences).length > 0) {
-      baseMap = dynasty.customConferences
-    }
-  }
-
-  // Per-team overrides apply on top of the real-world default alignment; the
-  // bulk fallback (when no per-team data) uses its own snapshot as the base.
-  const sourceMap = baseMap || DEFAULT_CONFERENCES
-
-  // Clone base map, apply overrides.
+  if (!dynasty?.teams || !Number.isFinite(yearNum)) return DEFAULT_CONFERENCES
+  const custom = getCustomConferencesForYear(dynasty, yearNum) || dynasty.customConferences || null
   const result = {}
-  for (const [conf, confTeams] of Object.entries(sourceMap)) {
-    result[conf] = Array.isArray(confTeams) ? [...confTeams] : []
-  }
-  if (overrides.size > 0) {
-    for (const [abbr, newConf] of overrides) {
-      for (const list of Object.values(result)) {
-        const idx = list.findIndex(t => (t || '').toUpperCase() === abbr)
-        if (idx !== -1) list.splice(idx, 1)
-      }
-      if (!Array.isArray(result[newConf])) result[newConf] = []
-      if (!result[newConf].some(t => (t || '').toUpperCase() === abbr)) {
-        result[newConf].push(abbr)
-      }
-    }
+  for (const [tid, team] of Object.entries(dynasty.teams)) {
+    if (!team?.abbr || team.isFCS) continue
+    const conf = getTeamConference(Number(tid), custom, dynasty.teams)
+    if (conf) (result[conf] ||= []).push(team.abbr)
   }
   return result
 }
@@ -541,7 +505,7 @@ export function buildWeekRecapPrompt(dynasty, year, week, opts = {}) {
     if (weekNum === 19 && (g.isCFPSemifinal || g.gameType === 'cfp_semifinal' || (g.isBowlGame && g.bowlWeek === 'week3'))) return true
     if (weekNum === 20 && (g.isCFPChampionship || g.gameType === 'cfp_championship')) return true
     return false
-  })
+  }).map(g => withPollRanks(g, dynasty))
 
   // ----- Buckets: Top 25 head-to-head, ranked-vs-unranked, all games -----
   // Same week-game list partitioned for readability so the AI can scan
@@ -570,41 +534,29 @@ export function buildWeekRecapPrompt(dynasty, year, week, opts = {}) {
 
 
   // ----- Section: Stat leaders THIS WEEK from box-score -----
-  // Box scores live on the game itself; aggregate the user-game's box plus any
-  // other game with a box score we have. We skip stats we don't have.
+  // The top two players per category on each side of every game with a box score.
   const weekBoxLeaders = []
+  const lineFor = {
+    passing: { sort: r => r.passYds, text: r => `${r.passYds} pass yds, ${r.passTD} TD, ${r.passInt} INT` },
+    rushing: { sort: r => r.rushYds, text: r => `${r.rushYds} rush yds, ${r.rushTD} TD on ${r.rushAtt} carries` },
+    receiving: { sort: r => r.recYds, text: r => `${r.recYds} rec yds, ${r.rec} catches, ${r.recTD} TD` },
+    defense: {
+      sort: r => r.tackles + 2 * r.sacks + 3 * r.intsMade,
+      text: r => [
+        r.tackles && `${r.tackles} tackles`,
+        r.sacks && `${r.sacks} sacks`,
+        r.intsMade && `${r.intsMade} INT`,
+      ].filter(Boolean).join(', '),
+    },
+  }
   for (const g of weekGames) {
-    if (!g.boxScore) continue
-    const t1Name = teamDisplay(g.team1Tid, g.team1, dynasty)
-    const t2Name = teamDisplay(g.team2Tid, g.team2, dynasty)
-    const sides = [
-      { side: 'home', team: Number(g.homeTeamTid) === Number(g.team1Tid) ? t1Name : t2Name },
-      { side: 'away', team: Number(g.homeTeamTid) === Number(g.team1Tid) ? t2Name : t1Name },
-    ]
-    for (const { side, team } of sides) {
-      const bs = g.boxScore[side]
-      if (!bs) continue
-      const passing = (bs.passing || []).slice(0, 2)
-      const rushing = (bs.rushing || []).slice(0, 2)
-      const receiving = (bs.receiving || []).slice(0, 2)
-      const defense = (bs.defense || []).slice(0, 2)
-      for (const p of passing) {
-        if (p?.passYds) weekBoxLeaders.push(`${p.name} (${team}) — ${p.passYds} pass yds, ${p.passTD || 0} TD, ${p.passInt || 0} INT`)
-      }
-      for (const p of rushing) {
-        if (p?.rushYds) weekBoxLeaders.push(`${p.name} (${team}) — ${p.rushYds} rush yds, ${p.rushTD || 0} TD on ${p.rushAtt || 0} carries`)
-      }
-      for (const p of receiving) {
-        if (p?.recYds) weekBoxLeaders.push(`${p.name} (${team}) — ${p.recYds} rec yds, ${p.rec || 0} catches, ${p.recTD || 0} TD`)
-      }
-      for (const p of defense) {
-        if (p?.tackles || p?.sacks || p?.intsMade) {
-          const parts = []
-          if (p.tackles) parts.push(`${p.tackles} tackles`)
-          if (p.sacks) parts.push(`${p.sacks} sacks`)
-          if (p.intsMade) parts.push(`${p.intsMade} INT`)
-          weekBoxLeaders.push(`${p.name} (${team}) — ${parts.join(', ')}`)
-        }
+    const rows = boxScoreRows(g, dynasty)
+    for (const tid of new Set(rows.map(r => r.tid))) {
+      for (const [category, { sort, text }] of Object.entries(lineFor)) {
+        rows.filter(r => r.tid === tid && r.category === category && sort(r) > 0)
+          .sort((a, b) => sort(b) - sort(a))
+          .slice(0, 2)
+          .forEach(r => weekBoxLeaders.push(`${r.name} (${r.team}) — ${text(r)}`))
       }
     }
   }
@@ -685,51 +637,24 @@ export function buildWeekRecapPrompt(dynasty, year, week, opts = {}) {
 
   // ----- Section: Cumulative stat leaders (season-to-date) -----
   // Aggregates every box score we have through this week into a per-player
-  // total per stat category. The AI uses these to call out award
-  // front-runners ("through Week N, X leads the country in ..."). We only
-  // emit values we computed from data; absence = no claim available.
+  // total per stat category.
   const seasonStatTotals = {} // key = `${name}|${team}` → { passYds, passTD, ... }
+  const teamsWithBox = new Set()
   for (const g of games) {
-    const gw = Number(g.week)
-    if (!Number.isFinite(gw) || gw > weekNum) continue
-    if (!g.boxScore) continue
-    const t1Name = teamDisplay(g.team1Tid, g.team1, dynasty)
-    const t2Name = teamDisplay(g.team2Tid, g.team2, dynasty)
-    const sides = [
-      { side: 'home', team: Number(g.homeTeamTid) === Number(g.team1Tid) ? t1Name : t2Name },
-      { side: 'away', team: Number(g.homeTeamTid) === Number(g.team1Tid) ? t2Name : t1Name },
-    ]
-    for (const { side, team } of sides) {
-      const bs = g.boxScore[side]
-      if (!bs) continue
-      const bump = (name, fields) => {
-        if (!name) return
-        const key = `${name}|${team}`
-        if (!seasonStatTotals[key]) seasonStatTotals[key] = { name, team, games: 0 }
-        seasonStatTotals[key].games += 1
-        for (const [k, v] of Object.entries(fields)) {
-          if (typeof v !== 'number') continue
-          seasonStatTotals[key][k] = (seasonStatTotals[key][k] || 0) + v
-        }
-      }
-      for (const p of (bs.passing || [])) {
-        if (!p) continue
-        bump(p.name, { passYds: p.passYds, passTD: p.passTD, passInt: p.passInt, passComp: p.passComp, passAtt: p.passAtt })
-      }
-      for (const p of (bs.rushing || [])) {
-        if (!p) continue
-        bump(p.name, { rushYds: p.rushYds, rushTD: p.rushTD, rushAtt: p.rushAtt })
-      }
-      for (const p of (bs.receiving || [])) {
-        if (!p) continue
-        bump(p.name, { recYds: p.recYds, rec: p.rec, recTD: p.recTD })
-      }
-      for (const p of (bs.defense || [])) {
-        if (!p) continue
-        bump(p.name, { tackles: p.tackles, sacks: p.sacks, intsMade: p.intsMade, ff: p.ff, fr: p.fr })
-      }
+    if (gameSlotFor(g) > weekNum || !gameHasResult(g)) continue
+    const seen = new Set()
+    for (const { category: _category, tid, name, team, ...stats } of boxScoreRows(g, dynasty)) {
+      teamsWithBox.add(tid)
+      const key = `${name}|${team}`
+      const total = (seasonStatTotals[key] ||= { name, team, games: 0 })
+      if (!seen.has(key)) { seen.add(key); total.games += 1 }
+      for (const [k, v] of Object.entries(stats)) total[k] = (total[k] || 0) + v
     }
   }
+  // Most dynasties only have box scores for the user's own games, and the
+  // leaders of those are not the leaders of the country.
+  const fbsTeams = Object.values(dynasty?.teams || {}).filter(t => t && !t.isFCS).length
+  const nationwideStats = teamsWithBox.size >= fbsTeams / 2
   const leaderRows = Object.values(seasonStatTotals)
   const topByField = (field, n = 5) => leaderRows
     .filter(r => (r[field] || 0) > 0)
@@ -841,7 +766,8 @@ export function buildWeekRecapPrompt(dynasty, year, week, opts = {}) {
     if (coach && coach.yearAtSchool >= 1) {
       const stintBit = `${coach.stintWins}-${coach.stintLosses} since ${coach.stintStartYear}`
       const cueBit = coach.framingCue ? ` (${coach.framingCue})` : ''
-      allTeamCoachLines.push(`${t.name}: ${coach.name}, yr ${coach.yearAtSchool}, ${stintBit}${cueBit}.`)
+      const tenure = coach.tenureKnown ? `yr ${coach.yearAtSchool}` : 'start date not known'
+      allTeamCoachLines.push(`${t.name}: ${coach.name}, ${tenure}, ${stintBit}${cueBit}.`)
     }
 
     // RECRUITING CLASS.
@@ -1070,6 +996,7 @@ export function buildWeekRecapPrompt(dynasty, year, week, opts = {}) {
 
   if (seasonStatBlocks.length > 0) {
     sections.push(`CUMULATIVE SEASON STAT LEADERS (through ${weekLabel}, derived from box scores we have)`)
+    if (!nationwideStats) sections.push(`(Most games have no box score, so these are NOT national leaders. Never write that one of these players leads the country or a conference.)`)
     sections.push(seasonStatBlocks.join('\n'))
     sections.push('')
   }
@@ -1221,7 +1148,7 @@ export function buildWeekRecapPrompt(dynasty, year, week, opts = {}) {
 
   // Heisman watch list — front-runners and chasers across the three
   // offensive yardage categories.
-  if (heismanWatchLines.length > 0) {
+  if (nationwideStats && heismanWatchLines.length > 0) {
     sections.push(`HEISMAN WATCH (current statistical front-runners)`)
     sections.push(`Use this framing when one of these players had a big game this week. "His third 300-yard game cements him as the Heisman front-runner." / "the Heisman race tightened: now within 50 yards of the leader." Don't crown anyone — describe the race.`)
     for (const line of heismanWatchLines) sections.push(line)

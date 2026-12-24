@@ -1,5 +1,5 @@
 import { useParams, useNavigate, Link } from 'react-router-dom'
-import { useDynasty } from '../../context/DynastyContext'
+import { useDynasty, getPlayerOverallForYear, getPlayersLeaving } from '../../context/DynastyContext'
 import { usePathPrefix } from '../../hooks/usePathPrefix'
 import { getUserTeamTid } from '../../data/teamRegistry'
 import { PageHero, Card, EmptyState, TitleWithYear, Badge } from '../../components/ui'
@@ -43,13 +43,6 @@ const PENDING_REASON_LABEL = (reason) => {
   return `Transferred — ${reason}`
 }
 
-// The rating as of the year they're leaving, not whatever's currently
-// tracked on the player record — matters for a departed player, whose
-// top-level `overall` can have moved on (traded/re-rated at a new team)
-// since the year this page is looking at.
-const overallForYear = (player, year) =>
-  player?.overallByYear?.[year] ?? player?.overallByYear?.[String(year)] ?? player?.overall ?? null
-
 export default function PlayersLeaving() {
   const { year: urlYear } = useParams()
   const navigate = useNavigate()
@@ -89,7 +82,7 @@ export default function PlayersLeaving() {
       // by displayYear they're already gone, so overallByYear[displayYear]
       // (if set at all) would reflect wherever they ended up next, not the
       // player we're showing here.
-      return { pid: p.pid, name: p.name, position: p.position, reasonLabel, pending: false, overall: overallForYear(p, prevYear) }
+      return { pid: p.pid, name: p.name, position: p.position, reasonLabel, pending: false, overall: getPlayerOverallForYear(p, prevYear) }
     })
 
   // Still on the roster, but marked leaving for THIS year — dynasty.
@@ -102,7 +95,7 @@ export default function PlayersLeaving() {
   // in confirmedLeavers so a player who's both projected AND already
   // resolved this sync doesn't show up twice.
   const confirmedPids = new Set(confirmedLeavers.map((p) => p.pid))
-  const pendingLeavers = (currentDynasty.playersLeavingByYear?.[displayYear] || [])
+  const pendingLeavers = getPlayersLeaving(currentDynasty, userTid, displayYear)
     .filter((entry) => entry.pid != null && !confirmedPids.has(entry.pid))
     .map((entry) => {
       const player = (currentDynasty.players || []).find((p) => p.pid === entry.pid)
@@ -112,7 +105,7 @@ export default function PlayersLeaving() {
         position: player?.position,
         reasonLabel: PENDING_REASON_LABEL(entry.reason),
         pending: true,
-        overall: overallForYear(player, displayYear),
+        overall: getPlayerOverallForYear(player, displayYear),
       }
     })
 

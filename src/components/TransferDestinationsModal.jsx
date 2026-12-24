@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { useDynasty, isPlayerOnRoster } from '../context/DynastyContext'
+import { useDynasty, isPlayerOnRoster, getPlayersLeaving } from '../context/DynastyContext'
 import { useAuth } from '../context/AuthContext'
 import { useToast } from './ui/Toast'
 import { useConfirm } from './ui/ConfirmDialog'
@@ -122,7 +122,7 @@ export default function TransferDestinationsModal({ isOpen, onClose, onSave, cur
   // outright — a transfer list is not something a screenshot of a roster
   // screen can be asked to derive.
   const transferringPlayers = useMemo(() => {
-    const playersLeavingThisYear = currentDynasty?.playersLeavingByYear?.[currentYear] || []
+    const playersLeavingThisYear = getPlayersLeaving(currentDynasty, currentDynasty?.currentTid, currentYear)
     const nonTransferReasons = ['Graduating', 'Pro Draft']
 
     // Source 1: Players from playersLeavingByYear
@@ -160,7 +160,7 @@ export default function TransferDestinationsModal({ isOpen, onClose, onSave, cur
       seen.add(p.name)
       return true
     })
-  }, [currentDynasty?.playersLeavingByYear, currentDynasty?.players, currentYear])
+  }, [currentDynasty, currentYear])
 
   // The sheet writes its rows in last-name order, so the sheet prompt — whose
   // output is aligned by ROW POSITION — must name them in that same order.
