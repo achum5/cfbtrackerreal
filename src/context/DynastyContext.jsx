@@ -5340,7 +5340,14 @@ export function getScheduleWithGameData(dynasty) {
       return (g.isPlayed ? 2 : 0) + (scored ? 1 : 0)
     }
     let game = entry.gameId ? games.find(g => g.id === entry.gameId) : null
-    for (const c of candidates) {
+    // Another week's results pasted into this week leave a second finished game
+    // here, against someone else. When a copy against this row's opponent exists,
+    // only those copies count, so the row never shows a different game's score.
+    const opponentTid = Number(entry.opponentTid ?? (entry.opponent ? getTidFromAbbr(entry.opponent, dynasty) : null)) || null
+    const isAgainst = (g) => !!g && [g.team1Tid, g.team2Tid].some(t => Number(t) === opponentTid)
+    const sameOpponent = opponentTid ? candidates.filter(isAgainst) : []
+    if (sameOpponent.length > 0 && !isAgainst(game)) game = null
+    for (const c of sameOpponent.length > 0 ? sameOpponent : candidates) {
       if (!game || playedRank(c) > playedRank(game)) game = c
     }
 
