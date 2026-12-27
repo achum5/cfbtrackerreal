@@ -2380,8 +2380,7 @@ export default function GameEdit() {
       {(() => {
         const WEEK_OPTIONS = [
           { value: '', label: '— Select week —' },
-          // Week 0-14; a legacy Week 15 stays selectable only for a game already filed there.
-          ...regularSeasonWeekOptions([editWeek]).map((i) => ({ value: String(i), label: `Week ${i}` })),
+          ...regularSeasonWeekOptions(editYear, [editWeek]).map((i) => ({ value: String(i), label: `Week ${i}` })),
           { value: 'CCG', label: 'Conference Championship' },
           { value: 'BW1', label: 'Bowl Week 1' },
           { value: 'BW2', label: 'Bowl Week 2' },

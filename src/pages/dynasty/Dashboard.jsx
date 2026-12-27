@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
-import { LAST_REGULAR_SEASON_WEEK, CONF_CHAMP_WEEK_SLOT, regularSeasonWeekOptions, lastCompletedWeekSlot } from '../../utils/seasonCalendar'
+import { lastRegularSeasonWeek, CONF_CHAMP_WEEK_SLOT, regularSeasonWeekOptions, lastCompletedWeekSlot } from '../../utils/seasonCalendar'
 import { preserveHeismanVideo, stripVideoUrl } from '../../utils/heismanVideo'
 import { saveWeeklyGamesChanges } from '../../services/dynastyService'
 import { Link, useParams, useNavigate, useLocation } from 'react-router-dom'
@@ -340,7 +340,7 @@ function Dashboard() {
     // (otherwise team names / scores in a postseason recap never become
     // clickable). Was hard-coded to 15 for CCG week, a slot that no longer
     // exists, so the card never showed the Week 14 recap.
-    const prevSlot = lastCompletedWeekSlot(phase, cw)
+    const prevSlot = lastCompletedWeekSlot(phase, cw, yr)
     if (prevSlot == null) return null
     const lastWeekText = currentDynasty?.weekRecapsByYear?.[yr]?.[prevSlot]?.text
     if (!lastWeekText) return null
@@ -1111,7 +1111,7 @@ function Dashboard() {
   // layout shuffle below: when that recap exists, Roster + Schedule fold
   // into one tabbed section (matching the mobile pattern) and the recap
   // card sits where Schedule used to be.
-  const lastWeekRecapSlot = lastCompletedWeekSlot(currentDynasty.currentPhase, currentDynasty.currentWeek)
+  const lastWeekRecapSlot = lastCompletedWeekSlot(currentDynasty.currentPhase, currentDynasty.currentWeek, currentDynasty.currentYear)
   const lastWeekRecap = lastWeekRecapSlot == null
     ? null
     : (currentDynasty.weekRecapsByYear?.[Number(currentDynasty.currentYear)]?.[lastWeekRecapSlot] || null)
@@ -3912,14 +3912,11 @@ function Dashboard() {
               }
             }
 
-            // Task: Enter Week 14 Scores. CCG week always follows Week 14
-            // (the last regular-season week), so the lookback target is
-            // hard-coded to 14 — same pattern the regular-season block
-            // uses for prev-week scores, just with a fixed week number
-            // since CCG week itself is unnumbered.
+            // Task: enter the last regular-season week's scores (Week 14, or 15
+            // in a long year). CCG week itself is unnumbered.
             {
               const yearNum = Number(currentDynasty.currentYear)
-              const prevWeek = LAST_REGULAR_SEASON_WEEK
+              const prevWeek = lastRegularSeasonWeek(yearNum)
               const weeklyEntered = currentDynasty.weeklyScoresEntered?.[yearNum]?.[prevWeek]
               const allGames = currentDynasty.games || []
               const forWeek = (g) => g && Number(g.year) === yearNum && Number(g.week) === prevWeek && g.gameType === 'regular'
@@ -3957,10 +3954,10 @@ function Dashboard() {
               }
             }
 
-            // Task: Generate Week 14 Recap.
+            // Task: generate that week's recap.
             {
               const yearNum = Number(currentDynasty.currentYear)
-              const prevWeek = LAST_REGULAR_SEASON_WEEK
+              const prevWeek = lastRegularSeasonWeek(yearNum)
               const recap = currentDynasty.weekRecapsByYear?.[yearNum]?.[prevWeek]
               const done = !!recap?.text
               if (!done) {
@@ -7172,11 +7169,10 @@ function Dashboard() {
         <div className="divide-y divide-surface-4 stagger-reveal">
           {teamSchedule && teamSchedule.length > 0 ? (
             <>
-              {/* Render every regular-season week (0-14), showing bye weeks
-                  for missing entries; a legacy Week 15 row is shown only if
-                  this schedule still has one. Conference championships live
-                  in their own phase, not in the regular schedule. */}
-              {regularSeasonWeekOptions(teamSchedule.map(e => e?.week)).map((weekNum) => {
+              {/* Render every regular-season week, showing bye weeks for
+                  missing entries. Conference championships live in their own
+                  phase, not in the regular schedule. */}
+              {regularSeasonWeekOptions(currentDynasty.currentYear, teamSchedule.map(e => e?.week)).map((weekNum) => {
                 const entry = teamSchedule.find(e => Number(e.week) === weekNum)
 
                 // Handle BYE weeks - explicit bye, missing entry, or no opponent

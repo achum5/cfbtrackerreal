@@ -36,6 +36,19 @@ const STORAGE = [['device', { cloud: false }], ['cloud', { cloud: true }]]
 
 afterEach(() => vi.restoreAllMocks())
 
+describe.each(STORAGE)('the end of the regular season (%s)', (_name, opts) => {
+  // 2030 has a Week 15 for Army–Navy; 2028 ends at Week 14.
+  it.each([[2028, [14]], [2030, [14, 15]]])('%i goes through its last week to championship week and back', async (year, weeks) => {
+    const m = await mountDynasty(dynasty({ currentPhase: 'regular_season', currentWeek: 14, currentYear: year, startYear: year, coachTeamByYear: { [year]: { tid: UK, team: 'UK', position: 'HC' } } }), opts)
+    const at = () => { const d = m.stored(); return d.currentPhase === 'regular_season' ? d.currentWeek : d.currentPhase }
+    const seen = [at()]
+    while (seen.at(-1) !== 'conference_championship') { await m.value().advanceWeek(m.id); seen.push(at()) }
+    expect(seen).toEqual([...weeks, 'conference_championship'])
+    await m.value().revertWeek(m.id)
+    expect(at()).toBe(weeks.at(-1))
+  })
+})
+
 describe.each(STORAGE)('running two teams (%s)', (_name, opts) => {
   it('Players Leaving entered for each team: both players are gone next season', async () => {
     const m = await mountDynasty(twoTeams({ currentWeek: 1, players: [player(1, UK), player(2, ECU), player(3, ECU)] }), opts)

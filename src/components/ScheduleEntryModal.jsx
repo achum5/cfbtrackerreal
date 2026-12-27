@@ -26,11 +26,8 @@ import LocalDataEntry from './ui/LocalDataEntry'
 import { parsePastedGrid } from '../utils/pasteGrid'
 import { requireImportRows } from '../utils/importRows'
 import { knownSchedule } from '../utils/knownSchedule'
-import { REGULAR_SEASON_WEEKS, LAST_REGULAR_SEASON_WEEK } from '../utils/seasonCalendar'
+import { regularSeasonWeeks } from '../utils/seasonCalendar'
 
-// The schedule is a fixed 15-week grid (Week 0 through Week 14 — Army-Navy
-// is Week 14, then Conference Championship week). There is no Week 15.
-const WEEK_LABELS = REGULAR_SEASON_WEEKS.map((i) => `Week ${i}`)
 
 export default function ScheduleEntryModal({ isOpen, onClose, onSave, currentYear, teamColors, teamTid, teamName }) {
   const { currentDynasty, updateDynasty } = useDynasty()
@@ -77,16 +74,23 @@ export default function ScheduleEntryModal({ isOpen, onClose, onSave, currentYea
   // sync-and-delete flows.
   const [pendingSave, setPendingSave] = useState(null)
 
+  // One row per week. The last one (Week 14 or 15, by year) is Army–Navy.
+  const weeks = useMemo(() => regularSeasonWeeks(currentYear), [currentYear])
+  const weekLabels = useMemo(() => weeks.map((w) => `Week ${w}`), [weeks])
+  const lastWeek = weeks.at(-1)
+  const promptTable = weeks.map((w) => `${String(w + 1).padStart(3)} | ${String(w).padEnd(17)} | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank`).join('\n')
+  const promptOutput = weeks.map((w) => `${w}\\t<week ${w} CPU Team>\\t<week ${w} Site>`).join('\n')
+
   const aiPrompt = useMemo(() => buildAIPrompt({
     title: `${targetTeamName} ${currentYear} Schedule`,
-    structure: `This sheet has ONE tab: "Schedule". It contains 15 rows, one per week for Week 0 through Week 14 of the ${currentYear} season for ${targetTeamName}. There is NO Week 15 — the Army-Navy Game is Week 14, the last regular-season week. Conference championships are entered separately (they're not in the regular-season schedule).
+    structure: `This sheet has ONE tab: "Schedule". It contains ${weeks.length} rows, one per week for Week 0 through Week ${lastWeek} of the ${currentYear} season for ${targetTeamName}. There is NO Week ${lastWeek + 1} — the Army-Navy Game is Week ${lastWeek}, the last regular-season week. Conference championships are entered separately (they're not in the regular-season schedule).
 
 ═══════════════════════════════════════════════════════════
 CRITICAL RULES — read before anything else
 ═══════════════════════════════════════════════════════════
 1. OUTPUT 3 VALUES PER ROW: the week number, then column C (CPU Team), then column D (Site). Nothing else — column B (User Team) is pre-filled and never output (rule 9).
-2. ROW ORDER IS FIXED: row 1 = Week 0, row 2 = Week 1, ..., row 15 = Week 14 — never reorder. Every row also LEADS with its own week number, so a dropped or shifted row can't silently slide the rest of the season by one.
-3. Output EXACTLY 15 data rows, each with EXACTLY 3 tab-separated values (2 tab characters).
+2. ROW ORDER IS FIXED: row 1 = Week 0, row 2 = Week 1, ..., row ${weeks.length} = Week ${lastWeek} — never reorder. Every row also LEADS with its own week number, so a dropped or shifted row can't silently slide the rest of the season by one.
+3. Output EXACTLY ${weeks.length} data rows, each with EXACTLY 3 tab-separated values (2 tab characters).
 4. There are NO score columns. Do NOT output scores. This sheet is the pre-game schedule, not the results.
 5. TEAM NAMES ONLY (column C) — use values from the TEAM NAMES list below, OR the literal word "BYE" for a bye week. Column C is a strict dropdown.
 6. SITE (column D) must be EXACTLY one of these 3 literal values, case-sensitive: "Home", "Road", "Neutral". Do NOT use "Away" — the sheet's dropdown uses "Road" instead. Do NOT invent other values.
@@ -97,26 +101,12 @@ CRITICAL RULES — read before anything else
 11. Output ONLY the fenced tsv block, nothing before or after it.
 
 ═══════════════════════════════════════════════════════════
-SECTION: "Schedule" — 15 rows, one per week
+SECTION: "Schedule" — ${weeks.length} rows, one per week
 ═══════════════════════════════════════════════════════════
 
 Row | Col A (Week)      | Col B (PROTECTED)    | Col C (CPU Team)                             | Col D (Site)
 ----+-------------------+----------------------+----------------------------------------------+-----------------------------
-  1 | 0                 | ${targetTeamName}    | opponent name, or "BYE", or blank if unknown | "Home" / "Road" / "Neutral" / blank
-  2 | 1                 | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
-  3 | 2                 | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
-  4 | 3                 | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
-  5 | 4                 | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
-  6 | 5                 | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
-  7 | 6                 | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
-  8 | 7                 | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
-  9 | 8                 | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
- 10 | 9                 | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
- 11 | 10                | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
- 12 | 11                | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
- 13 | 12                | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
- 14 | 13                | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
- 15 | 14                | ${targetTeamName}    | opponent name, or "BYE", or blank            | "Home" / "Road" / "Neutral" / blank
+${promptTable}
 
 Col A is the week number — it is already filled in on the sheet, but each row
 of your OUTPUT must still lead with it (see rule 1). Col B is never output.
@@ -134,28 +124,14 @@ Column D (Site) allowed values (strict dropdown — exactly these three, case-se
 REQUIRED OUTPUT FORMAT
 ═══════════════════════════════════════════════════════════
 === SCHEDULE — one row per week: <Week>\\t<CPU Team>\\t<Site> ===
-0\\t<week 0 CPU Team>\\t<week 0 Site>
-1\\t<week 1 CPU Team>\\t<week 1 Site>
-2\\t<week 2 CPU Team>\\t<week 2 Site>
-3\\t<week 3 CPU Team>\\t<week 3 Site>
-4\\t<week 4 CPU Team>\\t<week 4 Site>
-5\\t<week 5 CPU Team>\\t<week 5 Site>
-6\\t<week 6 CPU Team>\\t<week 6 Site>
-7\\t<week 7 CPU Team>\\t<week 7 Site>
-8\\t<week 8 CPU Team>\\t<week 8 Site>
-9\\t<week 9 CPU Team>\\t<week 9 Site>
-10\\t<week 10 CPU Team>\\t<week 10 Site>
-11\\t<week 11 CPU Team>\\t<week 11 Site>
-12\\t<week 12 CPU Team>\\t<week 12 Site>
-13\\t<week 13 CPU Team>\\t<week 13 Site>
-14\\t<week 14 CPU Team>\\t<week 14 Site>
+${promptOutput}
 
 (Each \\t above represents a LITERAL TAB character — use actual tab characters in your output, not the text "\\t".)
 
 ═══════════════════════════════════════════════════════════
 FINAL CHECK before you send the answer
 ═══════════════════════════════════════════════════════════
-[ ] Exactly 15 data rows (Weeks 0 through 14), each LEADING with its week number 0-14 in order — there is NO Week 15
+[ ] Exactly ${weeks.length} data rows (Weeks 0 through ${lastWeek}), each LEADING with its week number 0-${lastWeek} in order — there is NO Week ${lastWeek + 1}
 [ ] Exactly 3 tab-separated values per row (2 tab characters): Week number, then CPU Team, then Site
 [ ] Field 2 (CPU Team): team name from the list, or the literal "BYE", or blank
 [ ] Field 3 (Site): EXACTLY "Home", "Road", or "Neutral" — not "Away", not any other value; blank on bye weeks
@@ -201,9 +177,9 @@ FINAL CHECK before you send the answer
       return ''
     }
     // Week-index-led rows (<week>\t<opponent>\t<site>) so LocalDataEntry's
-    // fixed 15-row grid places each week correctly and no blank week collapses.
+    // fixed-row grid places each week correctly and no blank week collapses.
     const rows = []
-    for (let wk = 0; wk <= LAST_REGULAR_SEASON_WEEK; wk++) {
+    for (const wk of weeks) {
       const e = byWeek.get(wk)
       if (!e) { rows.push(`${wk}\t\t`); continue }
       const isBye = e.isBye || (!e.opponent && !e.opponentTid)
@@ -399,17 +375,17 @@ FINAL CHECK before you send the answer
   // The grid has one [Opponent, Site] row per week. A week the reply leaves
   // blank keeps what the grid opened with; one the user emptied is cleared.
   const handleLocalImport = async (_text, meta) => {
-    const saved = parsePastedGrid(initialScheduleText, { rowLabels: WEEK_LABELS })
+    const saved = parsePastedGrid(initialScheduleText, { rowLabels: weekLabels })
     const filled = (cells) => !!String(cells?.[0] ?? '').trim()
     if (!meta.rows.some(({ cells, seed }) => filled(cells) || filled(seed))) requireImportRows([])
-    const rows = REGULAR_SEASON_WEEKS.map((week) => {
+    const rows = weeks.map((week) => {
       const { cells, seed } = meta.rows[week] || {}
       const [opponent, site] = filled(cells) || seed ? cells : saved[week]
       return [String(week), targetTeamAbbr, opponent ?? '', site ?? '']
     })
     const schedule = await readScheduleFromScheduleSheet(null, currentDynasty?.teams || currentDynasty?.customTeams, { rows })
-    // An older dynasty can hold a Week 15 game, which the grid has no row for.
-    const pastGrid = existingSchedule().filter((e) => Number(e.week) > LAST_REGULAR_SEASON_WEEK)
+    // An older dynasty can hold a Week 15 game in a season that ends at Week 14.
+    const pastGrid = existingSchedule().filter((e) => Number(e.week) > lastWeek)
     await submitSchedule({ schedule: [...schedule, ...pastGrid] })
   }
 
@@ -558,7 +534,7 @@ FINAL CHECK before you send the answer
             comboboxColumns={{ Opponent: opponentOptions }}
             comboboxAliases={getTeamNameAliases(currentDynasty?.teams)}
             columnOptions={{ Site: ['Home', 'Road', 'Neutral'] }}
-            rowLabels={WEEK_LABELS}
+            rowLabels={weekLabels}
             rowLabelHeader="Week"
           />
         ) : isLoading ? (

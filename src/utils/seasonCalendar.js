@@ -1,32 +1,34 @@
-// The in-season calendar, matching EA's: Week 0 through Week 14 is the
-// regular season (Army-Navy sits in Week 14), then a dedicated Conference
-// Championship week, then bowls / CFP. There is NO Week 15.
+// The in-season calendar, matching EA's: numbered regular-season weeks from
+// Week 0, then a dedicated Conference Championship week, then bowls / CFP.
 //
-// Earlier builds modeled a 16-week regular season (0-15), so a few
-// dynasties may still hold Week 15 data (a game or schedule row filed there
-// by the old advance flow). Readers keep treating that as regular-season
-// data; pickers only offer Week 15 when such data exists for the year in
-// view, so nothing already saved becomes unreachable.
+// How many weeks there are depends on the year, as in real life. The rivalry
+// games are the weekend after Thanksgiving: 13 weeks after Week 0 in most years,
+// 14 when Labor Day falls on September 1 or 2 (2024, 2025, 2030, 2031, 2036…).
+// Army–Navy has the week after them to itself, and that is the last one:
+// Week 14, or Week 15 in a long year.
 
-export const LAST_REGULAR_SEASON_WEEK = 14
+/** The last regular-season week (Army–Navy) of a season. */
+export function lastRegularSeasonWeek(year) {
+  // EA's seasons start at 2024; an NCAA 11 dynasty keeps the 14 weeks it had.
+  if (!(Number(year) >= 2024)) return 14
+  // Labor Day is the first Monday, so it is the 1st or 2nd when September
+  // starts on a Monday or a Sunday.
+  return new Date(Date.UTC(Number(year), 8, 1)).getUTCDay() <= 1 ? 15 : 14
+}
 
-export const REGULAR_SEASON_WEEKS = Object.freeze(
-  Array.from({ length: LAST_REGULAR_SEASON_WEEK + 1 }, (_, i) => i)
-)
-
-/** The pre-fix last week, kept only so legacy data stays reachable. */
-export const LEGACY_PHANTOM_WEEK = 15
+/** The regular-season weeks of a season, from Week 0. */
+export const regularSeasonWeeks = (year) =>
+  Array.from({ length: lastRegularSeasonWeek(year) + 1 }, (_, i) => i)
 
 /**
- * Regular-season weeks to offer in a picker: 0-14, plus 15 when `extra`
- * carries any value equal to 15 (e.g. the week of the game being edited, or
- * the weeks this year's games/schedule already use).
+ * Regular-season weeks to offer in a picker. `extra` = weeks already in use (the
+ * game being edited, this year's games): earlier builds gave every season a
+ * Week 15, and what was filed there stays reachable.
  */
-export function regularSeasonWeekOptions(extra = []) {
-  const weeks = [...REGULAR_SEASON_WEEKS]
-  const hasLegacy = (Array.isArray(extra) ? extra : [extra]).some(w => Number(w) === LEGACY_PHANTOM_WEEK)
-  if (hasLegacy) weeks.push(LEGACY_PHANTOM_WEEK)
-  return weeks
+export function regularSeasonWeekOptions(year, extra = []) {
+  const weeks = regularSeasonWeeks(year)
+  const uses15 = (Array.isArray(extra) ? extra : [extra]).some(w => Number(w) === 15)
+  return uses15 && !weeks.includes(15) ? [...weeks, 15] : weeks
 }
 
 /** Weeks used by regular-season games/schedule rows for a year (numeric only). */
@@ -45,20 +47,24 @@ export function weeksInUse(rows, year) {
 export const CONF_CHAMP_WEEK_SLOT = 16
 export const BOWL_WEEK_SLOT = Object.freeze({ 1: 17, 2: 18, 3: 19, 4: 20 })
 
+/** The slot after a regular-season week: the next week, or championship week. */
+export const slotAfterWeek = (week, year) =>
+  (Number(week) >= lastRegularSeasonWeek(year) ? CONF_CHAMP_WEEK_SLOT : Number(week) + 1)
+
 /**
  * The slot of the week that JUST completed — the recap the dashboard should
  * surface and the one its "last week" to-do generates:
  *   regular season week N  -> N-1  (Week 1 shows the Week 0 recap)
- *   conference championship -> 14  (the last regular-season week)
+ *   conference championship -> 14 or 15 (the last regular-season week)
  *   postseason week N       -> 16 for Bowl Week 1 (CCG week), then 17, 18, 19,
  *                              20 for the Recap week (National Championship)
  * Returns null when there is no completed week (preseason, Week 0, offseason).
  */
-export function lastCompletedWeekSlot(phase, currentWeek) {
+export function lastCompletedWeekSlot(phase, currentWeek, year) {
   const cw = Number(currentWeek)
   if (!Number.isFinite(cw)) return null
   if (phase === 'regular_season') return cw >= 1 ? cw - 1 : null
-  if (phase === 'conference_championship') return LAST_REGULAR_SEASON_WEEK
+  if (phase === 'conference_championship') return lastRegularSeasonWeek(year)
   if (phase === 'postseason') return Math.max(CONF_CHAMP_WEEK_SLOT, CONF_CHAMP_WEEK_SLOT - 1 + cw)
   return null
 }

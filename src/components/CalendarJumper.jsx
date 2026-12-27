@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { REGULAR_SEASON_WEEKS } from '../utils/seasonCalendar'
+import { regularSeasonWeeks } from '../utils/seasonCalendar'
 import { Link } from 'react-router-dom'
 import { useDynasty } from '../context/DynastyContext'
 import { usePathPrefix } from '../hooks/usePathPrefix'
@@ -20,9 +20,9 @@ const PHASES = [
   { key: 'offseason', label: 'Offseason' },
 ]
 
-function weekOptions(phase) {
+function weekOptions(phase, year) {
   switch (phase) {
-    case 'regular_season': return [...REGULAR_SEASON_WEEKS] // 0–14; there is no Week 15
+    case 'regular_season': return regularSeasonWeeks(year)
     case 'postseason': return [1, 2, 3, 4, 5]
     case 'offseason': return [1, 2, 3, 4, 5, 6, 7, 8]
     default: return [0]
@@ -51,10 +51,10 @@ export default function CalendarJumper() {
 
   if (!currentDynasty || !setPhaseOverride) return null
 
-  const weeks = weekOptions(phase)
+  const weeks = weekOptions(phase, year)
   const setPhaseSafe = (p) => {
     setPhase(p)
-    const opts = weekOptions(p)
+    const opts = weekOptions(p, year)
     if (!opts.includes(Number(week))) setWeek(String(opts[0]))
   }
 

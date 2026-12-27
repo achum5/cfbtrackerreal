@@ -80,8 +80,8 @@ export default function Top25SheetModal({ isOpen, onClose }) {
   // Local paste is the DEFAULT; the Google Sheet flow is the opt-in fallback
   // for bulk multi-week catch-up.
   const [useLocal, setUseLocal] = useState(true)
-  const weekOptions = useMemo(() => getTop25WeekOptions(), [])
   const targetYear = Number(currentDynasty?.currentYear)
+  const weekOptions = useMemo(() => getTop25WeekOptions(targetYear), [targetYear])
   // Open on the poll the game is showing now (Conf Championship and bowl weeks
   // included), so a paste lands where the Top 25 page looks for it.
   const defaultWeekKey = useMemo(() => {

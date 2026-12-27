@@ -1,25 +1,32 @@
 import { describe, it, expect } from 'vitest'
 import {
-  LAST_REGULAR_SEASON_WEEK, REGULAR_SEASON_WEEKS, LEGACY_PHANTOM_WEEK,
-  regularSeasonWeekOptions, weeksInUse,
+  lastRegularSeasonWeek, regularSeasonWeeks, regularSeasonWeekOptions, slotAfterWeek, weeksInUse,
 } from '../seasonCalendar'
 
-// EA's calendar: Week 0-14 is the regular season (Army-Navy in Week 14),
-// then Conference Championship week. There is no Week 15.
+// The last regular-season week is Army–Navy's own: Week 14 in most years, 15
+// when the season is a week longer.
 
 describe('season calendar', () => {
-  it('ends the regular season at Week 14', () => {
-    expect(LAST_REGULAR_SEASON_WEEK).toBe(14)
-    expect(REGULAR_SEASON_WEEKS).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
-    expect(LEGACY_PHANTOM_WEEK).toBe(15)
+  it('ends the regular season at Week 14, or 15 in a long year', () => {
+    const long = Array.from({ length: 24 }, (_, i) => 2024 + i).filter((y) => lastRegularSeasonWeek(y) === 15)
+    expect(long).toEqual([2024, 2025, 2030, 2031, 2036, 2041, 2042, 2047])
+    expect(lastRegularSeasonWeek('2030')).toBe(15)
+    // The NCAA 11 dynasties and anything without a year stay at 14.
+    for (const year of [2013, 2019, undefined, null, '']) expect(lastRegularSeasonWeek(year)).toBe(14)
+    expect(regularSeasonWeeks(2026)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
   })
 
-  it('offers Week 15 in a picker only when legacy data still sits there', () => {
-    expect(regularSeasonWeekOptions()).toEqual(REGULAR_SEASON_WEEKS)
-    expect(regularSeasonWeekOptions([3, 14])).toEqual(REGULAR_SEASON_WEEKS)
-    expect(regularSeasonWeekOptions([15])).toEqual([...REGULAR_SEASON_WEEKS, 15])
-    expect(regularSeasonWeekOptions('15')).toEqual([...REGULAR_SEASON_WEEKS, 15])
-    expect(regularSeasonWeekOptions(['CCG', undefined, null])).toEqual(REGULAR_SEASON_WEEKS)
+  it('goes from the last week into championship week', () => {
+    expect([slotAfterWeek(13, 2026), slotAfterWeek(14, 2026)]).toEqual([14, 16])
+    expect([slotAfterWeek(14, 2030), slotAfterWeek(15, 2030)]).toEqual([15, 16])
+  })
+
+  it('offers Week 15 in a short year only when something was filed there', () => {
+    const weeks = regularSeasonWeeks(2026)
+    expect(regularSeasonWeekOptions(2026)).toEqual(weeks)
+    expect(regularSeasonWeekOptions(2026, [3, 'CCG', undefined])).toEqual(weeks)
+    expect(regularSeasonWeekOptions(2026, ['15'])).toEqual([...weeks, 15])
+    expect(regularSeasonWeekOptions(2030, [15])).toEqual(regularSeasonWeeks(2030))
   })
 
   it('collects the numeric weeks a year of games uses, ignoring other years and CCG strings', () => {
@@ -42,7 +49,8 @@ describe('lastCompletedWeekSlot — the recap the dashboard surfaces', () => {
     expect(lastCompletedWeekSlot('regular_season', 14)).toBe(13)
   })
   it('conference championship week: Week 14, never the phantom Week 15', () => {
-    expect(lastCompletedWeekSlot('conference_championship', 1)).toBe(14)
+    expect(lastCompletedWeekSlot('conference_championship', 1, 2026)).toBe(14)
+    expect(lastCompletedWeekSlot('conference_championship', 1, 2030)).toBe(15)
   })
   it('postseason: CCG week at Bowl Week 1, then each bowl week, then the title game at the recap week', () => {
     expect(lastCompletedWeekSlot('postseason', 1)).toBe(CONF_CHAMP_WEEK_SLOT)

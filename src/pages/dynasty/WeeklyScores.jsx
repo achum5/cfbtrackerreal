@@ -30,9 +30,8 @@ import SportsbookPanel, { SPORTSBOOK_TABS, isChampConference } from '../../compo
 import withDynasty from '../../components/withDynasty'
 import { mergeTitleRows } from '../../api/confChamps'
 
-// -1 = preseason preview (before week 0 games). Regular season is Week 0-14
-// (Week 15 appears only when this year's data still uses it — see
-// utils/seasonCalendar.js). Post-season: 16 = Conference Championship,
+// -1 = preseason preview (before week 0 games). The regular season ends at
+// Week 14 or 15 depending on the year (utils/seasonCalendar.js). Post-season: 16 = Conference Championship,
 // 17-20 = Bowl Weeks 1-4 (incl. CFP bracket).
 const POSTSEASON_WEEKS = [16, 17, 18, 19, 20]
 const allWeeksFor = (regularWeeks) => [-1, ...regularWeeks, ...POSTSEASON_WEEKS]
@@ -50,7 +49,7 @@ const WEEK_LABELS = {
 const weekLabelFor = (wk) => WEEK_LABELS[wk] ?? `Week ${wk}`
 
 // Maps a game to the numeric week slot used as the key in gamesByWeek.
-// Regular weeks 0-14 come from game.week. Post-season slots:
+// Regular weeks come from game.week. Post-season slots:
 //   16 = Conference Championship
 //   17 = Bowl Week 1 + CFP First Round
 //   18 = Bowl Week 2 + CFP Quarterfinal
@@ -890,7 +889,7 @@ function WeeklyScores() {
               {displayWeek >= 0 && displayWeek < 16 && <span>Week</span>}
               <InlineYearSelect
                 value={displayWeek}
-                years={allWeeksFor(regularSeasonWeekOptions([displayWeek, ...weeksInUse(currentDynasty?.games, displayYear)]))}
+                years={allWeeksFor(regularSeasonWeekOptions(displayYear, [displayWeek, ...weeksInUse(currentDynasty?.games, displayYear)]))}
                 labels={WEEK_LABELS}
                 onChange={handleWeekChange}
                 ariaLabel="Select week"

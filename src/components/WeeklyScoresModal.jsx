@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
-import { regularSeasonWeekOptions, LAST_REGULAR_SEASON_WEEK } from '../utils/seasonCalendar'
+import { lastRegularSeasonWeek, regularSeasonWeekOptions, slotAfterWeek } from '../utils/seasonCalendar'
 import { createPortal } from 'react-dom'
 import { useDynasty } from '../context/DynastyContext'
 import { useAuth } from '../context/AuthContext'
@@ -87,6 +87,8 @@ export default function WeeklyScoresModal({ isOpen, onClose, year, week, teamCol
   const creationAttemptedRef = useRef(false)
   const lastRetryCountRef = useRef(auth.retryCount)
 
+  const lastWeek = lastRegularSeasonWeek(year)
+
   // Which week's rankByWeek slot to write the screenshot's poll into.
   // Defaults to the dynasty's currentWeek (= what the user sees in CFB26
   // right now). User can override when they're backfilling — e.g. they
@@ -100,7 +102,7 @@ export default function WeeklyScoresModal({ isOpen, onClose, year, week, teamCol
   const currentSlot = currentPollSlot(currentDynasty)
   const effectiveCurrentRankWeek = currentSlot <= RANK_SLOT.NATTY
     ? currentSlot
-    : (Number(week) >= LAST_REGULAR_SEASON_WEEK ? RANK_SLOT.CCG : Number(week) + 1)
+    : slotAfterWeek(week, year)
 
   const [rankWeek, setRankWeek] = useState(null)
   useEffect(() => {
@@ -564,11 +566,11 @@ CRITICAL RULES — output format
 12. ${userAbbr ? `OPTIONAL — the user's own team is ${userAbbr}. If you can see their game in the screenshots or video, INCLUDE it; if not, that's fine — they enter their own game separately and any duplicate row is harmlessly preserved.` : `If the user's own team plays in this week, include the row anyway — duplicates with their separately-entered game are handled automatically.`}
 
 ═══════════════════════════════════════════════════════════
-WEEK SCOPE — REGULAR-SEASON ONLY (Week 0 through Week 14)
+WEEK SCOPE — REGULAR-SEASON ONLY (Week 0 through Week ${lastWeek})
 ═══════════════════════════════════════════════════════════
-This flow is for REGULAR-SEASON weeks ONLY: Week 0 through Week 14. There is NO Week 15. Conference championships are entered through a dedicated entry modal (not this one) and are NEVER auto-promoted from this sheet. If the screenshots include a CONF CHAMPIONSHIPS sub-screen, ignore those rows — the user enters them separately.
+This flow is for REGULAR-SEASON weeks ONLY: Week 0 through Week ${lastWeek}. There is NO Week ${lastWeek + 1}. Conference championships are entered through a dedicated entry modal (not this one) and are NEVER auto-promoted from this sheet. If the screenshots include a CONF CHAMPIONSHIPS sub-screen, ignore those rows — the user enters them separately.
 
-Week 14 is the LAST regular-season week. The Army-Navy Game lives here at a neutral site (Philadelphia / Foxborough / Soldier Field / etc.) — still mark column G "Y" because it IS a neutral-site game, but it is just a regular game, NOT a championship.
+Week ${lastWeek} is the LAST regular-season week. The Army-Navy Game lives here at a neutral site (Philadelphia / Foxborough / Soldier Field / etc.) — still mark column G "Y" because it IS a neutral-site game, but it is just a regular game, NOT a championship.
 
 ═══════════════════════════════════════════════════════════
 DYNASTY CONFERENCE MAP — use this, not real-world assumptions
@@ -1175,15 +1177,14 @@ Don't just glance at this list. Physically execute each check on your draft.
     }
   }
 
-  // Regular-season weeks, then slot 16 for "after Week 14 / heading into CCG
-  // week". Slot 15 (the old phantom Week 15) is offered only when this modal is
-  // opened on it, and a bowl week only while the dynasty is in it: those polls
-  // have their own windows.
+  // Regular-season weeks, then slot 16 for "heading into CCG week". A bowl week
+  // is offered only while the dynasty is in it: those polls have their own
+  // windows.
   const rankWeekOptions = useMemo(
-    () => [...new Set([...regularSeasonWeekOptions([week]), RANK_SLOT.CCG, effectiveCurrentRankWeek])],
-    [week, effectiveCurrentRankWeek],
+    () => [...new Set([...regularSeasonWeekOptions(year, [week]), RANK_SLOT.CCG, effectiveCurrentRankWeek])],
+    [year, week, effectiveCurrentRankWeek],
   )
-  const pollWeekLabel = (w) => getTop25WeekOptions().find((o) => o.key === w)?.label || `Week ${w}`
+  const pollWeekLabel = (w) => getTop25WeekOptions(year).find((o) => o.key === w)?.label || `Week ${w}`
 
   if (!isOpen) return null
 

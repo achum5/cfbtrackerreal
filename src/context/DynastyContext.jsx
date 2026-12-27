@@ -90,7 +90,7 @@ import { renamePlayerReferences } from '../utils/playerRename'
 import { runMigrations } from '../migrations'
 import { nextFreePid } from '../api/pids'
 import { rollOverRosterAtYearFlip, appendAutoGraduatedToLeavingStores, removeAutoGraduatedFromLeavingStores, advanceSeasonPlayers, revertRosterYearFlip } from '../api/seasonRollover'
-import { LAST_REGULAR_SEASON_WEEK } from '../utils/seasonCalendar'
+import { lastRegularSeasonWeek } from '../utils/seasonCalendar'
 import { isPendingRecruit } from '../utils/recruitStatus'
 import { indexedDBStorage, storageService } from '../services/storage'
 import { doc, updateDoc } from 'firebase/firestore'
@@ -1703,7 +1703,7 @@ export function gameSlot(game) {
 // THE rankByWeek slot for a game — the poll a team CARRIED INTO that game.
 //
 // One numbering, used by every writer and reader of postseason ranks:
-//   0–14  regular season (a legacy Week 15 still resolves)
+//   0–15  regular season (Week 15 only in a long year)
 //   16    Conference Championship week
 //   17    Bowl Week 1   (incl. CFP First Round)
 //   18    Bowl Week 2   (incl. CFP Quarterfinals)
@@ -2821,8 +2821,8 @@ export function migrateRanksToRankByWeek(dynasty) {
  * one regardless: a Bowl Week 1 poll reopened as Bowl Week 2, then Bowl Week 3.
  * So a season only moves when its own postseason games say so: their stored
  * ranks match the slot BELOW theirs more often than their own. Without that
- * proof the one safe move is a poll at 15 with nothing at 16, in a season with
- * no Week 15 games. Pure and a fixed point; returns the same object when
+ * proof the one safe move is a poll at 15 with nothing at 16, in a season that
+ * ends at Week 14 and has no Week 15 games. Pure and a fixed point; returns the same object when
  * nothing moves.
  */
 export function healPostseasonPollSlots(dynasty) {
@@ -2863,7 +2863,7 @@ export function healPostseasonPollSlots(dynasty) {
     const { own = 0, below = 0, week15 = false } = evidence.get(year) || {}
     const moves = []
     if (!week15 && below > own) moves.push([19, 20], [18, 19], [17, 18], [16, 17], [15, 16])
-    else if (!week15 && held.has(15) && !held.has(16)) moves.push([15, 16])
+    else if (!week15 && lastRegularSeasonWeek(year) < 15 && held.has(15) && !held.has(16)) moves.push([15, 16])
     if (held.has(100)) moves.push([100, 16])
     if (moves.length > 0) movesByYear.set(year, moves)
   }
@@ -15903,13 +15903,11 @@ export function DynastyProvider({ children }) {
       additionalUpdates.scheduleSheetId = null
       additionalUpdates.rosterSheetId = null
       additionalUpdates.rosterEditSheetId = null
-    } else if (dynasty.currentPhase === 'regular_season' && nextWeek > LAST_REGULAR_SEASON_WEEK) {
-      // After Week 14, move to Conference Championship Week. EA's calendar
-      // is 15 regular-season weeks (0-14, Army-Navy in Week 14), then a
-      // dedicated CCG week, then bowls/CFP. There is no Week 15; a dynasty
-      // that an earlier build parked there advances into CCG week from
-      // here too. CCG week itself isn't numbered; it just lives under the
-      // conference_championship phase with currentWeek=1.
+    } else if (dynasty.currentPhase === 'regular_season' && nextWeek > lastRegularSeasonWeek(dynasty.currentYear)) {
+      // After Army–Navy week (14, or 15 in a long year — see
+      // utils/seasonCalendar.js), move to Conference Championship Week. It
+      // isn't numbered; it just lives under the conference_championship phase
+      // with currentWeek=1.
       nextPhase = 'conference_championship'
       nextWeek = 1
 
@@ -17209,15 +17207,9 @@ export function DynastyProvider({ children }) {
         prevWeek = currentWeek - 1
       }
     } else if (currentPhase === 'conference_championship') {
-      // Conference Championship Week 1 → Regular Season Week 14.
-      // Regular season is 0-14 under the new model (15 weeks total).
-      // Advance fires CC when nextWeek > 14, so Week 14 was the last
-      // regular-season week. (Was prevWeek = 15 from when the model
-      // had a phantom Week 15; reverting into that no-longer-valid
-      // slot would land the user in a state the migration would just
-      // bump back into CCG on next load.)
+      // Conference Championship Week 1 → the last regular-season week
       prevPhase = 'regular_season'
-      prevWeek = LAST_REGULAR_SEASON_WEEK
+      prevWeek = lastRegularSeasonWeek(currentYear)
     } else if (currentPhase === 'postseason') {
       if (currentWeek <= 1) {
         // Postseason Week 1 → Conference Championship Week 1

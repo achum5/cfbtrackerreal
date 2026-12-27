@@ -44,6 +44,7 @@ import {
 import { buildCFPProjection } from './cfpProjection'
 import { getRivalryGameName } from './trophyEngine'
 import { buildSocialSection } from './socialPrompt'
+import { slotAfterWeek } from './seasonCalendar'
 
 const TWO_DIGIT = (y) => String(y).slice(-2)
 
@@ -605,23 +606,26 @@ export function buildWeekRecapPrompt(dynasty, year, week, opts = {}) {
     return { rows: [], latestWeek: null }
   }
 
+  // The slot after this week. The last regular-season week leads into
+  // Conference Championship Week (16). A long year entered without its Week 15
+  // goes there straight from Week 14.
+  let nextSlot = isPostseason ? weekNum + 1 : slotAfterWeek(weekNum, yearNum)
+  if (nextSlot === 15 && buildSnapshotEnteringWeek(15).length < 10 && buildSnapshotEnteringWeek(16).length >= 10) nextSlot = 16
+
   // Per-week evolution: for each week W from 0 → weekNum+1, the
   // snapshot of teams that ENTERED Week W ranked. Sparse weeks (data
   // loss, partial entry) just get omitted from the evolution block
   // rather than feeding the AI a one-row "Top 25" that misrepresents
   // the state of the dynasty.
   const top25ByWeek = []
-  for (let w = 0; w <= (weekNum === 14 ? 16 : weekNum + 1); w++) {
+  for (let w = 0; w <= nextSlot; w++) {
     const rows = buildSnapshotEnteringWeek(w)
     if (rows.length >= 10) top25ByWeek.push({ week: w, rows })
   }
 
   // Latest derivable poll — entering-the-NEXT-slot = post-this-week. Fresh
   // when the user has just entered this week's scores during their
-  // current next-slot session (the typical recap flow). The slot after
-  // Week 14 is Conference Championship Week (16) — there is no Week 15,
-  // and the post-Week-14 poll is entered during CCG week under slot 16.
-  const nextSlot = weekNum === 14 ? 16 : weekNum + 1
+  // current next-slot session (the typical recap flow).
   const peekSnapshot = buildPeekSnapshot(nextSlot)
   const hasFreshPostWeekPoll = peekSnapshot.latestWeek === nextSlot
   const rankSnapshot = peekSnapshot.rows

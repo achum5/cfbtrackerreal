@@ -11,7 +11,7 @@ import {
 // The load-time poll clean-ups run on every open (their flags live in memory
 // only), so what matters is that they never undo a poll the user entered.
 
-const Y = 2030
+const Y = 2029 // ends at Week 14
 const load = (d) => {
   const { _rankByWeekMigratedV5, ...stored } = migrateRanksToRankByWeek(healPostseasonPollSlots(d))
   return stored
@@ -156,6 +156,12 @@ describe('postseason polls stay in their week', () => {
       expect(at(out, slot)).toEqual([])
       expect(healPostseasonPollSlots(out)).toBe(out)
     }
+  })
+
+  it("leaves a long season's Week 15 poll in Week 15", () => {
+    const teams = Object.fromEntries(tids(1).map((tid, i) => [tid, { tid, abbr: `T${tid}`, byYear: { 2030: { rankByWeek: { 14: i + 1, 15: i + 1 } } } }]))
+    const inWeek15 = { teams, games: [], currentYear: 2030, currentPhase: 'regular_season', currentWeek: 15 }
+    expect(healPostseasonPollSlots(inWeek15)).toBe(inWeek15)
   })
 
   it('leaves 15 alone when the season has Week 15 games or a Conf Champ poll', () => {

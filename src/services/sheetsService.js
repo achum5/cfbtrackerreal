@@ -31,6 +31,7 @@ import { isPendingRecruit } from '../utils/recruitStatus'
 import { parseRecruitingRows, parseAttributes, RECRUITING_READ_RANGE, TOTAL_COLS, PID_COL, NIL_COL, UPDATED_AT_COL, colLetter } from '../utils/recruitSheetParse'
 import { normalizeWeeklyScoreRow, normalizeWeeklyScoreRows } from '../utils/weeklyScoreRealign'
 import { ATTRIBUTE_COLUMNS, ATTRIBUTE_ABBR, attributeNamesFor, serializeAttributes } from '../utils/recruitAttributes'
+import { regularSeasonWeeks } from '../utils/seasonCalendar'
 
 const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets'
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3/files'
@@ -17201,12 +17202,11 @@ export async function readTop25FromSheet(spreadsheetId, dynasty) {
 }
 
 // Week options for the local Top 25 paste picker — the app's rank slots:
-// regular weeks 0–14, 16 Conference Championship week, 17–20 the bowl weeks
+// the regular weeks, 16 Conference Championship week, 17–20 the bowl weeks
 // (CFP rounds included) and 105 the Final Poll. (TOP25_WEEK_KEYS above is
 // the legacy Google-sheet column layout and stays as-is so existing sheets
 // keep reading by column; it is not the picker's list.)
-export const TOP25_LOCAL_WEEK_KEYS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 105]
-export function getTop25WeekOptions() {
+export function getTop25WeekOptions(year) {
   const label = (w) => {
     if (w === 0) return 'Preseason'
     if (w === 16) return 'Conf Championship Week'
@@ -17217,7 +17217,7 @@ export function getTop25WeekOptions() {
     if (w === 105) return 'Final Poll'
     return `Week ${w}`
   }
-  return TOP25_LOCAL_WEEK_KEYS.map((w) => ({ key: w, label: label(w) }))
+  return [...regularSeasonWeeks(year), 16, 17, 18, 19, 20, 105].map((w) => ({ key: w, label: label(w) }))
 }
 
 // Local (no-Google) counterpart of readTop25FromSheet, scoped to ONE (year,
