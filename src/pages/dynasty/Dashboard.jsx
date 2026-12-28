@@ -69,7 +69,9 @@ import { useConfirm } from '../../components/ui/ConfirmDialog'
 import EmptyState from '../../components/ui/EmptyState'
 import SellVsSendCalculator, { SellVsSendButton } from '../../components/SellVsSendCalculator'
 import PositionChangesModal from '../../components/PositionChangesModal'
-import NationalCommitsModal from '../../components/NationalCommitsModal'
+import NationalBoardModal from '../../components/NationalBoardModal'
+import { useNationalBoardSave } from '../../hooks/useNationalBoardSave'
+import { boardRecruitsElsewhere } from '../../utils/nationalBoard'
 import RecruitingClassRankModal from '../../components/RecruitingClassRankModal'
 import TrainingResultsModal from '../../components/TrainingResultsModal'
 import WeekRecapModal from '../../components/WeekRecapModal'
@@ -86,7 +88,7 @@ import { isSameYear } from '../../utils/compareUtils'
 import { calculateRecruitingClassScore, formatRecruitingClassScore, flattenClassCommitments } from '../../utils/recruitingScore'
 import { splitBowlWeek1Games, splitBowlWeek2Games } from '../../utils/bowlEntry'
 import { mergeAllConference } from '../../utils/honorLists'
-import { requireMatches, splitUnlisted, targetsNotOurs, unmatchedNamesMessage } from '../../utils/importRows'
+import { requireMatches, targetsNotOurs, unmatchedNamesMessage } from '../../utils/importRows'
 import { mergeTitleRows } from '../../api/confChamps'
 import { buildPlayersLeavingSave } from '../../api/playersLeaving'
 import { buildTransferDestinationsSave } from '../../api/transferDestinations'
@@ -725,7 +727,8 @@ function Dashboard() {
   }
 
   const [showPositionChangesModal, setShowPositionChangesModal] = useState(false)
-  const [showNationalCommitsModal, setShowNationalCommitsModal] = useState(false)
+  const [showNationalBoardModal, setShowNationalBoardModal] = useState(false)
+  const saveNationalBoard = useNationalBoardSave()
   const [showRecruitingClassRankModal, setShowRecruitingClassRankModal] = useState(false)
   const [showTrainingResultsModal, setShowTrainingResultsModal] = useState(false)
   const [showEncourageTransfersModal, setShowEncourageTransfersModal] = useState(false)
@@ -1492,142 +1495,6 @@ function Dashboard() {
     await updateDynasty(currentDynasty.id, updates)
   }
 
-  // Handle national commits save (National Signing Day).
-  //
-  // Each national commit becomes a REAL recruit player committed to the named
-  // school — same shape as any recruit from the normal commitments flow, so it
-  // enrolls as a freshman the following year and ages normally. We keep a light
-  // ledger in nationalCommitsByYear[year] that carries each row's created pid,
-  // so re-opening the modal edits the SAME players (no duplicates) and removing
-  // a row deletes its player.
-  const handleNationalCommitsSave = async (commits, { removedNames = null } = {}) => {
-    const isAfterYearFlip = currentDynasty.currentPhase === 'offseason' && currentDynasty.currentWeek >= 6
-    const year = isAfterYearFlip ? currentDynasty.currentYear - 1 : currentDynasty.currentYear
-    const enrollmentYear = year + 1
-
-    const existingPlayers = currentDynasty.players || []
-    // Single id formula — src/api/pids.js (same math this used to inline).
-    let nextPID = nextFreePid(currentDynasty, existingPlayers)
-
-    const priorLedger = currentDynasty.nationalCommitsByYear?.[year] || []
-    const priorPids = new Set(priorLedger.map(c => c.pid).filter(v => v != null))
-
-    const resolveTeam = (nameText) => {
-      const t = (nameText || '').trim()
-      if (!t) return null
-      return getTidFromTeamName(t, currentDynasty?.teams)
-        || getTidFromAbbr(t, currentDynasty)
-        || resolveTid(t, currentDynasty?.teams || TEAMS)
-        || null
-    }
-
-    // A brand-new HS recruit committed to `committedTid`. Mirrors the recruit
-    // shape built by handleRecruitingCommitmentsSave (canonical v2 per-year
-    // maps); they play NEXT year (enrollmentYear) as a freshman.
-    const makeRecruit = (pid, row, committedTid) => ({
-      pid,
-      id: `player-${pid}`,
-      name: row.name,
-      position: row.position || '',
-      year: 'Fr',
-      jerseyNumber: '',
-      devTrait: '',
-      archetype: '',
-      overall: null,
-      height: '',
-      weight: 0,
-      hometown: '',
-      state: '',
-      team: committedTid,
-      isRecruit: true,
-      recruitYear: year,
-      teamsByYear: { [enrollmentYear]: committedTid },
-      classByYear: { [enrollmentYear]: 'Fr' },
-      devTraitByYear: {},
-      movementByYear: { [year]: { type: 'arrival', arrival: 'recruit' } },
-      stars: row.stars || 0,
-      nationalRank: null,
-      stateRank: null,
-      positionRank: null,
-      gemBust: '',
-      previousTeam: '',
-      isPortal: false,
-    })
-
-    // Recruits the import doesn't name stay, unless the user removed their row.
-    const { kept } = splitUnlisted(priorLedger, commits, removedNames)
-    const ledger = [...kept]
-    const updatesByPid = new Map()
-    const newPlayers = []
-    const keptPids = new Set(kept.map(c => c.pid))
-    let unresolved = 0
-
-    for (const row of commits) {
-      const committedTid = resolveTeam(row.committedTo)
-      if (committedTid == null) unresolved++
-
-      if (row.pid != null && priorPids.has(row.pid)) {
-        // Edit of an existing national-commit player — update it in place.
-        keptPids.add(row.pid)
-        const existing = existingPlayers.find(p => p.pid === row.pid)
-        const prior = priorLedger.find(c => c.pid === row.pid)
-        if (existing) {
-          updatesByPid.set(row.pid, {
-            ...existing,
-            name: row.name,
-            position: row.position || existing.position || '',
-            stars: row.stars || existing.stars || 0,
-            team: committedTid ?? existing.team ?? null,
-            teamsByYear: {
-              ...(existing.teamsByYear || {}),
-              [enrollmentYear]: committedTid ?? existing.teamsByYear?.[enrollmentYear] ?? null,
-            },
-          })
-        }
-        ledger.push({
-          pid: row.pid,
-          name: row.name,
-          position: row.position || prior.position || '',
-          stars: row.stars ?? prior.stars ?? null,
-          committedTo: row.committedTo || prior.committedTo || '',
-        })
-      } else if (committedTid != null) {
-        // New row with a recognized school → create a real recruit player.
-        const pid = nextPID++
-        newPlayers.push(makeRecruit(pid, row, committedTid))
-        ledger.push({ pid, name: row.name, position: row.position || '', stars: row.stars ?? null, committedTo: row.committedTo || '' })
-      } else {
-        // New row whose school we couldn't match to a team — keep the note so
-        // it isn't lost, but don't create a rosterless player. Fixing the
-        // school name on a later save will create the player.
-        ledger.push({ pid: null, name: row.name, position: row.position || '', stars: row.stars ?? null, committedTo: row.committedTo || '' })
-      }
-    }
-
-    // Prior national-commit players no longer in the list → delete them.
-    const removedPids = new Set([...priorPids].filter(pid => !keptPids.has(pid)))
-
-    const finalPlayers = existingPlayers
-      .filter(p => !removedPids.has(p.pid))
-      .map(p => updatesByPid.get(p.pid) || p)
-      .concat(newPlayers)
-
-    await updateDynasty(currentDynasty.id, {
-      players: finalPlayers,
-      nextPID,
-      nationalCommitsByYear: {
-        ...(currentDynasty.nationalCommitsByYear || {}),
-        [year]: ledger,
-      },
-    })
-
-    if (unresolved > 0) {
-      try {
-        toast.info(`${unresolved} commit${unresolved !== 1 ? "s weren't" : " wasn't"} matched to a team and ${unresolved !== 1 ? 'were' : 'was'} saved as a note. Check the school name to turn ${unresolved !== 1 ? 'them' : 'it'} into a tracked recruit.`)
-      } catch { /* toast optional */ }
-    }
-  }
-
   // Handle position changes save (National Signing Day)
   const handlePositionChangesSave = async (changes) => {
     // Pure builder in src/api — the component only does I/O. One save for the
@@ -1728,11 +1595,13 @@ function Dashboard() {
     // detection below — which would otherwise hijack a same-named rostered player.
     // With no targets + no Commitment column, EVERY row is a commit row and this
     // path runs exactly as before. See utils/recruitingTargets.js.
+    const boardPids = boardRecruitsElsewhere(currentDynasty, year, teamTid)
     const { targetRows, commitRows } = partitionRecruitingRows(recruits, {
       players: existingPlayers,
       userTid: teamTid,
       classYear: year,
       dynastyTeams: currentDynasty.teams,
+      boardPids,
     })
 
     // Track players who left (leftTeam: true) OR are pending departure
@@ -2283,6 +2152,7 @@ function Dashboard() {
         classYear: year,
         weekKey: commitmentKey,
         startPID: nextPID,
+        boardPids: boardRecruitsElsewhere(currentDynasty, year, teamTid),
       })
       finalPlayers = rec.players
       nextPID = rec.nextPID
@@ -6731,29 +6601,29 @@ function Dashboard() {
                   viewTo: hasFringeCaseClassData ? `${pathPrefix}/team/${teamTidF}/${offseasonDataYear}?tab=roster` : null,
                 })
 
-                // National Commits — free-form "247 Top 100" style watch list:
-                // notable recruits nationwide and where they committed, whether
-                // or not they were ever the user's target. Optional; marked done
-                // once saved (an explicit empty list counts as "confirmed none").
-                const nationalCommits = currentDynasty?.nationalCommitsByYear?.[offseasonDataYear]
-                const hasNationalCommitsData = Array.isArray(nationalCommits)
-                const nationalCommitsCount = nationalCommits?.length || 0
+                // National Board: recruits around the country the user follows
+                // (Recruiting page → National). Signing Day is when their
+                // schools are known. Optional; an empty list means "none".
+                const nationalBoard = currentDynasty?.nationalCommitsByYear?.[offseasonDataYear]
+                const boardCount = nationalBoard?.length || 0
+                const boardUnsigned = (nationalBoard || []).filter(r => !r.committedTo && r.pid == null).length
                 o26Todos.push({
                   key: 'national-commits',
-                  done: hasNationalCommitsData,
-                  title: 'National Commits',
-                  subtitle: hasNationalCommitsData
-                    ? (nationalCommitsCount > 0
-                        ? `${nationalCommitsCount} recruit${nationalCommitsCount !== 1 ? 's' : ''} tracked`
-                        : 'No national commits tracked')
-                    : 'Track top recruits nationwide and where they committed',
-                  onAction: () => setShowNationalCommitsModal(true),
-                  actionLabel: hasNationalCommitsData ? 'Edit' : 'Enter',
-                  inlineAction: !hasNationalCommitsData && !isViewOnly ? {
+                  done: Array.isArray(nationalBoard) && (boardCount === 0 || boardUnsigned < boardCount),
+                  title: 'National Board',
+                  subtitle: !nationalBoard
+                    ? 'Track top recruits nationwide and where they signed'
+                    : boardCount === 0
+                      ? 'Not tracking anyone this year'
+                      : `${boardCount} recruit${boardCount !== 1 ? 's' : ''} tracked${boardUnsigned ? `, ${boardUnsigned} with no school yet` : ''}`,
+                  onAction: () => setShowNationalBoardModal(true),
+                  actionLabel: nationalBoard ? 'Edit' : 'Enter',
+                  viewTo: boardCount ? `${pathPrefix}/recruiting/${userTeamTid}/${offseasonDataYear}?tab=national` : null,
+                  inlineAction: !nationalBoard && !isViewOnly ? {
                     label: 'None',
                     onClick: async () => {
-                      try { await handleNationalCommitsSave([]) }
-                      catch (e) { console.error('[national-commits] skip failed:', e); toast.error('Failed to save. Try again.') }
+                      try { await saveNationalBoard([], { year: offseasonDataYear }) }
+                      catch (e) { console.error('[national-board] skip failed:', e); toast.error('Failed to save. Try again.') }
                     },
                   } : null,
                 })
@@ -8998,14 +8868,10 @@ function Dashboard() {
         teamColors={teamColors}
       />
 
-      {/* National Commits Modal (National Signing Day) */}
-      <NationalCommitsModal
-        isOpen={showNationalCommitsModal}
-        onClose={() => setShowNationalCommitsModal(false)}
-        onSave={handleNationalCommitsSave}
-        existingCommits={currentDynasty?.nationalCommitsByYear?.[offseasonDataYear] || []}
-        currentYear={offseasonDataYear}
-      />
+      {/* National Board (National Signing Day) */}
+      {showNationalBoardModal && (
+        <NationalBoardModal isOpen allowNone onClose={() => setShowNationalBoardModal(false)} onSave={saveNationalBoard} year={offseasonDataYear} />
+      )}
 
       {/* Recruiting Class Rank Modal (National Signing Day) */}
       <RecruitingClassRankModal

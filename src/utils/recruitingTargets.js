@@ -305,11 +305,13 @@ function toCommitmentRecord(p) {
  * @param {number}   args.classYear    the recruiting class year
  * @param {string}   [args.weekKey]    commit-week key stamped on resolutions
  * @param {number}   [args.startPID]
+ * @param {Set}      [args.boardPids] National Board recruits signed elsewhere (boardRecruitsElsewhere):
+ *                                     this class's recruits too, so a name match is him
  * @returns {{ players: Array, nextPID: number, committedToUs: Array }}
  */
 export function reconcileRecruitingRows({
   rows = [], players = [], userTid, dynastyTeams = null,
-  classYear, weekKey = null, startPID,
+  classYear, weekKey = null, startPID, boardPids = null,
 }) {
   const yearN = Number(classYear)
   const maxPID = players.reduce((m, p) => Math.max(m, p.pid || 0), 0)
@@ -325,7 +327,8 @@ export function reconcileRecruitingRows({
   // same recruit, and merging would overwrite that team's record.
   const targetNameIndex = new Map()
   next.forEach((p, i) => {
-    if (p.isTarget && Number(p.targetYear) === yearN && p.name && isMyTarget(p, userTid)) {
+    const onBoard = !!boardPids?.has(p.pid) && !targetNameIndex.has(normalizePlayerName(p.name))
+    if (p.name && (onBoard || (p.isTarget && Number(p.targetYear) === yearN && isMyTarget(p, userTid)))) {
       targetNameIndex.set(normalizePlayerName(p.name), i)
     }
   })
@@ -421,18 +424,19 @@ export function reconcileRecruitingRows({
  *   - Pursuing / unresolved, OR
  *   - committed to a team OTHER than the user (commit-elsewhere), OR
  *   - a match for an existing tracked target (so a target→commit transition
- *     flips the same record instead of being mis-tagged a cross-team transfer).
+ *     flips the same record instead of being mis-tagged a cross-team transfer), OR
+ *   - a match for a National Board recruit (`boardPids`), for the same reason.
  *
  * KEY SAFETY PROPERTY: when every row is a blank/your-team commitment and no
  * tracked targets exist, ALL rows go to `commitRows` in order — the commit-only
  * flow is byte-for-byte unchanged.
  */
-export function partitionRecruitingRows(rows, { players = [], userTid, classYear, dynastyTeams = null }) {
+export function partitionRecruitingRows(rows, { players = [], userTid, classYear, dynastyTeams = null, boardPids = null }) {
   const yearN = Number(classYear)
   const targetNames = new Set()
   const targetPids = new Set()
   for (const p of players) {
-    if (p.isTarget && Number(p.targetYear) === yearN && isMyTarget(p, userTid)) {
+    if (boardPids?.has(p.pid) || (p.isTarget && Number(p.targetYear) === yearN && isMyTarget(p, userTid))) {
       if (p.name) targetNames.add(normalizePlayerName(p.name))
       if (p.pid != null) targetPids.add(p.pid)
     }

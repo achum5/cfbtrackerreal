@@ -22,6 +22,10 @@ import { playersArrivingForTeamYear, classOriginTid } from '../../utils/classArr
 import { findRecommitDuplicate, findRecommitOriginal, isExplicitRecommit, recommitRecruitProfile } from '../../utils/portalRecommit'
 import { carryRecruitingNilForward } from '../../data/playerNilModel'
 import ScoutBoard from './ScoutBoard'
+import NationalBoard, { BOARD_FILTERS } from '../../components/NationalBoard'
+import NationalBoardModal from '../../components/NationalBoardModal'
+import { useNationalBoardSave } from '../../hooks/useNationalBoardSave'
+import { boardRecruitsElsewhere, nationalBoardRows } from '../../utils/nationalBoard'
 // Scout Staff is an opt-in (League Preferences) replacement for the MaxPlaysCFB
 // Scout Board. Lazy-loaded so its chunk only ships when a dynasty enables it.
 const ScoutStaff = lazy(() => import('../../components/ScoutStaff'))
@@ -151,25 +155,25 @@ export default function Recruiting() {
   // another team's page only ever exposes Commitments (what actually
   // happened), never how that team's staff scouted its way there.
   const KNOWN_TABS = isOwnTeam
-    ? ['targets', 'commitments', 'database', 'outlook', 'thresholds', 'counts']
-    : ['commitments']
+    ? ['targets', 'commitments', 'national', 'database', 'outlook', 'thresholds', 'counts']
+    : ['commitments', 'national']
   const activeTab = KNOWN_TABS.includes(tabParam) ? tabParam : defaultTab
   const setActiveTab = (t) => setParam('tab', t === defaultTab ? null : t, null)
-  // When Scout Staff is off the tab is hidden entirely, so the Recruiting page
-  // is byte-identical to before the feature (Commitments / Targets only).
+  // National is league-wide (utils/nationalBoard.js), so every team's page has it.
   const tabOrder = !isOwnTeam
-    ? [{ k: 'commitments', l: 'Commitments' }]
+    ? [{ k: 'commitments', l: 'Commitments' }, { k: 'national', l: 'National' }]
     : scoutStaffEnabled
     ? [
         { k: 'targets', l: 'Targets' },
         { k: 'commitments', l: 'Commitments' },
+        { k: 'national', l: 'National' },
         { k: 'outlook', l: 'Outlook' },
         { k: 'database', l: 'Database' },
         { k: 'thresholds', l: 'Thresholds' },
         { k: 'counts', l: 'Scouting Needs' },
       ]
-    // Scout Staff off → tab hidden entirely (page identical to pre-feature).
-    : [{ k: 'commitments', l: 'Commitments' }, { k: 'targets', l: 'Targets' }]
+    // Scout Staff off → its tabs are hidden entirely.
+    : [{ k: 'commitments', l: 'Commitments' }, { k: 'targets', l: 'Targets' }, { k: 'national', l: 'National' }]
 
   // Tab switches only touch the URL's query string, not its pathname, so the
   // route-level ScrollToTop never fires — land at the top of each tab manually.
@@ -287,6 +291,19 @@ export default function Recruiting() {
   const revealedPool = useMemo(() => buildRevealedPool(currentDynasty?.players || []), [currentDynasty?.players])
   const weightsMap = useMemo(() => buildAttributeQualityMap(revealedPool, currentDynasty?.players || []), [revealedPool, currentDynasty?.players])
 
+  // National Board: ?board= is its own filter, alongside the shared position one.
+  const [showBoardModal, setShowBoardModal] = useState(false)
+  const saveNationalBoard = useNationalBoardSave()
+  const boardFilter = BOARD_FILTERS.find((f) => f.value === searchParams.get('board')) || BOARD_FILTERS[0]
+  const boardRows = useMemo(() => {
+    if (activeTab !== 'national') return []
+    const years = selectedYear === 'all'
+      ? Object.keys(currentDynasty?.nationalCommitsByYear || {}).sort((a, b) => b - a)
+      : [selectedYear]
+    return years.flatMap((y) => nationalBoardRows(currentDynasty, y, currentTeamTid))
+  }, [activeTab, currentDynasty, selectedYear, currentTeamTid])
+  const visibleBoardRows = boardRows.filter((r) => boardFilter.test(r) && matchesPositionFilter(positionFilter, r.position))
+
   const teamFullName = team?.name || baseTeam?.name || teamAbbr
 
   // The whole page belongs to ONE team's class — wash it in that team's
@@ -335,12 +352,13 @@ export default function Recruiting() {
     const fromTid = selectedTid != null ? teamCentric[selectedTid] : null
     Object.keys(fromAbbr || {}).forEach(year => yearsSet.add(Number(year)))
     Object.keys(fromTid || {}).forEach(year => yearsSet.add(Number(year)))
+    Object.entries(currentDynasty?.nationalCommitsByYear || {}).forEach(([year, rows]) => { if (rows?.length) yearsSet.add(Number(year)) })
     const years = Array.from(yearsSet)
     if (currentDynasty?.currentYear && !years.includes(currentDynasty.currentYear)) {
       years.push(currentDynasty.currentYear)
     }
     return years.sort((a, b) => b - a)
-  }, [currentDynasty?.recruitingCommitmentsByTeamYear, currentDynasty?.teams, selectedTid, teamAbbr, currentDynasty?.currentYear])
+  }, [currentDynasty?.recruitingCommitmentsByTeamYear, currentDynasty?.nationalCommitsByYear, currentDynasty?.teams, selectedTid, teamAbbr, currentDynasty?.currentYear])
 
   // Full FBS team picker — every team in the dynasty (not just ones with
   // locally-tracked commitments), matching the same static+dynasty merge
@@ -460,11 +478,13 @@ export default function Recruiting() {
     // commit rows keep the existing portal/returning logic (applyCommitRows).
     // With no tracked targets and no Commitment column, every row is a commit
     // row and this path runs as before. See utils/recruitingTargets.js.
+    const boardPids = boardRecruitsElsewhere(currentDynasty, selectedYear, selectedTid)
     const { targetRows, commitRows } = partitionRecruitingRows(recruits, {
       players: existingPlayers,
       userTid: selectedTid,
       classYear: selectedYear,
       dynastyTeams: currentDynasty.teams,
+      boardPids,
     })
 
     const applied = applyCommitRows({
@@ -488,6 +508,7 @@ export default function Recruiting() {
         classYear: selectedYear,
         weekKey: null,
         startPID: nextPID,
+        boardPids,
       })
       finalPlayers = rec.players
       nextPID = rec.nextPID
@@ -1296,7 +1317,7 @@ export default function Recruiting() {
               Both are already auto-populated by CFB27 sync (recruiting class
               rank via mapTeamRecruitingClass, commitments via
               reconcileRecruitingBoard), so they're pointless on a PC dynasty. */}
-          {!isViewOnly && !isAllSeasons && !isPcAutoDynasty(currentDynasty) && (
+          {activeTab !== 'national' && !isViewOnly && !isAllSeasons && !isPcAutoDynasty(currentDynasty) && (
             <div className="self-start sm:self-center flex-shrink-0 flex items-center gap-2">
               <button
                 onClick={() => setShowRankModal(true)}
@@ -1589,6 +1610,47 @@ export default function Recruiting() {
         </div>
         )}
 
+        {activeTab === 'national' && (
+        <div className="relative" style={{ borderTop: '1px solid rgba(255,255,255,0.18)', color: teamBgText }}>
+        <div className="flex flex-col md:flex-row md:flex-wrap md:items-stretch divide-y md:divide-y-0 md:divide-x divide-white/15">
+          <div className="flex items-center gap-1 flex-wrap px-3 sm:px-4 py-3">
+            {BOARD_FILTERS.map(opt => {
+              const active = boardFilter.value === opt.value
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setParam('board', opt.value, 'all')}
+                  className={`px-2.5 py-1 rounded-sm text-[11px] font-semibold uppercase tracking-wider transition-colors ${active ? '' : 'hover:bg-white/10'}`}
+                  style={active ? { backgroundColor: teamBgText, color: teamAccent } : undefined}
+                >
+                  {opt.label} <span className="tabular opacity-70">{boardRows.filter(opt.test).length}</span>
+                </button>
+              )
+            })}
+          </div>
+          <div className="flex items-center gap-1.5 px-3 sm:px-4 py-3 flex-shrink-0">
+            <Select size="sm" style={filterSelectStyle} value={positionFilter} onChange={(e) => setPositionFilter(e.target.value)} aria-label="Filter by position">
+              {POSITION_FILTER_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+            </Select>
+          </div>
+          {!isViewOnly && !isAllSeasons && boardRows.length > 0 && (
+            <div className="flex items-center px-3 sm:px-4 py-3 flex-shrink-0 md:ml-auto">
+              <button
+                type="button"
+                onClick={() => setShowBoardModal(true)}
+                className="px-2.5 py-1 rounded-full text-[11px] font-bold uppercase tracking-wider transition-colors hover:bg-white/10"
+                style={{ border: `1px solid ${teamBgText}55` }}
+              >
+                Add or update recruits
+              </button>
+            </div>
+          )}
+        </div>
+        </div>
+        )}
+
         {/* Outlook / Database / Thresholds / Scouting Needs toolbars — same
             attached technique, bridged to each Scout Staff sub-page via
             staffActionsRef/staffStats (see ScoutStaff.jsx). */}
@@ -1778,6 +1840,15 @@ export default function Recruiting() {
           />
         </Card>
         )
+      ) : activeTab === 'national' ? (
+        <NationalBoard
+          rows={visibleBoardRows}
+          total={boardRows.length}
+          showYear={isAllSeasons}
+          teams={currentDynasty.teams}
+          pathPrefix={pathPrefix}
+          onEdit={!isViewOnly && !isAllSeasons ? () => setShowBoardModal(true) : null}
+        />
       ) : ['database', 'outlook', 'thresholds', 'counts'].includes(activeTab) ? (
         scoutStaffEnabled ? (
           <Suspense fallback={<div className="py-12 text-center text-sm text-txt-tertiary">Loading Scout Staff…</div>}>
@@ -1803,6 +1874,10 @@ export default function Recruiting() {
           boardActionsRef={boardActionsRef}
           onBoardReady={setBoardStats}
         />
+      )}
+
+      {showBoardModal && (
+        <NationalBoardModal isOpen onClose={() => setShowBoardModal(false)} onSave={saveNationalBoard} year={Number(selectedYear)} />
       )}
 
       <TargetResolutionModal
